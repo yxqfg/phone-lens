@@ -90,15 +90,38 @@ function log(msg, cls) {
   while (logEl.childElementCount > 50) logEl.lastChild.remove();
 }
 
+// QR lifecycle mirrors the main client (client.js refreshQr + its effect):
+// fetch on open, refresh right after the one-time code expires (+800ms grace),
+// and a 30s drift/sleep safety net. These timers only ever READ /qr.json —
+// no write endpoint is ever called automatically (AGENTS.md #22).
+let qrExpireTimer = null;
 async function refreshQr() {
   try {
     const r = await fetch('/qr.json');
     const j = await r.json();
     $('qrimg').src = j.pngDataUrl;
     $('paircode').textContent = j.code;
-    $('urls').innerHTML = (j.urls || []).map(u => '<span style="color:#7d8da0">' + u + '</span>').join('<br>');
+    // R8-04: build the link rows via textContent — the innerHTML join let a
+    // crafted url string inject markup into this page
+    const urlsBox = $('urls');
+    urlsBox.textContent = '';
+    for (const u of (j.urls || [])) {
+      const s = document.createElement('span');
+      s.style.color = '#7d8da0';
+      s.textContent = String(u);
+      urlsBox.appendChild(s);
+      urlsBox.appendChild(document.createElement('br'));
+    }
+    // R8-03: rotate before the code dies — one-time codes burn after their
+    // TTL, so a page left open used to show a dead QR forever
+    if (typeof j.expiresAt === 'number' && j.expiresAt > 0) {
+      if (qrExpireTimer) clearTimeout(qrExpireTimer);
+      qrExpireTimer = setTimeout(() => { void refreshQr(); }, Math.max(j.expiresAt - Date.now(), 0) + 800);
+    }
   } catch (e) { log('二维码加载失败: ' + e.message, 'err'); }
 }
+// drift/sleep safety net (same 30s cadence as the main client's effect)
+setInterval(() => { void refreshQr(); }, 30_000);
 $('refresh').onclick = () => { wsSend({ type: 'refresh_pairing' }); setTimeout(refreshQr, 150); };
 
 function drawFrame(buf) {
@@ -139,7 +162,12 @@ function connect() {
   ws.onerror = () => {};
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) { drawFrame(ev.data); return; }
-    const m = JSON.parse(ev.data);
+    // R8-04: a malformed text frame must not kill this handler with an
+    // uncaught throw (same guard as the main client's onmessage)
+    let m;
+    try {
+      m = JSON.parse(ev.data);
+    } catch { return; }
     switch (m.type) {
       case 'meta':
         $('dot').className = m.camera.connected ? 'on' : '';

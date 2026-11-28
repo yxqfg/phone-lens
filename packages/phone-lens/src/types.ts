@@ -79,7 +79,6 @@ export interface PairingState {
 /** JSON message on the camera websocket (text frames). */
 export type CameraControl =
   | { type: "bye" }
-  | { type: "set_preview"; maxWidth: number; maxHeight: number; fps: number; jpegQuality: number }
   // direct=true: model-initiated capture (phone_take_photo tool) — the phone
   // shoots and uploads as usual, but the host routes the photo to the model
   // instead of the user-selected capture mode
@@ -201,9 +200,22 @@ export interface WorkSessionSummary {
   title?: string;
   updatedAt?: number;
   running?: boolean;
+  /** dsh 的「暂存会话」标记:create 后从未 turn/start 为 true(首个 turn/start
+   *  才落盘)。桌面工作区树对非当前选中的 blank 行一律隐藏(App 列表同口径)。
+   *  订阅 blank 目标时宿主直接回空快照(headSeq:0),不调用 readSession。 */
   blank?: boolean;
   /** Working directory of the session (grouping key on the phone). */
   cwd?: string;
+}
+
+/** One workspace row riding session_list.workspaces (contract A1): the desktop
+ *  workspace-registry entity projected for phone-side grouping. `title` is
+ *  optional purely as defense — the dsh side guarantees a non-empty
+ *  defaultWorkspaceTitle, so real rows always carry it. */
+export interface WorkWorkspaceRow {
+  workspaceId: string;
+  path: string;
+  title?: string;
 }
 
 /** One image riding a work_send — becomes a base64 `image` part of the prompt
@@ -215,6 +227,18 @@ export interface WorkSendImage {
   /** base64 payload, no data: prefix */
   data: string;
   name?: string;
+}
+
+/** One arbitrary file riding a work_send. Unlike images (which the host admits
+ *  from inline base64), a file must first be staged by the host's own
+ *  `fileUploads` service: the prompt then cites the returned receipt id and the
+ *  session-controller swaps it for a durable `FileAttachmentRef`. Sending a ref
+ *  directly would be rejected with FILE_NOT_STAGED. */
+export interface WorkSendFile {
+  /** base64 payload, no data: prefix */
+  data: string;
+  /** Display name only — the host sanitizes it and never treats it as a path. */
+  name: string;
 }
 
 /** Slash command descriptor mirrored from the host CommandRuntime. */
@@ -246,12 +270,16 @@ export interface WorkMentionSession {
 export interface WorkDeviceRow {
   /** Paired device id (devices.json key); "" for loopback debug links. */
   deviceId: string;
-  /** Attach-time snapshot of the paired device name ("本机调试" without a record). */
+  /**
+   * Attach-time snapshot of the paired device name ("本机调试" without a
+   * record). PRIMARY field (R9-05, contract settled) — consumers must read
+   * this one.
+   */
   name: string;
   /**
-   * Same value as `name`. The contract text and the design doc disagree on
-   * the field name (deviceName vs name) — both are sent until the contract
-   * text settles on one; consumers read either.
+   * Legacy alias of `name` (same value). Kept for exactly ONE transition
+   * release so older Apps keep rendering the device card; the NEXT release
+   * drops this field — do not read it in new code.
    */
   deviceName: string;
   /** The session this device currently mirrors; null = list page / none. */
@@ -268,13 +296,59 @@ export interface WorkDeviceRow {
 /** Host→phone: work channel handshake (first frame after the upgrade). */
 export type WorkServerMessage =
   | { type: "work_hello"; enabled: true; version: string }
-  | { type: "session_list"; sessions: WorkSessionSummary[] }
+  // workspaces (contract A1): the desktop workspace-registry rows for
+  // phone-side grouping. absent = workspace probe failed or a legacy host —
+  // the phone must fall back to cwd grouping when the field is missing.
+  | {
+      type: "session_list";
+      sessions: WorkSessionSummary[];
+      workspaces?: WorkWorkspaceRow[];
+      // 需求6: the ids the host's workspace domain currently holds archived —
+      // the SAME set the host filters out of `sessions`. absent = the probe
+      // failed or a legacy host; the phone then has no archive knowledge.
+      archivedSessionIds?: string[];
+    }
   // the host command registry changed — drop any phone-side command cache
   | { type: "commands_changed" }
+  // 需求6: emitted IMMEDIATELY after the subscribe ack and BEFORE the possibly
+  // multi-second readSession — the App flips its loading copy to「电脑端正在
+  // 读取会话」instead of sitting on a generic spinner. reqId echoes the
+  // subscribe's reqId. Exactly one per subscription, followed by one or more
+  // session_snapshot frames.
+  | { type: "session_snapshot_begin"; sessionId: string; reqId?: string }
   // full or incremental baseline for the subscribed session (events in order).
   // A >8MB baseline splits across several of these frames on EVENT boundaries
   // (same type, merge-by-seq is idempotent) — never a byte-cut frame.
-  | { type: "session_snapshot"; sessionId: string; events: WorkWireEvent[]; lastSeq: number; hasMore: boolean }
+  // 需求6 cache-reconciliation metadata (ALL optional — older Apps ignore):
+  // kind "full"|"delta"; headSeq = the session's unfiltered last seq (the
+  // phone reconciles its cached head with >=, NOT equality — events the host
+  // filters out can occupy the head slot); sinceRequested echoes the
+  // subscribe's sinceSeq; anchor {seq,type,time} = the event at
+  // seq==sinceSeq (delta seam check); reset:true = the phone must DROP its
+  // cache and replay `events` verbatim (anchor lost, or the phone's head ran
+  // past headSeq); chunkIndex/chunkTotal are 1-based split-frame counters;
+  // done:true marks the LAST frame (withheld while hasMore — the degraded
+  // readHistory fallback keeps paging); eventTotal/bytesTotal count the
+  // post-sinceSeq baseline (bytesTotal is a JSON-length approximation);
+  // reqId echoes the subscribe's reqId.
+  | {
+      type: "session_snapshot";
+      sessionId: string;
+      events: WorkWireEvent[];
+      lastSeq: number;
+      hasMore: boolean;
+      kind?: "full" | "delta";
+      headSeq?: number;
+      sinceRequested?: number;
+      anchor?: { seq: number; type: string; time: number };
+      reset?: true;
+      chunkIndex?: number;
+      chunkTotal?: number;
+      done?: boolean;
+      eventTotal?: number;
+      bytesTotal?: number;
+      reqId?: string;
+    }
   | { type: "session_event"; sessionId: string; event: WorkWireEvent }
   | { type: "stream_frame"; sessionId: string; frame: WorkStreamFrame }
   | { type: "session_state"; sessionId: string; running: boolean; status?: string }
@@ -283,10 +357,25 @@ export type WorkServerMessage =
   // for this session — the phone reconciles pendingRequests against them so a
   // lost approval_resolved self-heals within one poll period. Empty array =
   // no card is pending (a deliberate clear, unlike an absent field).
+  // pending rows (需求4): live interactive cards carry their real frame fields
+  // with answerable:true and expiresAt (mint + the 5-min hold); lapsed cards
+  // replay answerable:false with expiresAt at the end of the 30-min retention;
+  // the state().pendingInput kind mirror is the bare fallback (answerable
+  // absent). Everything beyond `id` is optional — older Apps ignore extras.
   | {
       type: "approval_state";
       sessionId: string;
-      pending: { id: string; toolName?: string; reason?: string }[];
+      pending: {
+        id: string;
+        kind?: "approval" | "question";
+        toolName?: string;
+        callId?: string;
+        reason?: string;
+        displayReason?: string;
+        questionCount?: number;
+        answerable?: boolean;
+        expiresAt?: number;
+      }[];
       interactionIds?: string[];
     }
   // device presence list (contract 1): broadcast on attach/close/subscribe
@@ -310,6 +399,11 @@ export type WorkServerMessage =
       displayReason?: string;
       /** question kind only: the model's prompts (single/multi select etc.) */
       questions?: WorkQuestionItem[];
+      // 需求4: false ONLY on a replayed card whose 5-minute phone hold already
+      // lapsed (expiredInteractions replay) — the App must render it
+      // read-only; the host refuses any answer for that id. Absent (or true)
+      // = a live card, answerable as usual.
+      answerable?: boolean;
     }
   // the request was settled (either end): phone tears down its card
   | { type: "approval_resolved"; sessionId: string; id: string; outcome?: string }
@@ -320,10 +414,57 @@ export type WorkServerMessage =
   // did) — subscribers re-render their model chip; the initiator also gets
   // its work_ack with the authoritative catalog
   | { type: "model_changed"; sessionId: string; provider: string; model: string; reasoningEffort?: string }
+  // a session's permission preset changed (phone switched it via /permission,
+  // or the desktop did) — subscribers re-render their permission card;
+  // permission = the preset key (read-only/workspace-write/danger-full-access/
+  // auto) or "custom" when no preset matches the effective knobs
+  | { type: "permission_changed"; sessionId: string; permission: string }
   // receipt for any phone→host request (reqId echoed)
   | { type: "work_ack"; reqId: string; ok: boolean; reason?: string; data?: unknown }
   | { type: "error"; code: string; message?: string }
   | { type: "pong" };
+
+/**
+ * Session statistics for the App's 会话设置「上下文」card (1.2.1).
+ *
+ * The numbers are folded from dsh's OWN session projections — never
+ * re-derived here — via `sessionController.projections({sessionId})`:
+ * - `contextPressure` (dsh-token-meter): provider-reported prompt size of the
+ *   latest request + route capacity. The desktop ContextMeter renders
+ *   `projectedTokens ?? pressureTokens` over `contextWindow`; `projectedTokens`
+ *   reprices the surface delta since the usage sample, so it is preferred
+ *   (compaction-aware).
+ * - `tokenUsage` (dsh-token-meter): whole-log disjoint buckets. Cache hit =
+ *   cacheReadTokens / (uncachedInputTokens + cacheReadTokens + cacheWriteTokens).
+ * - `sessionStats` (dsh-session-stats): whole-log turn/step counts and wall
+ *   times; decode throughput = decodeTokens / (decodeMs / 1000), matching the
+ *   desktop pills' readout.
+ *
+ * EVERY field is optional: a host without the projections, a cold session
+ * whose provider never reported usage, or a migration-required projection
+ * read all answer with a subset. The App renders "—" per missing group
+ * instead of inventing zeros.
+ */
+export interface WorkSessionStats {
+  // contextPressure projection
+  contextWindow?: number;
+  pressureTokens?: number;
+  projectedTokens?: number;
+  // tokenUsage projection (whole-log, disjoint prompt-side buckets)
+  uncachedInputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  // sessionStats projection (whole-log)
+  turns?: number;
+  steps?: number;
+  llmMs?: number;
+  toolMs?: number;
+  ttftMs?: number;
+  ttftSteps?: number;
+  decodeMs?: number;
+  decodeTokens?: number;
+}
 
 /** Phone→host work requests. Everything is client-triggered (AGENTS.md #22). */
 export type WorkClientMessage =
@@ -352,16 +493,44 @@ export type WorkClientMessage =
   // the newly added events instead of the full 40-row window; omitted (older
   // clients) = full window as before. beforeSeq keeps its paging meaning.
   | { type: "history_page"; reqId: string; sessionId: string; beforeSeq?: number; maxMessages?: number; sinceSeq?: number }
-  | { type: "work_send"; reqId: string; sessionId: string; requestId: string; text: string; mode?: "queue" | "steer"; images?: WorkSendImage[] }
+  | { type: "work_send"; reqId: string; sessionId: string; requestId: string; text: string; mode?: "queue" | "steer"; images?: WorkSendImage[]; files?: WorkSendFile[] }
   | { type: "work_cancel"; reqId: string; sessionId: string }
-  | { type: "model_catalog_req"; reqId: string }
+  // sessionId (optional): when present the ack's data.current carries the
+  // session's effective model selection ({provider, model, reasoningEffort?},
+  // modelSelection projection's next ?? lastUsed) merged into the catalog
+  | { type: "model_catalog_req"; reqId: string; sessionId?: string }
   | { type: "work_select_model"; reqId: string; sessionId: string; provider: string; model: string; reasoningEffort?: string }
+  // permission-card pull (需求2): the catalog + the session's current preset.
+  // options are host-authoritative (dsh-permission-presets catalog), so the
+  // App renders exactly what the /permission command accepts — never a
+  // client-side enum (the tier list is deployment-configurable + live "auto").
+  | { type: "permission_catalog_req"; reqId: string; sessionId: string }
+  // session-statistics pull (1.2.1): the ack's data IS a WorkSessionStats
+  // (every field optional). Read-only; an older host has no handler and never
+  // acks, so the App must prefetch in the background and let the sheet open
+  // regardless (same doctrine as permission_catalog_req).
+  | { type: "session_stats_req"; reqId: string; sessionId: string }
+  // switch the session's permission preset. name MUST be one of the
+  // permission_catalog_req options' value (host whitelist-matches); the host
+  // writes it through the SAME /permission <preset> command path the desktop
+  // uses, so the switch leaves a command-log trace.
+  | { type: "work_select_permission"; reqId: string; sessionId: string; permission: string }
   // slash-command directory for the session (agent-scoped view when available)
   | { type: "commands_list"; reqId: string; sessionId: string }
   // @-mention candidates for the composer (files under cwd + sessions)
   | { type: "mention_query"; reqId: string; sessionId: string; query: string }
   | { type: "file_list"; reqId: string; sessionId: string; path: string }
   | { type: "file_read"; reqId: string; sessionId: string; path: string; offsetBytes?: number; lengthBytes?: number }
+  // ---- 1.2.0: durable attachment byte read -------------------------------
+  // A durable user/message carries image blocks as `{type:'image',
+  // attachment:{attachmentId,mediaType,bytes,width,height,name}}` — metadata
+  // only, no pixels (dsh keeps the bytes in its content-addressed store and the
+  // desktop re-reads them through sessionController.attachment). The phone had
+  // no such通道, so every historical image fell back to a name-only grey card.
+  // This request closes exactly that one hop: the App sends the ref it already
+  // has from the journal, the host calls `sc.attachment` and returns base64.
+  // ref is passed through verbatim (host re-verifies id/format/size/dimensions).
+  | { type: "attachment_read"; reqId: string; sessionId: string; attachment: Record<string, unknown> }
   // line-count summary for one turn's workspace/changes announcement (the
   // "edited N files +X -Y" card; git-numstat parity with the desktop UI)
   | { type: "changes_summary"; reqId: string; sessionId: string; seq: number }
@@ -373,7 +542,44 @@ export type WorkClientMessage =
   | { type: "approval_answer"; reqId: string; sessionId: string; id: string; outcome: "allowed-once" | "rejected" }
   // answer a question card: one entry per question id; selected = option
   // labels (empty + custom text = free-form reply)
-  | { type: "question_answer"; reqId: string; sessionId: string; id: string; answers: { id: string; selected: string[]; custom?: string }[] };
+  | { type: "question_answer"; reqId: string; sessionId: string; id: string; answers: { id: string; selected: string[]; custom?: string }[] }
+  // 需求4: explicit pull for the interactive card list — a phone subscribing
+  // AFTER the desktop raised the approval/question asks for what it missed.
+  // The host replays the approval_request frames (live verbatim, lapsed with
+  // answerable:false), sends an approval_state snapshot, then acks
+  // ok:true with data.count (live + lapsed cards for that session). Requires
+  // an active subscription to that session on THIS connection; older Apps
+  // never send this message.
+  | { type: "pending_interactions_req"; reqId: string; sessionId: string }
+  // delete a workspace REGISTRY entry from the phone (session_archive parity
+  // with the desktop's list context menu "删除工作区", locales.ts:59).
+  // REGISTRY-ONLY semantics: only the registry record is removed — the
+  // directory on disk and every session inside it are kept. workspaceId is
+  // the same identifier carried by WorkWorkspaceRow.workspaceId above.
+  // Client-triggered only: the App fires this from an explicit group-header
+  // button click PLUS a confirm dialog, never automatically (AGENTS.md #22).
+  | { type: "work_delete_workspace"; reqId: string; workspaceId: string };
+
+/** One selectable permission tier inside the permission card (需求2). */
+export interface WorkPermissionOption {
+  /** preset key fed verbatim to work_select_permission (host whitelist). */
+  value: string;
+  /** user-facing label (preset display name, or the key when unlabeled). */
+  name: string;
+  description?: string;
+}
+
+/** The permission card's authoritative state (permission_catalog_req ack data). */
+export interface PermissionSnapshot {
+  options: WorkPermissionOption[];
+  /** current preset key, or "custom" when no preset matches the knobs. */
+  current: string;
+  /** default preset for FUTURE sessions (process-level, not this session's). */
+  defaultPreset?: string;
+  /** false = the /permission write path is unavailable (cold session or the
+   *  presets service is absent) — the card renders read-only. */
+  writable: boolean;
+}
 
 /** One prompt inside a question card (desktop AskUserQuestionItem parity). */
 export interface WorkQuestionItem {

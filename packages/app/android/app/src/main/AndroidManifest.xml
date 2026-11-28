@@ -8,6 +8,22 @@
         android:name="${applicationName}"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher">
+        <!-- Android 16 (targetSdk 36) ignores orientation locks on >=600dp
+             screens and stretches the app; this opt-in restores restricted
+             resizability so the portrait UI is letterboxed there instead.
+             Per the Android docs this does NOT restore orientation locking —
+             it only restores compatibility mode / letterboxing (symptom
+             relief) — and Android 17 will REMOVE this opt-out; the long-term
+             fix is the adaptive layout (lib/ui/breakpoints.dart).
+             PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE is deliberately NOT
+             set (ruled out as irrelevant to this app). -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+            android:value="true"/>
+        <!-- Portrait fallback for pre-Android-16 devices and the first
+             frame(s) before Dart locks orientation (main.dart); same
+             portraitUp/portraitDown semantics. Ignored on >=600dp screens
+             under targetSdk 36. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -15,6 +31,7 @@
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:screenOrientation="userPortrait"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
             <!-- Specifies an Android theme to apply to this Activity as soon as

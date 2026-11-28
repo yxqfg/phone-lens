@@ -48,9 +48,25 @@ class PreviewEncoder {
     try {
       if (_iso == null) {
         final boot = ReceivePort();
-        _iso = await Isolate.spawn(_encoderMain, boot.sendPort, debugName: 'lens-preview-encoder');
-        _cmd = await boot.first.timeout(const Duration(seconds: 5)) as SendPort;
+        Isolate? spawned;
+        SendPort? cmd;
+        try {
+          spawned = await Isolate.spawn(_encoderMain, boot.sendPort, debugName: 'lens-preview-encoder');
+          cmd = await boot.first.timeout(const Duration(seconds: 5)) as SendPort;
+        } catch (_) {
+          // spawn succeeded but the handshake timed out (or spawn itself
+          // threw): kill the half-booted isolate and close the boot port, or
+          // a retry would pile a fresh spawn on top of the zombie
+          spawned?.kill(priority: Isolate.immediate);
+          boot.close();
+          rethrow;
+        }
         boot.close();
+        // commit ONLY after the handshake succeeded: a half-booted isolate
+        // must never leave _iso set with _cmd null — start() would then see
+        // _iso != null forever and never retry the handshake
+        _iso = spawned;
+        _cmd = cmd;
         _cmd!.send(_port.sendPort);
         _port.listen((msg) {
           final m = msg as List;

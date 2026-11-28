@@ -21,7 +21,7 @@ import type { WorkBridge } from "../work/bridge.js";
 import { refreshAppApkLinks, resolveLatestGiteeApk } from "./apk-link.js";
 import { buildPairingQr } from "./qr.js";
 import { VIEW_HTML } from "./static-view.js";
-import { clientKey, corsFor, deviceAuth, isAllowedHost, isLoopback, queryOf, RateLimiter } from "./auth.js";
+import { clientKey, corsFor, deviceAuth, isAllowedHost, isLoopback, isLoopbackOrigin, queryOf, RateLimiter } from "./auth.js";
 
 export interface ServerDeps {
   config: LensConfig;
@@ -107,7 +107,9 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
       return;
     }
     if (url.pathname === "/ws/view") {
-      if (!isLoopback(req)) return done(403, "Forbidden");
+      // R5-01: browser upgrades carry Origin — a hostile page dialing loopback
+      // directly must not attach a view socket; non-browser clients pass.
+      if (!isLoopback(req) || !isLoopbackOrigin(req)) return done(403, "Forbidden");
       wss.handleUpgrade(req, socket, head, (ws) => hub.attachView(ws as WebSocket, {
         onRefreshPairing: () => pairing.refresh(),
         onRenameDevice: (deviceId, name) => {
@@ -120,6 +122,10 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
     // 「工作(Beta)」uplink: paired-device auth (or loopback debugging). The
     // bridge itself re-checks the beta switch and closes 4003 when off.
     if (url.pathname === "/ws/work") {
+      // R5-01: loopback debug links are token-free, so the same Origin gate
+      // applies (a hostile page must not ride a work socket); paired-device
+      // auth and non-browser clients are unaffected.
+      if (!isLoopbackOrigin(req)) return done(403, "Forbidden");
       const q = url.searchParams;
       const deviceId = q.get("deviceId") ?? "";
       const token = q.get("token") ?? "";
@@ -153,7 +159,15 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
   // instances are noServer:true (bound in the "upgrade" handler), so retrying
   // on the same server/wss needs no rebuild.
   const preferredPort = config.server.port;
-  const candidates = [preferredPort, ...[8792, 8793, 8794, 8795, 8796, 8797, 8798, 8799, 8800].filter((p) => p !== preferredPort)];
+  // R5-05: walk preferred+1..+9 AND the fixed 8791-8800 discovery window,
+  // merged and deduped (Set keeps insertion order, preferred wins). COUPLING:
+  // client.js:70 (the browser client's discoverLensPort) scans exactly
+  // 8791-8800 — this table must stay a superset of that window or a host that
+  // fell back beyond 8800 becomes undiscoverable to the web client.
+  const candidates = [
+    preferredPort,
+    ...new Set([...Array.from({ length: 9 }, (_, i) => preferredPort + 1 + i), 8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798, 8799, 8800].filter((p) => p !== preferredPort)),
+  ];
   let boundPort: number | null = null;
   try {
     for (const port of candidates) {
@@ -191,7 +205,7 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
   if (boundPort === null) {
     // every candidate was busy: name the whole range so the boot log points
     // at the actual situation instead of just the preferred port
-    throw new Error(`无可用端口: ${preferredPort} 及 8792~8800 均被占用`);
+    throw new Error(`无可用端口: ${preferredPort}、其 +1~+9 及 8791~8800 均被占用`);
   }
   // Deliberately mutate the SHARED config object: /info, the pairing QR
   // (qr.ts), the stdout announcements and the dev banner all read
@@ -223,6 +237,13 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
       hub.dispose();
       hub.detachAll();
       deps.workBridge.dispose();
+      // R6-07: bridge.dispose() gracefully closes its clients (close(1000)),
+      // but its teardown already cleared the heartbeat/eviction guards, so a
+      // half-open work peer would sit out ws's full 30s close handshake —
+      // this explicit terminate() is the only immediate sweep left. Position:
+      // convergence acceleration, NOT a leak fix (ws's own backstop still
+      // applies when we are absent).
+      for (const client of workWss.clients) client.terminate();
       for (const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -244,7 +265,7 @@ const PENDING_TTL_MS = 24 * 60 * 60_000;
  * fresh entries, so once expired ones are gone we still evict oldest-first
  * (Map iteration order = insertion order).
  */
-function rememberReplay(ctx: RouteCtx, uploadId: string | null, body: unknown): void {
+function rememberReplay(ctx: RouteCtx, deviceId: string, uploadId: string | null, body: unknown): void {
   if (!uploadId) return;
   if (ctx.uploadReplays.size > 400) {
     for (const [k, v] of ctx.uploadReplays) if (v.expires <= Date.now()) ctx.uploadReplays.delete(k);
@@ -254,7 +275,8 @@ function rememberReplay(ctx: RouteCtx, uploadId: string | null, body: unknown): 
       ctx.uploadReplays.delete(oldest);
     }
   }
-  ctx.uploadReplays.set(uploadId, { expires: Date.now() + 10 * 60_000, body });
+  // R5-08: keyed per device (`deviceId:uploadId`) — see the /upload lookup site
+  ctx.uploadReplays.set(`${deviceId}:${uploadId}`, { expires: Date.now() + 10 * 60_000, body });
 }
 
 /** Best-effort TTL sweep for composer-staged photos (see the staging site). */
@@ -293,7 +315,10 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
 
   // ── open endpoints ────────────────────────────────────────────────────────
   if (method === "GET" && path === "/info") {
-    return sendJson(res, 200, { name: "PhoneLens 直连取景", version: hostVersion(), requiresPairing: true, serverPort: config.server.port }, cors);
+    // R5-04: the version string rides only loopback responses — LAN scanners
+    // get the service name + pairing requirement, not a fingerprint that pins
+    // the host to a specific vulnerable release.
+    return sendJson(res, 200, { name: "PhoneLens 直连取景", ...(loop ? { version: hostVersion() } : {}), requiresPairing: true, serverPort: config.server.port }, cors);
   }
 
   // Loopback: plugin-update check for the floating panel (a colored hint line,
@@ -304,7 +329,12 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   }
 
   // ── loopback-only endpoints (preview page, QR, view stream) ──────────────
-  if (!loop && (path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json" || path === "/app-settings")) {
+  // R5-01: two gates — non-loopback connections are refused as before, AND a
+  // request carrying a non-loopback Origin header (a hostile web page that
+  // dialed 127.0.0.1 directly; the Host shield cannot catch it) is refused
+  // too. No Origin header (App/curl) is unaffected.
+  const loopbackSurface = path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json" || path === "/app-settings";
+  if (loopbackSurface && (!loop || !isLoopbackOrigin(req))) {
     return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "preview surface is loopback-only");
   }
   if (method === "GET" && (path === "/" || path === "/view.html")) {
@@ -341,13 +371,21 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // device entering a valid code is never throttled, so switching phones
   // "just works" instead of hitting "too many pairing attempts".
   if (method === "POST" && path === "/pair") {
+    // R5-01: a browser page whose Origin is not loopback must not burn pairing
+    // codes / mint tokens; the App and curl send no Origin and are unaffected.
+    if (!isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.BAD_REQUEST, "cross-origin pairing refused");
     const body = await readJsonBody(req, 4096);
     const code = str(body?.code);
     const device = (body?.device ?? {}) as Record<string, unknown>;
     const deviceId = str(device.id);
-    const name = str(device.name) ?? "unnamed device";
     const model = str(device.model) ?? "";
     if (!code || !deviceId) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "code and device.id are required");
+    // R5-07: device.id becomes a devices.json key, a log fragment and a map
+    // key — constrain it to the charset the App actually generates (uuid v4)
+    // instead of accepting arbitrary bytes. name is display text: cap at 60
+    // chars, same truncation as index.ts's asText.
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "device.id must be 8-64 chars of [A-Za-z0-9_-]");
+    const name = (str(device.name) ?? "unnamed device").slice(0, 60);
     const verdict = pairing.verify(code);
     if (!verdict.ok) {
       if (!ctx.pairLimiter.allow(clientKey(req))) return sendError(res, 429, ERROR_CODES.RATE_LIMITED, "too many pairing attempts");
@@ -378,13 +416,18 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     // uploadId is attacker-controllable input and doubles as the map key.
     const rawUploadId = q.get("uploadId") ?? "";
     const uploadId = /^[\w-]{8,64}$/.test(rawUploadId) ? rawUploadId : null;
-    if (uploadId) {
-      const hit = ctx.uploadReplays.get(uploadId);
+    // R5-08: the replay key gains a device dimension — two devices must not
+    // replay each other's receipts when their queues collide on an uploadId.
+    // "@loopback" cannot collide with a real device id (ids are [A-Za-z0-9_-]).
+    const replayDeviceId = loop ? "@loopback" : (deviceAuth(req)?.deviceId ?? "");
+    const replayKey = uploadId ? `${replayDeviceId}:${uploadId}` : null;
+    if (replayKey) {
+      const hit = ctx.uploadReplays.get(replayKey);
       if (hit && hit.expires > Date.now()) {
-        log("info", `idempotent replay for upload ${uploadId.slice(0, 8)}`);
+        log("info", `idempotent replay for upload ${uploadId!.slice(0, 8)}`);
         return sendJson(res, 200, hit.body);
       }
-      ctx.uploadReplays.delete(uploadId);
+      ctx.uploadReplays.delete(replayKey);
     }
     // No upload rate limiting by design: the phone's queue uploads serially
     // and the per-photo size cap plus archive pruning bound the damage any
@@ -440,7 +483,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       // to "saved to folder / staged" labels. The `delivered` object it used
       // to ride with (sessionId per session) is dead and stays deleted.
       const droppedBody = { ok: true, attachmentId: admitted.ref.attachmentId, width: admitted.ref.width, height: admitted.ref.height, bytes: admitted.ref.bytes, storage: admitted.storage, deliverReason: "dropped-late-direct" };
-      rememberReplay(ctx, uploadId, droppedBody);
+      rememberReplay(ctx, replayDeviceId, uploadId, droppedBody);
       return sendJson(res, 200, droppedBody);
     }
 
@@ -451,7 +494,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       pending.onImage(admitted);
       log("info", `direct-to-model photo: ${name} (${admitted.ref.attachmentId})`);
       const directBody = { ok: true, attachmentId: admitted.ref.attachmentId, width: admitted.ref.width, height: admitted.ref.height, bytes: admitted.ref.bytes, storage: admitted.storage, deliverReason: "delivered-to-model" };
-      rememberReplay(ctx, uploadId, directBody);
+      rememberReplay(ctx, replayDeviceId, uploadId, directBody);
       return sendJson(res, 200, directBody);
     }
 
@@ -533,7 +576,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
         storage: admitted.storage,
         deliverReason: savedDir ? (wantComposer ? "saved-and-staged" : "saved-to-folder") : "staged-in-composer",
       };
-      rememberReplay(ctx, uploadId, replayBody);
+      rememberReplay(ctx, replayDeviceId, uploadId, replayBody);
       return sendJson(res, 200, replayBody);
     }
   }
@@ -586,10 +629,13 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // paths of its own (no system dialog in a web page), so the host walks
   // the tree instead — loopback-only, directory names only, never files.
   if (method === "GET" && path === "/fs/dirs") {
-    if (!loop) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "folder browsing is loopback-only");
+    // R5-01: Origin gate rides every loopback-only gate here (see auth.isLoopbackOrigin)
+    if (!loop || !isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "folder browsing is loopback-only");
     return sendJson(res, 200, await listDirs(url.searchParams.get("path") ?? ""), cors);
   }
   if (method === "POST" && path === "/app-settings") {
+    // R5-01: same — a foreign-origin page must not flip the beta switch or the save folder
+    if (!isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.BAD_REQUEST, "cross-origin settings change refused");
     const body = await readJsonBody(req, 4096);
     if (!body) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "invalid JSON body");
     const patch: { saveMode?: SaveMode; saveDir?: string; modelToolsEnabled?: boolean; modelToolsConfirmFree?: boolean; workBetaEnabled?: boolean } = {};
@@ -611,7 +657,8 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // phone must never be able to erase its own or a rival's pairing over the
   // LAN — only the machine's own user may drop a device.
   if (method === "POST" && path === "/devices/remove") {
-    if (!loop) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "device removal is loopback-only");
+    // R5-01: Origin gate rides the loopback gate (foreign page must not unbind devices)
+    if (!loop || !isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "device removal is loopback-only");
     const body = await readJsonBody(req, 4096);
     const deviceId = str(body?.deviceId);
     if (!deviceId) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "deviceId is required");
@@ -682,12 +729,18 @@ async function listDirs(wanted: string): Promise<{ path: string; parent: string 
 }
 
 /** Strip path separators / reserved characters so a phone-supplied upload
- *  name can never escape the target directory or hide as a dotfile. */
+ *  name can never escape the target directory or hide as a dotfile. Windows
+ *  extras (R5-06): reserved device names ("CON", "COM1"… — including with an
+ *  extension: "CON.txt" IS the console device) get an underscore prefix, and
+ *  trailing dots are peeled off (Windows silently drops them, which would
+ *  desync the existsSync probe in nextAvailableName from the real write). */
 function sanitizeFileName(input: string): string {
-  const base = basename(input)
+  let base = basename(input)
     .replace(/[<>:"|?*\u0000-\u001F]/g, "_")
     .replace(/^[\s.]+/, "")
     .trim();
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(base)) base = `_${base}`;
+  base = base.replace(/\.+$/, "");
   return base || "shot.jpg";
 }
 

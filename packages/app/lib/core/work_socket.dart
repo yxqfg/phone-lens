@@ -54,6 +54,11 @@ class WorkSocket {
   // switch — while user-driven kicks still retry once.
   bool _hostRefused = false;
   int _attempt = 0;
+  /// Set once by [dispose]: after it, connect()/kick() must stay no-ops.
+  /// Without it a late reconnect timer or foreground kick could dial a fresh
+  /// socket after teardown (the store dropped its reference — an unkillable
+  /// orphan link).
+  bool _disposed = false;
 
   static const _pingEvery = Duration(seconds: 10);
   static const _halfOpenAfter = Duration(seconds: 30);
@@ -61,6 +66,7 @@ class WorkSocket {
   bool get isConnected => _ws != null;
 
   Future<void> connect() async {
+    if (_disposed) return;
     if (_connecting || _ws != null) return;
     _closedByUser = false;
     _connecting = true;
@@ -183,8 +189,12 @@ class WorkSocket {
     _ping = null;
     // detach the listeners FIRST: a cancelled subscription never fires
     // onDone, so the dead link can't re-enter the teardown after us
-    _sub?.cancel();
+    // (same order as CameraSocket._abortConnection: local var + null out
+    // BEFORE the fire-and-forget cancel, so a re-entrant callback can't
+    // see a stale sub)
+    final sub = _sub;
     _sub = null;
+    unawaited(sub?.cancel());
     final ws = _ws;
     _ws = null;
     globalWorkLink.value = LensLinkState.disconnected;
@@ -211,6 +221,7 @@ class WorkSocket {
 
   /// Foreground/route-return kick: retry NOW instead of waiting out the timer.
   void kick() {
+    if (_disposed) return;
     if (_ws != null) {
       // connected: probe liveness immediately instead of waiting for the next
       // heartbeat tick (same as CameraSocket.kick) — a pong refreshes
@@ -226,6 +237,7 @@ class WorkSocket {
   }
 
   void dispose() {
+    _disposed = true;
     _closedByUser = true;
     _reconnect?.cancel();
     _reconnect = null;

@@ -8,6 +8,7 @@ import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
 import '../../core/update_check.dart';
 import '../../ui/background_art.dart';
+import '../../ui/theme_tokens.dart';
 import 'about_screen.dart';
 import 'settings_subpages.dart';
 
@@ -96,12 +97,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: Text(active == null ? '未配对任何电脑' : active.name),
             trailing: ValueListenableBuilder<LensLinkState>(
               valueListenable: globalLink,
-              builder: (_, link, __) => Row(
+              builder: (context, link, __) => Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (active != null) linkChip(link),
                   const SizedBox(width: 4),
-                  const Icon(Icons.chevron_right, color: Colors.white54),
+                  Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
                 ],
               ),
             ),
@@ -113,17 +114,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: Text(
               '画质:${qualityLabel(widget.store.uploadQuality)} · ${previewQualityLabel(widget.store.previewQuality)} · 裁剪 ${(widget.store.defaultCropRatio * 100).round()}%',
             ),
-            trailing: const Icon(Icons.chevron_right, color: Colors.white54),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => _pushSub(CaptureSettingsPage(store: widget.store)),
           ),
           ListTile(
             leading: const Icon(Icons.history),
             title: const Text('发送历史'),
             subtitle: Text(historyModeLabel(widget.store.historyMode)),
-            trailing: const Icon(Icons.chevron_right, color: Colors.white54),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => _pushSub(HistorySettingsPage(store: widget.store)),
           ),
-          const Divider(color: Colors.white12, height: 1),
+          ListTile(
+            leading: const Icon(Icons.dark_mode_outlined),
+            title: const Text('显示'),
+            subtitle: Text(themeModeLabel(widget.store.themeMode)),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            onTap: () => _pushSub(DisplaySettingsPage(store: widget.store)),
+          ),
+          // 工作 (Beta) 归入上面的「功能设置」组,紧随显示:默认开启后它是
+          // 一级页签,入口不该沉在检查更新/关于之后(2026-11-28 用户要求)。
+          ListTile(
+            leading: const Icon(Icons.workspaces_outline),
+            title: const Text('工作 (Beta)'),
+            subtitle: Text(widget.store.workBetaEnabled ? '已启用' : '未启用'),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            onTap: () => _pushSub(WorkBetaSettingsPage(store: widget.store, onChanged: widget.onChanged)),
+          ),
+          Divider(color: PLColors.of(context).divider, height: 1),
           // 检查更新 stays a standalone top-level action by design.
           ListTile(
             leading: _checkingUpdate
@@ -137,39 +154,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
             subtitle: Text(_currentVersion.isEmpty ? '查询应用最新版本' : '当前版本 v$_currentVersion'),
             trailing: ValueListenableBuilder<bool>(
               valueListenable: globalUpdateAvailable,
-              builder: (_, hasUpdate, __) => hasUpdate
+              builder: (context, hasUpdate, __) => hasUpdate
                   ? Row(mainAxisSize: MainAxisSize.min, children: [
-                      const Text(
+                      Text(
                         '有更新!',
-                        style: TextStyle(color: Colors.amber, fontWeight: FontWeight.bold, fontSize: 13),
+                        style: TextStyle(color: PLColors.of(context).warning, fontWeight: FontWeight.bold, fontSize: 13),
                       ),
                       const SizedBox(width: 6),
-                      const Icon(Icons.chevron_right, color: Colors.white54),
+                      Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
                     ])
-                  : const Icon(Icons.chevron_right, color: Colors.white54),
+                  : Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             ),
             onTap: _manualCheckUpdate,
           ),
           ListTile(
             leading: const Icon(Icons.info_outline),
             title: const Text('关于和帮助'),
-            subtitle: const Text('新手操作 / 连接与异常处理'),
-            trailing: const Icon(Icons.chevron_right, color: Colors.white54),
+            subtitle: const Text('新手操作 / 工作用法 / 异常处理'),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const AboutScreen()),
             ),
-          ),
-          const Divider(color: Colors.white12, height: 1),
-          ListTile(
-            leading: const Icon(Icons.workspaces_outline),
-            title: const Text('工作 (Beta)'),
-            subtitle: Text(
-              widget.store.workBetaEnabled
-                  ? '已启用 · 该功能处于实验期，仅作预览测试'
-                  : '未启用 · 该功能处于实验期，仅作预览测试',
-            ),
-            trailing: const Icon(Icons.chevron_right, color: Colors.white54),
-            onTap: () => _pushSub(WorkBetaSettingsPage(store: widget.store, onChanged: widget.onChanged)),
           ),
             ],
           ),

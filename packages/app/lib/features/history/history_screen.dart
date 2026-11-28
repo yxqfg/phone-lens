@@ -7,6 +7,7 @@ import 'package:gal/gal.dart';
 
 import '../../core/api.dart';
 import '../../core/open_with.dart';
+import '../../ui/theme_tokens.dart';
 
 /// 历史记录页:
 /// - 发送历史 (包含留档图片、多选删除、清空全部)
@@ -377,7 +378,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       children: [
                         Text(item.fileName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600), textAlign: TextAlign.center),
                         const SizedBox(height: 8),
-                        const Text('该文件非纯文本/图片格式', style: TextStyle(fontSize: 12, color: Colors.white38)),
+                        Builder(builder: (ctx) => Text('该文件非纯文本/图片格式', style: TextStyle(fontSize: 12, color: PLColors.of(ctx).textTertiary))),
                         const SizedBox(height: 24),
                         SizedBox(
                           width: 180,
@@ -457,13 +458,13 @@ class _HistoryScreenState extends State<HistoryScreen> {
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: _currentTab == 0 ? FontWeight.bold : FontWeight.normal,
-                color: _currentTab == 0 ? Colors.white : Colors.white38,
+                color: _currentTab == 0 ? PLColors.of(context).textPrimary : PLColors.of(context).textTertiary,
               ),
             ),
           ),
         ),
         const SizedBox(width: 4),
-        const Text('|', style: TextStyle(color: Colors.white24, fontSize: 13)),
+        Text('|', style: TextStyle(color: PLColors.of(context).textDisabled, fontSize: 13)),
         const SizedBox(width: 4),
         InkWell(
           borderRadius: BorderRadius.circular(8),
@@ -479,7 +480,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
               style: TextStyle(
                 fontSize: 16,
                 fontWeight: _currentTab == 1 ? FontWeight.bold : FontWeight.normal,
-                color: _currentTab == 1 ? Colors.white : Colors.white38,
+                color: _currentTab == 1 ? PLColors.of(context).textPrimary : PLColors.of(context).textTertiary,
               ),
             ),
           ),
@@ -547,7 +548,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     ? '已开启「不留任何痕迹」,发送不会留记录\n(可在 设置 → 发送历史 中更改)'
                     : '还没有发送记录',
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white54),
+                style: TextStyle(color: PLColors.of(context).textTertiary),
               ),
             )
           : ListView.builder(
@@ -584,7 +585,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         )
                       : Icon(
                           hasImage ? Icons.image_outlined : (ok ? Icons.check_circle : Icons.error_outline),
-                          color: hasImage ? Colors.lightBlueAccent : (ok ? Colors.green : Colors.red),
+                          color: hasImage ? PLColors.of(context).accent : (ok ? PLColors.of(context).success : PLColors.of(context).danger),
                         ),
                   title: Text(it['name'] as String? ?? '(未命名)'),
                   subtitle: Text(
@@ -612,7 +613,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                           ? '已发送+存档'
                                           : '已发送',
                               style: TextStyle(
-                                color: !ok ? Colors.red : (savedToFolder ? Colors.lightBlueAccent : Colors.green),
+                                color: !ok ? PLColors.of(context).danger : (savedToFolder ? PLColors.of(context).accent : PLColors.of(context).success),
                                 fontSize: 12,
                               ),
                             ),
@@ -668,11 +669,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
         ],
       ),
       body: downloads.isEmpty
-          ? const Center(
+          ? Center(
               child: Text(
                 '暂无工作下载文件\n(在工作会话中点击文件下载后将在此留存)',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white38, height: 1.5),
+                style: TextStyle(color: PLColors.of(context).textTertiary, height: 1.5),
               ),
             )
           : ListView(
@@ -683,16 +684,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                     child: Row(
                       children: [
-                        const Icon(Icons.folder_outlined, size: 14, color: Colors.white38),
+                        Icon(Icons.folder_outlined, size: 14, color: PLColors.of(context).textTertiary),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
                             entry.key,
-                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white54),
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: PLColors.of(context).textTertiary),
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        Text('${entry.value.length}', style: const TextStyle(fontSize: 11, color: Colors.white24)),
+                        Text('${entry.value.length}', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled)),
                       ],
                     ),
                   ),
@@ -704,16 +705,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
                             ? Icons.image_outlined
                             : Icons.insert_drive_file_outlined,
                         size: 20,
-                        color: _isImageFile(item.fileName) ? const Color(0xFF81D4FA) : Colors.white38,
+                        color: _isImageFile(item.fileName) ? PLColors.of(context).accent : PLColors.of(context).textTertiary,
                       ),
                       title: Text(item.fileName, style: const TextStyle(fontSize: 13, fontFamily: 'monospace')),
                       subtitle: Text(
                         '${_fmtSize(item.size)} · ${_fmtTime(item.downloadedAt)}',
-                        style: const TextStyle(fontSize: 11, color: Colors.white24),
+                        style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled),
                       ),
                       trailing: IconButton(
                         icon: const Icon(Icons.delete_outline, size: 18),
-                        color: Colors.white38,
+                        color: PLColors.of(context).textTertiary,
                         onPressed: () => _deleteSingleDownload(item),
                       ),
                       onTap: () => _openDownloadedFileViewer(item),

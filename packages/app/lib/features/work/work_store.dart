@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/api.dart';
+import '../../core/work_cache.dart';
 import '../../core/work_socket.dart';
 
 /// One renderable row of the mirrored conversation.
@@ -16,6 +18,7 @@ class WorkItem {
     required this.kind,
     this.text = '',
     this.toolName,
+    this.callId,
     this.argsText,
     this.resultText,
     this.toolOk,
@@ -26,6 +29,7 @@ class WorkItem {
     this.usage,
     this.contextLabel,
     this.images = const [],
+    this.files = const [],
     this.commandName,
     this.commandArgs,
     this.commandId,
@@ -37,10 +41,16 @@ class WorkItem {
   });
 
   final String key;
-  /// user | assistant | tool | context | command
+  /// user | assistant | tool | context | command | reasoning
+  /// (reasoning = 需求3 思维链行,只归 WorkTurnGroup.reasoningRows / loose
+  /// flush,永不作为正文渲染)
   final String kind;
   String text;
   String? toolName;
+  /// tool rows only: the host `callId` this row was folded from (links the
+  /// row back to its tool/call). UI never renders it and must not depend on
+  /// it for layout.
+  final String? callId;
   String? argsText;
   String? resultText;
   /// tool rows only: null while running, true/false after the result lands.
@@ -62,9 +72,12 @@ class WorkItem {
   /// context rows only: human label of the injected message's source kind.
   String? contextLabel;
   /// user rows: images that rode the message. Optimistic rows carry the real
-  /// bytes (sent from this phone); rows rebuilt from durable events carry
-  /// name-only placeholders — never re-fetched just to render history.
+  /// bytes (sent from this phone); rows rebuilt from durable events carry the
+  /// durable ref only — the store fills their bytes lazily from the asset
+  /// cache / `attachment_read`, never eagerly for the whole history.
   List<WorkImage> images;
+  /// user rows: arbitrary files that rode the message (`file` content blocks).
+  List<WorkFileAttachment> files;
   /// command rows (/xxx): parsed pieces + execution outcome.
   String? commandName;
   String? commandArgs;
@@ -114,9 +127,24 @@ class WorkTurnGroup {
   bool get open => endReason == null;
   /// Call-order tool rows (the expandable detail lines).
   final List<WorkItem> toolRows = [];
+  /// 需求3:本回合思维链行(durable assistant/message 的 reasoning 块 + live
+  /// 归档段兜底)。永不进 [notes]/[answer]——纯思考回合不吞行、也绝不把
+  /// 思维链提升成正文;展开区「思考 N 段」小节逐条渲染。
+  final List<WorkItem> reasoningRows = [];
+  /// 思维链总字符数(各段 text 长度和,getter 即时汇总)。
+  int get reasoningChars => reasoningRows.fold(0, (n, r) => n + r.text.length);
   /// Intermediate assistant narration; on turn/end the LAST non-empty one is
   /// promoted out as the exposed final answer.
   final List<WorkItem> notes = [];
+  /// Assistant rows promoted OUT of this group: the promoted answer is
+  /// removed from [notes] and emitted as a top-level `kind == 'assistant'`
+  /// row after the wrapper; the group-side handle stays here so the rail's
+  /// summary can fall back to it once [notes] is empty. UI is read-only on
+  /// this list.
+  final List<WorkItem> answer = [];
+  /// Whether the group's trailing row is a tool row (summary-line fold
+  /// bookkeeping; defaults false).
+  bool trailerIsTool = false;
   /// seq of the newest workspace/changes event inside this turn (the phone
   /// pulls the host's line-count summary against it).
   int? changesSeq;
@@ -127,10 +155,93 @@ class WorkTurnGroup {
 }
 
 /// Image attached to a user message row.
+///
+/// Two populations, deliberately distinguished:
+/// - rows this phone just sent carry real [bytes] (until the durable echo
+///   replaces the optimistic row);
+/// - rows rebuilt from the journal carry only the durable reference —
+///   [attachmentId] + [mediaType] + declared size/dimensions, never pixels.
+///
+/// The second population is what used to degrade into a permanent grey
+/// placeholder. [attachmentId] is what lets the store pull the pixels back
+/// once (`attachment_read`) and keep them in the on-disk asset cache, so the
+/// card survives re-entry, restarts and cache hydration.
 class WorkImage {
-  WorkImage({required this.name, this.bytes});
+  WorkImage({
+    required this.name,
+    this.bytes,
+    this.attachmentId,
+    this.mediaType,
+    this.size,
+    this.width,
+    this.height,
+  });
+
   final String name;
   final Uint8List? bytes;
+
+  /// Durable store id from the journal (`attachment.attachmentId`). Null only
+  /// for optimistic rows, which always have [bytes] instead.
+  final String? attachmentId;
+
+  /// `image/jpeg` | `image/png` | … as verified by the host.
+  final String? mediaType;
+
+  /// Declared encoded byte length (host-verified, useful before the fetch).
+  final int? size;
+  final int? width;
+  final int? height;
+
+  /// The durable reference in exactly the shape `attachment_read` expects.
+  Map<String, dynamic>? get durableRef {
+    final id = attachmentId;
+    if (id == null || id.isEmpty) return null;
+    return {
+      'attachmentId': id,
+      if (mediaType != null) 'mediaType': mediaType,
+      'bytes': size ?? 0,
+      'width': width ?? 0,
+      'height': height ?? 0,
+      if (name.isNotEmpty) 'name': name,
+    };
+  }
+}
+
+/// Arbitrary file attached to a user message row (dsh `file` content block).
+///
+/// `FileAttachmentRef` carries only `{attachmentId, name, bytes}` — no media
+/// type — so the UI derives its icon from the extension.
+class WorkFileAttachment {
+  WorkFileAttachment({
+    required this.name,
+    this.attachmentId,
+    this.bytes,
+    this.size = 0,
+  });
+
+  final String name;
+  final String? attachmentId;
+  final Uint8List? bytes;
+  final int size;
+
+  /// Lower-case extension without the dot ('' when there is none).
+  String get ext {
+    final i = name.lastIndexOf('.');
+    if (i <= 0 || i == name.length - 1) return '';
+    return name.substring(i + 1).toLowerCase();
+  }
+
+  String get sizeLabel {
+    if (size <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    var v = size.toDouble();
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return '${v < 10 && i > 0 ? v.toStringAsFixed(1) : v.round()} ${units[i]}';
+  }
 }
 
 /// Outgoing image attachment (pre-compressed on the phone, base64 on the wire).
@@ -139,6 +250,14 @@ class WorkSendAttachment {
   final Uint8List bytes;
   final String name;
   final String mediaType;
+}
+
+/// Outgoing arbitrary file (base64 on the wire; the host stages it through its
+/// own `fileUploads` service and the prompt cites the returned receipt).
+class WorkSendFile {
+  const WorkSendFile({required this.bytes, required this.name});
+  final Uint8List bytes;
+  final String name;
 }
 
 /// Slash-command descriptor for the composer popup.
@@ -168,9 +287,12 @@ class WorkMentionSession {
 }
 
 class WorkMentionResult {
-  WorkMentionResult({required this.files, required this.sessions});
+  WorkMentionResult({required this.files, required this.sessions, this.degraded});
   final List<WorkMentionFile> files;
   final List<WorkMentionSession> sessions;
+  /// 1.2.0:host 的降级标记。`'no-agent'` = 会话在电脑端尚未激活,文件候选
+  /// 来自工作目录直读(会话候选为空)——面板据此给出原因而不是「无匹配」。
+  final String? degraded;
 }
 
 class WorkSessionRow {
@@ -182,6 +304,51 @@ class WorkSessionRow {
   bool blank;
   /// Working directory (host-side grouping key).
   String? cwd;
+}
+
+/// One workspace row riding `session_list.workspaces` (contract A1): the
+/// desktop workspace-registry entity projected for phone-side grouping.
+/// Field names are BYTE-FOR-BYTE identical to the host's TS interface
+/// (packages/phone-lens/src/types.ts `WorkWorkspaceRow`) — four sites share
+/// this contract (host/types/mock/App). `title` is optional purely as
+/// defense — the dsh side guarantees a non-empty defaultWorkspaceTitle, so
+/// real rows always carry it. Old hosts omit the field entirely → this side
+/// degrades to pure cwd buckets (empty list = 现状).
+class WorkWorkspaceRow {
+  WorkWorkspaceRow({required this.workspaceId, required this.path, this.title});
+  final String workspaceId;
+  final String path;
+  final String? title;
+}
+
+/// Renderable session-list group produced by [WorkStore.buildSessionGroups]
+/// (pure function, unit-testable). 0-member groups (registry rows without
+/// sessions) still render a header with "+" — empty-group hardening (V1 P6).
+class WorkSessionGroup {
+  WorkSessionGroup({required this.key, required this.title, this.repPath, required this.members});
+  /// Group key = WorkStore.normPath(cwd / registry path), or the literal
+  /// [WorkStore.ungroupedGroupKey] for the trailing ungrouped pseudo-group
+  /// (all bare-cwd sessions fold there — desktop-tree "未分组" parity).
+  final String key;
+  /// Header display name: registry title first, else cwd basename.
+  final String title;
+  /// Representative path for the header "+" (createSession cwd): registry
+  /// path first, else the first member's cwd; null for the ungrouped
+  /// pseudo-group (no single cwd to create a session in, no "+")
+  /// (no "+" there).
+  final String? repPath;
+  final List<WorkSessionRow> members;
+}
+
+/// Mutable accumulation bucket behind [WorkStore.buildSessionGroups].
+class _SessionGroupDraft {
+  _SessionGroupDraft({required this.key, required this.title, this.repPath, this.registry = false});
+  final String key;
+  final String title;
+  final String? repPath;
+  /// true = bucket seeded from a registry row (0 members still render).
+  final bool registry;
+  final List<WorkSessionRow> members = [];
 }
 
 /// One row of the host's `work_devices` presence broadcast (lane-08 §3.1):
@@ -211,11 +378,43 @@ class _PendingAck {
   final DateTime deadline;
 }
 
+/// One row of the host's `approval_state.pending[]` (需求4:富化后含
+/// kind/toolName/callId/reason/displayReason/questionCount/answerable/
+/// expiresAt;旧 host 只有 id/toolName/reason —— 其余字段全部缺省容错)。
 class WorkApproval {
-  WorkApproval({required this.id, this.toolName, this.reason});
+  WorkApproval({
+    required this.id,
+    this.toolName,
+    this.reason,
+    this.kind,
+    this.displayReason,
+    this.questionCount,
+    this.answerable,
+    this.expiresAt,
+  });
   final String id;
   final String? toolName;
   final String? reason;
+  /// 'approval' | 'question';null = host 未标注(旧 host)。
+  final String? kind;
+  final String? displayReason;
+  /// question 待办里的问题数(只读镜像显示用;null = host 未给)。
+  final int? questionCount;
+  /// null = host 未标注(旧 host 或未知);false = 手机腿已超时,本机不可
+  /// 代答(只读镜像);true = 本机可答 —— 此时真卡片应经 approval_request
+  /// 落在 [WorkStore.pendingRequests],这里只作镜像。
+  final bool? answerable;
+  /// host 侧到期毫秒时间戳;null = host 未给。
+  final int? expiresAt;
+}
+
+/// 回答一次审批/提问的结果(需求4改动7):[error] = 可显示的失败文案
+/// (null = 已接受);[gone] = host 报「该请求已结束(可能在电脑端已处理)」
+/// —— 卡已从 pendingRequests 移除,UI 侧提示后随 notifier 消失。
+class WorkAnswerOutcome {
+  WorkAnswerOutcome({this.error, this.gone = false});
+  final String? error;
+  final bool gone;
 }
 
 /// One interactive card (approval / question) pushed by the host's waterfall
@@ -230,6 +429,7 @@ class WorkInteraction {
     this.reason,
     this.displayReason,
     this.questions = const [],
+    this.answerable,
   });
   final String id;
   /// 'approval' | 'question'
@@ -241,6 +441,9 @@ class WorkInteraction {
   final String? reason;
   final String? displayReason;
   final List<WorkQuestion> questions;
+  /// 需求4:null = 可答(默认);false = 手机腿已超时,真卡片降级只读态
+  /// (answerApproval/answerQuestion 收到「已超时关闭」时本端就地翻转)。
+  bool? answerable;
 
   /// Local state: this phone already sent an answer (button stays visible but
   /// disabled until approval_resolved arrives).
@@ -302,6 +505,62 @@ class WorkModelCatalog {
     }
     return null;
   }
+
+  /// 需求2:模型搜索纯函数(UI 无状态直接调用)。query 空返回原 [groups];
+  /// model 的 name/id/description 命中保留该 model;provider 的 name/id 命中
+  /// 保留整组;只返回非空组。大小写不敏感、trim 后包含匹配。
+  List<WorkModelGroup> search(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return groups;
+    bool hit(String? s) => s != null && s.toLowerCase().contains(q);
+    final out = <WorkModelGroup>[];
+    for (final g in groups) {
+      if (hit(g.name) || hit(g.id)) {
+        out.add(g);
+        continue;
+      }
+      final models = g.models.where((m) => hit(m.name) || hit(m.id) || hit(m.description)).toList();
+      if (models.isNotEmpty) out.add(WorkModelGroup(id: g.id, name: g.name, models: models));
+    }
+    return out;
+  }
+}
+
+/// 需求2:permission_catalog_req ack 里一个可选权限档位。value 是 host 白名单
+/// 键(work_select_permission 原样回传),name 是 host 给的显示名。
+class WorkPermissionOption {
+  WorkPermissionOption({required this.value, required this.name, this.description});
+  final String value;
+  final String name;
+  final String? description;
+}
+
+/// 需求2:权限卡权威快照(permission_catalog_req ack data)。null = 尚未拉取或
+/// 旧 host 静默丢弃该类型(UI 侧显示「电脑端插件需要升级」)。
+class WorkPermissionState {
+  WorkPermissionState({
+    required this.options,
+    required this.current,
+    this.defaultPreset,
+    this.writable = false,
+  });
+  /// 可选档位(host 目录为空时可能是空列表——UI 兜底提示)。
+  final List<WorkPermissionOption> options;
+  /// 当前档位键;host 约定无预设匹配时为 'custom'。
+  final String current;
+  /// 未来会话的默认档位(进程级,非本会话)。
+  final String? defaultPreset;
+  /// false = 会话未激活或宿主写路径不可用——卡片只读。
+  final bool writable;
+
+  WorkPermissionState copyWith({List<WorkPermissionOption>? options, String? current, String? defaultPreset, bool? writable}) {
+    return WorkPermissionState(
+      options: options ?? this.options,
+      current: current ?? this.current,
+      defaultPreset: defaultPreset ?? this.defaultPreset,
+      writable: writable ?? this.writable,
+    );
+  }
 }
 
 class WorkFileEntry {
@@ -311,20 +570,180 @@ class WorkFileEntry {
   final int? size;
 }
 
+/// 1.2.1:会话统计快照(host `session_stats_req` ack data)。
+///
+/// 字段全部可空——它们是 dsh 三个独立投影(host 侧折叠)的并集,旧 host、
+/// `migration-required` 的缓存提示、或提供方从未上报 usage 的会话都只会
+/// 带回一部分。卡片按组显示「—」,绝不把缺失当 0。
+///
+/// 派生口径与桌面逐条对齐(dsh-client-ui-chat StatsPills +
+/// dsh-client-ui-conversation ContextMeter):
+/// - 上下文:`projectedTokens ?? pressureTokens` 除以 `contextWindow`,
+///   `min(100, round(...))`(projected 含压缩后的 surface 增量重估);
+/// - 命中:`cacheRead / (uncachedInput + cacheRead + cacheWrite)`,
+///   四舍五入但不把 partial hit 夸成 100;
+/// - 速度:`decodeTokens / (decodeMs / 1000)`,整条日志平均(桌面同口径)。
+class WorkSessionStats {
+  const WorkSessionStats({
+    this.contextWindow,
+    this.pressureTokens,
+    this.projectedTokens,
+    this.uncachedInputTokens,
+    this.outputTokens,
+    this.cacheReadTokens,
+    this.cacheWriteTokens,
+    this.turns,
+    this.steps,
+    this.llmMs,
+    this.toolMs,
+    this.ttftMs,
+    this.ttftSteps,
+    this.decodeMs,
+    this.decodeTokens,
+  });
+
+  factory WorkSessionStats.fromJson(Map<String, dynamic> data) {
+    int? n(Object? v) => v is num && v.isFinite && v >= 0 ? v.toInt() : null;
+    return WorkSessionStats(
+      contextWindow: n(data['contextWindow']),
+      pressureTokens: n(data['pressureTokens']),
+      projectedTokens: n(data['projectedTokens']),
+      uncachedInputTokens: n(data['uncachedInputTokens']),
+      outputTokens: n(data['outputTokens']),
+      cacheReadTokens: n(data['cacheReadTokens']),
+      cacheWriteTokens: n(data['cacheWriteTokens']),
+      turns: n(data['turns']),
+      steps: n(data['steps']),
+      llmMs: n(data['llmMs']),
+      toolMs: n(data['toolMs']),
+      ttftMs: n(data['ttftMs']),
+      ttftSteps: n(data['ttftSteps']),
+      decodeMs: n(data['decodeMs']),
+      decodeTokens: n(data['decodeTokens']),
+    );
+  }
+
+  /// 最新路由的上下文容量(provider 在 `request/context` 里声明)。
+  final int? contextWindow;
+  /// 最近一次 provider 采样的 request prompt 规模(输入 + 缓存读 + 缓存写)。
+  final int? pressureTokens;
+  /// pressureTokens + 采样后 surface 增减的启发式重估;压缩后会变小。
+  final int? projectedTokens;
+  /// 整条日志的四个互斥桶。
+  final int? uncachedInputTokens;
+  final int? outputTokens;
+  final int? cacheReadTokens;
+  final int? cacheWriteTokens;
+  /// 整条日志的回合/步数与墙钟(毫秒)。
+  final int? turns;
+  final int? steps;
+  final int? llmMs;
+  final int? toolMs;
+  final int? ttftMs;
+  final int? ttftSteps;
+  final int? decodeMs;
+  final int? decodeTokens;
+
+  /// 下一次请求的 prompt 规模 token;两个候选都没有 → null。
+  int? get usedTokens => projectedTokens ?? pressureTokens;
+
+  /// 上下文占比(0-100 整数);分子或容量缺一 → null(桌面同判据)。
+  int? get contextPercent {
+    final used = usedTokens;
+    final win = contextWindow;
+    if (used == null || win == null || win <= 0) return null;
+    return math.min(100, (used / win * 100).round());
+  }
+
+  /// 缓存命中率(0-100 整数,整条日志口径);无计费输入 → null。
+  int? get cacheHitPercent {
+    final read = cacheReadTokens;
+    final uncached = uncachedInputTokens;
+    final write = cacheWriteTokens;
+    if (read == null || uncached == null || write == null) return null;
+    final denom = read + uncached + write;
+    if (denom <= 0) return null;
+    if (read >= denom) return 100;
+    // 分母口径下的真实命中:partial hit 不四舍五入成 100(桌面同一条铁律)
+    return math.min(99, (read / denom * 100).round());
+  }
+
+  /// 输出速度(tok/s);没有带 outputTokens 的计时步 → null。
+  double? get tokensPerSecond {
+    final ms = decodeMs;
+    final tok = decodeTokens;
+    if (ms == null || tok == null || ms <= 0) return null;
+    return tok / (ms / 1000);
+  }
+
+  /// 是否至少有一组可展示的读数(全空 = ack 声称成功但没数据)。
+  bool get isEmpty => contextPercent == null && cacheHitPercent == null && tokensPerSecond == null && turns == null;
+}
+
+/// 需求6:快照加载阶段(加载文案分级)。旧 host 无 session_snapshot_begin/
+/// kind 字段 → 永远停在 idle/downloadingFull 两态,文案退化为现行样式。
+enum WorkSnapshotPhase {
+  /// 未在加载。
+  idle,
+  /// 已收到 session_snapshot_begin(host 正在读会话文件,首片未到)。
+  readingHost,
+  /// full 语义首帧已到,分片下载中(转圈已撤,UI 切进度文案)。
+  downloadingFull,
+  /// 增量合并中(有缓存 hydrate / delta 帧)。
+  applyingDelta,
+  /// 快照完成。
+  done,
+}
+
+/// 需求6:快照加载进度(已收到事件数 + host 声明的总量,旧 host 无总量)。
+class WorkSnapshotProgress {
+  const WorkSnapshotProgress({this.receivedEvents = 0, this.totalEvents});
+  final int receivedEvents;
+  final int? totalEvents;
+}
+
+/// 需求6:加载超 20 秒的兜底文案(UI 据此显示「重试/返回列表」按钮)。
+const String kWorkSnapshotSlowFinalHint = '加载较慢，可返回列表稍后再试';
+
 /// 「工作(Beta)」client state: owns the work websocket, folds durable events +
 /// live stream frames into renderable rows, and relays phone→host requests.
 ///
 /// Everything is request-driven (the host never speaks for the user), and the
 /// whole store is inert until [attach] — no socket, no subscriptions, nothing.
 class WorkStore {
-  WorkStore._();
+  WorkStore._() {
+    // 需求4:informationalPending 是 approvals × pendingRequests 的纯派生,
+    // 两个源 notifier 任意一个写入即重算(detach/subscribe/work_hello 的清卡
+    // 因此天然传导,无需各写入点手动同步)。
+    approvals.addListener(_rederiveInformational);
+    pendingRequests.addListener(_rederiveInformational);
+  }
   static final instance = WorkStore._();
+
+  /// 需求4改动3:只读镜像 = approvals 中 answerable==false 的条目,或
+  /// 「没有对应真卡片」(id 不在 pendingRequests)的条目 —— 后者涵盖旧 host
+  /// (无 answerable 字段)与 answerable:true 但 payload 卡未到达两种情形,
+  /// 前者 UI 显示为「手机端已超过可接管时限」终态。
+  void _rederiveInformational() {
+    final cardIds = {for (final c in pendingRequests.value) c.id};
+    informationalPending.value = [
+      for (final a in approvals.value)
+        if (a.answerable == false || !cardIds.contains(a.id)) a,
+    ];
+  }
 
   WorkSocket? _socket;
   LensStore? _store;
   Timer? _kickDebounce;
 
   final ValueNotifier<List<WorkSessionRow>> sessions = ValueNotifier([]);
+  /// Desktop workspace-registry rows riding `session_list.workspaces`
+  /// (contract A1): the session-list groups are keyed against these — a
+  /// 0-member registry row still renders a header with "+" (empty-group
+  /// hardening, V1 P6). Old hosts omit the field → stays empty forever =
+  /// grouping degrades to pure cwd buckets (现状). Broadcast data shares the
+  /// same treatment as [sessions]: cleared on detach.
+  final ValueNotifier<List<WorkWorkspaceRow>> workspaces = ValueNotifier([]);
   final ValueNotifier<bool> loadingSessions = ValueNotifier(false);
   final ValueNotifier<String?> sessionListError = ValueNotifier(null);
   Timer? _sessionListTimer;
@@ -332,12 +751,57 @@ class WorkStore {
   final ValueNotifier<String?> subscribedId = ValueNotifier(null);
   final ValueNotifier<bool> loadingSnapshot = ValueNotifier(false);
   final ValueNotifier<String?> snapshotError = ValueNotifier(null);
-  Timer? _snapshotTimer;
+  // 需求6:加载文案分级——phase/进度/慢提示三个 notifier + 停滞看门狗
+  // (原「订阅后 12 秒硬超时」改为「每收到帧重置、连续约 10 秒无帧才报」)。
+  final ValueNotifier<WorkSnapshotPhase> snapshotPhase = ValueNotifier(WorkSnapshotPhase.idle);
+  final ValueNotifier<WorkSnapshotProgress> snapshotProgress =
+      ValueNotifier(const WorkSnapshotProgress());
+  final ValueNotifier<String?> snapshotSlowHint = ValueNotifier(null);
+  Timer? _snapshotStallTimer;
+
+  // 需求6:订阅对账簿记——代际计数(旧订阅的迟到帧一律丢弃)、当前订阅的
+  // reqId(帧 reqId 对账;null/帧无 reqId = 放行,兼容旧 host)、本订阅是否
+  // 按增量语义发送(sinceSeq)且缓存可信、以及进度/速率窗口状态。
+  int _subscribeGen = 0;
+  String? _subscribeReqId;
+  bool _subscribeDelta = false;
+  /// 本次订阅周期内本地是否拥有(或将收到)完整视图——只有 true 才允许在
+  /// done 时 markComplete,防止「只收到 delta 的残缺事件集」被标成完整缓存。
+  bool _snapshotOwnsFull = false;
+  int _snapshotReceived = 0;
+  int _snapshotBytesSeen = 0;
+  /// 本次订阅周期内已收到的快照分片序号(host 1-based:chunkIndex/chunkTotal)。
+  /// 大快照被 host 按字节切成多片时,每片都带 kind/reset=false 语义——封口必须
+  /// 等分片到齐,否则「只剩最后一片」会被误标成完整缓存。每次发起订阅
+  /// (_sendSubscribe)与首片重置时清空。
+  final Set<int> _snapshotChunksSeen = {};
+  /// distrust 且本帧是 delta 时已重发过一次全量订阅的会话:每个订阅周期最多
+  /// 重试一次(防 host 持续回 delta 时无限重订);全量基线封口后复位。
+  final Set<String> _distrustRetried = {};
+  DateTime? _snapshotStartAt;
+  Duration _rateMark = Duration.zero;
+  int _rateMarkBytes = 0;
+
+  // 需求6:会话本地缓存(serverKey 维度懒初始化;init 失败时保持 null =
+  // 一切退化为现行全量直连路径)。
+  WorkCache? _cache;
+  String? _cacheServerKey;
 
   final ValueNotifier<List<WorkItem>> items = ValueNotifier([]);
   /// Live streaming buffer for the in-flight assistant reply (the phone's own
   /// conflate: chunks land here and the UI reads the latest value per frame).
   final ValueNotifier<String> streamingText = ValueNotifier('');
+  /// G1(B5-1·M1): 思维链实时缓冲——上游协议里 reasoning-delta 与 text-delta
+  /// 的文本字段同名都叫 text，按字段取值会把思维链混进正文流（直出+裸拼接）。
+  /// 分道后思维链进独立 notifier，由渲染层自监听（work_screen _StreamingRow
+  /// 分区渲染：默认收起为固定占位行），不再推动正文流高度。
+  final ValueNotifier<String> streamingReasoning = ValueNotifier('');
+  /// 需求3:live 思维链段归档,`<sessionId>:t<turn>` → 文本。turn 边界
+  /// (stream start / stream end→tail refresh 双清)把 [streamingReasoning]
+  /// 的当前值转入此 map,供 _refold 在 durable journal 缺该回合 reasoning 时
+  /// 兜底并入组(防重复:durable 已折叠即跳过并入);durable turn/end、
+  /// detach、subscribe(其他会话)清理——会话命名空间规则与 [_liveTurn] 同款。
+  final Map<String, String> _liveReasoningByTurn = {};
   final ValueNotifier<bool> agentRunning = ValueNotifier(false);
   /// Reason of the last observed turn/end (completed / interrupted / error /
   /// max-tokens / aborted …), surfaced as a status chip under the timeline.
@@ -346,11 +810,24 @@ class WorkStore {
   /// Interactive cards (approval/question) with real payloads — the old
   /// kind-only [approvals] mirror stays as the fallback for old hosts.
   final ValueNotifier<List<WorkInteraction>> pendingRequests = ValueNotifier([]);
+  /// 需求4:只读镜像待办 —— [approvals] 里「手机腿已超时(answerable:false)」
+  /// 或「没有对应真卡片」的条目,由 _rederiveInformational 从 approvals ×
+  /// pendingRequests 派生。绝不并进 [pendingRequests]:那里的卡会被
+  /// _hasPendingQuestion 当真提问消费、也会被 approval_state 的
+  /// interactionIds 对账(744-757 段)当作已 settle 删掉。
+  final ValueNotifier<List<WorkApproval>> informationalPending = ValueNotifier([]);
   /// Devices currently connected to the host (work_devices broadcast, lane-08
   /// §3.1) — data source for the in-chat devices sheet. Cleared on detach.
   final ValueNotifier<List<WorkDeviceRow>> devices = ValueNotifier([]);
   final ValueNotifier<WorkModelCatalog?> catalog = ValueNotifier(null);
   final ValueNotifier<Map<String, String>?> currentModel = ValueNotifier(null);
+  /// 需求2:权限卡快照(PermissionSnapshot)。null = 未拉取/旧 host——入口 sheet
+  /// 权限卡显示兜底文案。detach/subscribe 清空(会话命名空间规则同 currentModel)。
+  final ValueNotifier<WorkPermissionState?> permissionState = ValueNotifier(null);
+  /// 1.2.1:会话统计(上下文占比 / 缓存命中 / 输出速度)。null = 未拉取或旧
+  /// host 静默丢弃 `session_stats_req`(入口卡显示「—」)。detach/subscribe
+  /// 清空——同一个 notifier 绝不跨会话残留(同 permissionState 的命名空间规则)。
+  final ValueNotifier<WorkSessionStats?> sessionStats = ValueNotifier(null);
   final ValueNotifier<bool> loadingOlder = ValueNotifier(false);
   bool hasMoreHistory = false;
 
@@ -359,6 +836,15 @@ class WorkStore {
   /// session's numbers silently swallow another session's events. Echoes
   /// (seq=-1) bypass this.
   final Map<String, Set<int>> _seenSeqs = {};
+  /// Turn number of the agent turn currently streaming, PER SESSION (dsh
+  /// counts turns per session — same D4 namespace rule as _seenSeqs above:
+  /// keyed by bare sessionId, values never mix across sessions). Recorded
+  /// from stream `start` frames; drives _refold's synthetic live-turn group
+  /// when the durable turn/start fell outside the paging window. Cleared by
+  /// the matching durable turn/end, subscribe (other sessions only) and
+  /// detach — a mid-turn stream `end` or a running:false session_state does
+  /// NOT clear it: a multi-stream turn is not over at its first segment.
+  final Map<String, int> _liveTurn = {};
   /// Durable events not yet folded into rows (refold happens per frame tick).
   final List<Map<String, dynamic>> _pendingEvents = [];
   /// Live echoes (seq=-1), folded AFTER every durable event so an echo can
@@ -378,18 +864,49 @@ class WorkStore {
   /// already adopted by the live echo), the real thumbnails are restored from
   /// here — the durable event carries only attachment names, no bytes.
   final Map<String, List<WorkImage>> _sentImageBytes = {};
-  /// Per-turn expand overrides (group key → user's manual open/closed). Lives
-  /// here, not on the group: groups are rebuilt on every refold. null entries
-  /// never occur — absence means "follow the default rule".
+  /// Per-turn expand overrides (group key → user's manual open/closed), KEYS
+  /// NAMESPACED PER SESSION as `<sessionId>:<groupKey>` — dsh restarts turn
+  /// numbers per session, so bare keys like `t1` let session A's tap pop
+  /// session B's fold (audit S2-03). Lives here, not on the group: groups
+  /// are rebuilt on every refold. Absence means collapsed — the ONLY default
+  /// (no rule auto-expands a turn); cleared for other sessions on subscribe
+  /// and entirely on detach.
   final Map<String, bool> _turnExpand = {};
+  /// Namespaced map key for [groupKey] — the ONLY way [_turnExpand] is read
+  /// or written, so the key format never leaks to callers (UI keeps passing
+  /// the bare group.key).
+  String _turnExpandKey(String groupKey) => '${subscribedId.value ?? ''}:$groupKey';
+  /// 问题 4：已判定「提问结束」而全量提升正文的回合（键与 [_turnExpand] 相同：
+  /// `<sessionId>:<groupKey>`）。粘性写：一旦该回合在提问待答期间被判定并
+  /// 提升，后续用户回答/模型续写的 refold 仍保持正文在组外，不会折回去
+  /// 闪烁。纯内存态——detach 清空、subscribe 按会话前缀过滤（同 [_turnExpand]
+  /// 的 S2-03 隔离教训）。
+  final Map<String, bool> _planExposed = {};
+  /// Session-list group fold overrides (group key → user's manual
+  /// open/closed), keys are the BARE group key (WorkStore.normPath cwd /
+  /// registry path, or the literal ungroupedGroupKey) — the session list is not scoped
+  /// to any one session, so unlike [_turnExpand] there is no
+  /// `<sessionId>:` prefix. absence = follow the default rule (any member
+  /// running → expanded, else collapsed); NEVER auto-written — only a
+  /// header tap writes here, so a poll-driven running flip can never stomp
+  /// a manual state. Cross-launch memory: prefs (`lens.workGroupExpand`)
+  /// is the persistence layer, [attach] preloads it — detach/subscribe
+  /// clear-lists deliberately DON'T touch this map (the _turnExpand
+  /// precedent: fold overrides survive re-subscribe of the same list).
+  final Map<String, bool> _groupExpand = {};
   /// workspace-changes line-count summaries keyed by `<sessionId>:<seq>` —
   /// seq is per-session (recheck-3), so a bare-seq key leaked one session's
   /// "edited N files" summary into another (lane-06 issue-1).
   final Map<String, Map<String, dynamic>> _changesCache = {};
-  final Set<int> _changesInflight = {};
-  /// Coalescing buffer for stream chunks (see _ingestStreamFrame) — chunks
-  /// land here and a 50ms timer flushes them into streamingText once.
-  final StringBuffer _streamBuf = StringBuffer();
+  /// Same `<sessionId>:<seq>` key as the cache: a bare-seq inflight set let
+  /// one session's pending summary suppress the same seq in another session.
+  final Set<String> _changesInflight = {};
+  /// Coalescing buffers for stream chunks (see _ingestStreamFrame) — chunks
+  /// land here and a 50ms timer flushes them into streamingText /
+  /// streamingReasoning once. G1(B5-1·M1): 双缓冲按 chunk type 分道（正文 /
+  /// 思维链），同一个 50ms 定时器同步 flush。
+  final StringBuffer _streamBufText = StringBuffer();
+  final StringBuffer _streamBufReasoning = StringBuffer();
   Timer? _streamFlushTimer;
   /// True while the work WS is down mid-session: the chat view shows an
   /// inline banner (the top-bar link chip lives on the session list only) and
@@ -417,6 +934,35 @@ class WorkStore {
   // captures what the store would send instead of touching WorkSocket.
   void feedFrameForTest(Map<String, dynamic> frame) => _onFrame(frame);
   void Function(Map<String, dynamic> frame)? sendSinkForTest;
+  /// Test-only: drive one durable-shaped event through the normal ingest
+  /// path (merge → sort → refold) without a socket — same entry the
+  /// session_event/work_hello frames reach via [feedFrameForTest].
+  @visibleForTesting
+  void debugIngestEventForTest(Map<String, dynamic> ev) => _ingestEvent(ev);
+  /// Test-only: 注入带 rootOverride 目录的 WorkCache(生产走 attach 的
+  /// serverKey 懒初始化;测试环境没有 path_provider 平台通道)。
+  @visibleForTesting
+  void debugUseCacheForTest(WorkCache cache) {
+    _cache = cache;
+    _cacheServerKey = 'test';
+  }
+
+  /// Test-only seam for [_messageParts]: the durable content-block parser is
+  /// private, and its behaviour (which ref fields survive, how file blocks are
+  /// split out) is exactly what the attachment cache depends on.
+  (List<String>, List<WorkImage>, List<WorkFileAttachment>) debugParseMessagePartsForTest(dynamic msg) =>
+      _messageParts(msg);
+
+  /// 存储管理:清空全部工作会话缓存(含其他电脑/旧 IP 遗留的目录)。
+  /// 纯本地操作,不影响电脑端会话;下次进入会话按全量重新拉取。
+  Future<void> purgeWorkCache() async {
+    final cache = _cache;
+    if (cache != null) {
+      await cache.purgeAll();
+    } else {
+      await WorkCache.purgeDirectory();
+    }
+  }
 
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
@@ -432,10 +978,23 @@ class WorkStore {
     if (s == null) return;
     if (_socket != null && _host == s.host && _port == s.port && s.deviceId == _deviceId && s.token == _token) return;
     detach();
+    // 组折叠跨启动记忆：重新绑定时从 prefs 预载（幂等 no-op return 已在上
+    // 方短路，不会重复读）。detach 不清 _groupExpand——这里是唯一的重载点。
+    _groupExpand
+      ..clear()
+      ..addAll(_store?.workGroupExpand ?? {});
     _host = s.host;
     _port = s.port;
     _deviceId = s.deviceId;
     _token = s.token;
+    // 需求6:serverKey 变化则切缓存目录并预热索引(fire-and-forget——未就绪
+    // 时 subscribe 的 hydrate 直接跳过,退化全量直连,不阻塞 UI)。
+    final cacheKey = WorkCache.serverKeyFor(host: s.host, port: s.port, deviceId: s.deviceId);
+    if (_cacheServerKey != cacheKey) {
+      _cacheServerKey = cacheKey;
+      final cache = _cache ??= WorkCache();
+      unawaited(cache.init(cacheKey));
+    }
     loadingSessions.value = sessions.value.isEmpty;
     sessionListError.value = null;
     _socket = WorkSocket(host: s.host, port: s.port, deviceId: s.deviceId, token: s.token, onFrame: _onFrame)
@@ -449,10 +1008,19 @@ class WorkStore {
 
   void detach() {
     _sessionListTimer?.cancel();
-    _snapshotTimer?.cancel();
+    _snapshotStallTimer?.cancel();
+    _snapshotStallTimer = null;
+    _subscribeReqId = null;
+    _snapshotStartAt = null;
+    snapshotPhase.value = WorkSnapshotPhase.idle;
+    snapshotProgress.value = const WorkSnapshotProgress();
+    snapshotSlowHint.value = null;
     _streamFlushTimer?.cancel();
     _streamFlushTimer = null;
-    _streamBuf.clear();
+    // G1(B5-1·M1): 双缓冲随 detach 双清；streamingReasoning 与 streamingText
+    // 同待遇（detach resets EVERY in-memory state——跨会话残留思维链同理）
+    _streamBufText.clear();
+    _streamBufReasoning.clear();
     _kickDebounce?.cancel();
     _kickDebounce = null;
     linkDown.value = false;
@@ -466,8 +1034,12 @@ class WorkStore {
     _socket = null;
     subscribedId.value = null;
     sessions.value = [];
+    // broadcast 数据与 sessions 同待遇（contract A1）：清空后旧 host 的
+    // 缺省恒空 = 分组退化为纯 cwd 桶。
+    workspaces.value = [];
     items.value = [];
     streamingText.value = '';
+    streamingReasoning.value = ''; // G1(B5-1·M1): 与 streamingText 同待遇双清
     agentRunning.value = false;
     approvals.value = [];
     pendingRequests.value = [];
@@ -477,18 +1049,36 @@ class WorkStore {
     loadingOlder.value = false;
     catalog.value = null;
     currentModel.value = null;
+    permissionState.value = null; // 需求2:权限快照随 detach 全清
+    sessionStats.value = null; // 1.2.1:统计同属会话命名空间
     devices.value = [];
     _seenSeqs.clear();
     _pendingEvents.clear();
     _pendingEchoes.clear();
     _pendingRows.clear();
     _sentImageBytes.clear();
+    _snapshotChunksSeen.clear();
+    _distrustRetried.clear();
+    // 在途请求就地以 null 完成：detach 后 socket 已 dispose，ack 永远不会
+    // 到达，future 完成 = 等价超时语义（调用方拿到 null）。同时 _request 的
+    // Future.timeout 内部 Timer 会随 future 完成被取消——若只 clear map，
+    // 这类 12 秒 FakeTimer 会一直挂着，在 testWidgets 的 !timersPending
+    // 不变量处炸掉每个走 subscribe 的 widget 测试。
+    for (final p in _pendingAcks.values) {
+      if (!p.completer.isCompleted) p.completer.complete(null);
+    }
     _pendingAcks.clear();
     _statusAcks.clear();
     _changesCache.clear();
     _changesInflight.clear();
     _commandsCache = null;
     _tailClearPending = false;
+    // detach resets EVERY in-memory fold state: expand overrides (also
+    // retires any pre-namespace bare keys) and the live-turn marker.
+    _turnExpand.clear();
+    _planExposed.clear();
+    _liveTurn.clear();
+    _liveReasoningByTurn.clear(); // 需求3:归档思维链随 detach 全清
   }
 
   /// The beta switch flipped: on → bind (live, no restart), off → unbind.
@@ -513,8 +1103,12 @@ class WorkStore {
     if (sid != null && _socket?.isConnected == true) {
       // re-subscribe of a session we still hold rows for: carry sinceSeq so
       // the host can skip the already-folded prefix (contract 3)
-      final since = _maxSeenSeq();
-      _send({'type': 'session_subscribe', 'reqId': _newReqId(), 'sessionId': sid, if (since != null && since > 0) 'sinceSeq': since});
+      // 需求6:走 _sendSubscribe(更新订阅 reqId 簿记 + ack 对账),内存已有
+      // 全量 → 增量语义不影响 markComplete 判定(_snapshotOwnsFull 不动)。
+      _sendSubscribe(sid, since: _maxSeenSeq());
+      // 需求4改动6:回前台顺手拉一次待办富化状态(新 reqId;旧 host 不回 ack
+      // → 12 秒静默超时,unawaited 不阻塞 UI、不报错)
+      unawaited(requestPendingInteractions());
     }
   }
 
@@ -576,8 +1170,9 @@ class WorkStore {
         if (sid != null) {
           // reconnect, not a fresh entry: items/_seenSeqs survived, so ask the
           // host to skip the already-folded prefix (contract 3 sinceSeq)
-          final since = _maxSeenSeq();
-          _send({'type': 'session_subscribe', 'reqId': _newReqId(), 'sessionId': sid, if (since != null && since > 0) 'sinceSeq': since});
+          // 需求6:走 _sendSubscribe(订阅 reqId 簿记随重连刷新,后续快照帧
+          // 才能通过对账)
+          _sendSubscribe(sid, since: _maxSeenSeq());
         }
         break;
       case 'session_list':
@@ -585,6 +1180,32 @@ class WorkStore {
         loadingSessions.value = false;
         sessionListError.value = null;
         _ingestSessionList(frame['sessions'] as List<dynamic>? ?? []);
+        // contract A1: optional registry rows; old hosts omit the field —
+        // null 缺省 = 置空列表（旧 host 退化，不区分'不支持'与'为空'）
+        _ingestWorkspaces(frame['workspaces'] as List<dynamic>?);
+        // 需求6 GC:归档集合命中即删缓存;「明确不在列表也不在归档集合」
+        // 连续 2 次确认后删(旧 host 无归档集合字段 → null,只按列表对账)
+        final archivedIds = (frame['archivedSessionIds'] as List<dynamic>?)?.map((e) => e.toString()).toSet();
+        _gcCacheOnSessionList(
+          {for (final r in sessions.value) r.sessionId},
+          archivedIds,
+        );
+        break;
+      case 'session_snapshot_begin':
+        // 需求6:新 host 在推快照分片前先发 begin(host 正在读会话文件)——
+        // UI 切「电脑端正在读取会话」文案;旧 host 无此帧,天然不触发。
+        final bsid = frame['sessionId'] as String?;
+        final breq = frame['reqId']?.toString();
+        if (bsid == subscribedId.value && (breq == null || breq == _subscribeReqId)) {
+          _snapshotStartAt ??= DateTime.now();
+          _armSnapshotStallWatch();
+          snapshotPhase.value = WorkSnapshotPhase.readingHost;
+          final t = (frame['eventTotal'] as num?)?.toInt();
+          snapshotProgress.value = WorkSnapshotProgress(
+            receivedEvents: snapshotProgress.value.receivedEvents,
+            totalEvents: t ?? snapshotProgress.value.totalEvents,
+          );
+        }
         break;
       case 'session_snapshot':
         _ingestSnapshot(frame);
@@ -607,9 +1228,22 @@ class WorkStore {
         break;
       case 'approval_state':
         if (frame['sessionId'] != subscribedId.value) break;
+        // 需求4:富化字段(kind/displayReason/questionCount/answerable/
+        // expiresAt)全部缺省容错 —— 旧 host 不带新字段时 answerable 保持
+        // null(UI 显示「正在同步待办详情…」而非误判只读)。informationalPending
+        // 随 approvals 写入经 _rederiveInformational 自动重算。
         approvals.value = ((frame['pending'] as List<dynamic>? ?? []))
             .whereType<Map<String, dynamic>>()
-            .map((p) => WorkApproval(id: p['id']?.toString() ?? '', toolName: p['toolName']?.toString(), reason: p['reason']?.toString()))
+            .map((p) => WorkApproval(
+                  id: p['id']?.toString() ?? '',
+                  toolName: p['toolName']?.toString(),
+                  reason: p['reason']?.toString(),
+                  kind: p['kind']?.toString(),
+                  displayReason: p['displayReason']?.toString(),
+                  questionCount: p['questionCount'] is num ? (p['questionCount'] as num).toInt() : null,
+                  answerable: p['answerable'] is bool ? p['answerable'] as bool : null,
+                  expiresAt: p['expiresAt'] is num ? (p['expiresAt'] as num).toInt() : null,
+                ))
             .toList();
         // contract 4 reconciliation: when the frame carries the host's live
         // interaction ids, drop our settled cards the resolved broadcast
@@ -630,6 +1264,8 @@ class WorkStore {
       case 'session_archived':
         if (frame['sessionId'] != subscribedId.value) break;
         archivedBanner.value = '该会话已在电脑端归档，无法继续对话';
+        // 需求6 GC:会话已归档 → 本地缓存一并删除
+        unawaited(_cache?.delete(frame['sessionId']?.toString() ?? ''));
         break;
       case 'session_unarchived':
         // contract 2: the archive was lifted while we sat in the session —
@@ -669,6 +1305,17 @@ class WorkStore {
           };
         }
         break;
+      case 'permission_changed':
+        // 需求2:权限档位广播(电脑端切换、手机自己切换的回环、宿主内部变更)。
+        // 只有 sessionId 匹配的才并进快照——错误会话不串台(同 model_changed 的
+        // 订阅路由规则);permissionState 为 null(尚未 loadPermission/旧 host)
+        // 时忽略,下一次 loadPermission 会带回权威值。
+        if (frame['sessionId'] == subscribedId.value) {
+          final cur = permissionState.value;
+          final p = frame['permission']?.toString() ?? '';
+          if (cur != null && p.isNotEmpty) permissionState.value = cur.copyWith(current: p);
+        }
+        break;
       case 'commands_changed':
         _commandsCache = null;
         break;
@@ -680,7 +1327,11 @@ class WorkStore {
   void _ingestAck(Map<String, dynamic> frame) {
     final reqId = frame['reqId'] as String?;
     final ok = frame['ok'] == true;
-    final data = frame['data'] as Map<String, dynamic>?;
+    // a non-map data payload must not throw the cast here (it would surface
+    // as a zone error and skip the pending-row bookkeeping below) — treat it
+    // as absent
+    final rawData = frame['data'];
+    final data = rawData is Map<String, dynamic> ? rawData : null;
     final reason = frame['reason'] as String?;
     if (reqId == null) return;
     final pending = _pendingAcks.remove(reqId);
@@ -722,7 +1373,10 @@ class WorkStore {
         row.sendState = 'failed';
         if (row.kind == 'command' && reason != null && reason.isNotEmpty) row.commandText = reason;
       }
-      _publishItems();
+      // 行状态在原对象上就地改了，但 items 可能还从未折过这行（send 的乐观
+      // 插入现已走 _refold）——用 _refold 而非 _publishItems，保持列表内容与
+      // _pendingRows 折叠态一致（就地改的对象引用在 refold 重建后仍被复用）。
+      _refold();
     }
   }
 
@@ -752,6 +1406,22 @@ class WorkStore {
     if (wasListed && rows.isNotEmpty && !sessions.value.any((r) => r.sessionId == sid)) {
       archivedBanner.value = '该会话已在电脑端归档，无法继续对话';
     }
+  }
+
+  /// Workspace-registry rows off `session_list.workspaces` (contract A1).
+  /// 手写解析照 _ingestSessionList 风格：`whereType<Map<String, dynamic>>` +
+  /// toString 兜底 + workspaceId/path 非 empty 过滤；null/缺键 = 置空列表
+  /// （旧 host 退化为纯 cwd 分组，与空 registry 不可区分——按拍板执行）。
+  void _ingestWorkspaces(List<dynamic>? rows) {
+    workspaces.value = (rows ?? const <dynamic>[])
+        .whereType<Map<String, dynamic>>()
+        .map((r) => WorkWorkspaceRow(
+              workspaceId: r['workspaceId']?.toString() ?? '',
+              path: r['path']?.toString() ?? '',
+              title: r['title']?.toString(),
+            ))
+        .where((r) => r.workspaceId.isNotEmpty && r.path.isNotEmpty)
+        .toList();
   }
 
   Future<void> refreshSessions() async {
@@ -827,6 +1497,28 @@ class WorkStore {
     if (res == null || res['ok'] != true) {
       return res?['reason']?.toString() ?? '归档超时，电脑端可能需要升级插件';
     }
+    // 需求6 GC:归档成功 → 删该会话本地缓存(unarchive 时缓存本就该不存在,
+    // delete 幂等无副作用)
+    unawaited(_cache?.delete(sessionId));
+    return null;
+  }
+
+  /// Delete a workspace-registry row (contract C1: `work_delete_workspace`,
+  /// payload { workspaceId } — host types.ts / bridge handler / this sender
+  /// must stay byte-identical). Only removes the registry entry: folders and
+  /// session records on the PC stay put, the sessions keep rendering under
+  /// their cwd buckets. Returns null on success, else the host's rejection
+  /// reason; a null res (timeout, or an old host silently dropping the
+  /// unknown request type) falls back to the upgrade hint — same shape as
+  /// archiveSession / createSession above.
+  Future<String?> deleteWorkspace(String workspaceId) async {
+    final res = await _request({
+      'type': 'work_delete_workspace',
+      'workspaceId': workspaceId,
+    }, timeout: const Duration(seconds: 15), statusFrame: true);
+    if (res == null || res['ok'] != true) {
+      return res?['reason']?.toString() ?? '删除工作区超时，电脑端可能需要升级插件';
+    }
     return null;
   }
 
@@ -877,7 +1569,12 @@ class WorkStore {
 
   /// Allow/reject an approval card. Local-only optimistic: [WorkInteraction.answered]
   /// greys the buttons until the host broadcasts approval_resolved.
-  Future<String?> answerApproval(WorkInteraction card, bool allow) async {
+  ///
+  /// 需求4改动7:返回 [WorkAnswerOutcome] —— host 报「该请求已结束(可能在
+  /// 电脑端已处理)」→ gone=true 并从 pendingRequests 移除该卡(resolved
+  /// 广播丢失时的本端兜底);报「该请求已超时关闭」→ 该卡就地转
+  /// answerable=false 只读态保留(手机腿过期,本机不可代答)。
+  Future<WorkAnswerOutcome> answerApproval(WorkInteraction card, bool allow) async {
     final res = await _request({
       'type': 'approval_answer',
       'sessionId': subscribedId.value ?? '',
@@ -887,16 +1584,17 @@ class WorkStore {
     // res == null also covers ok:false (reason rides in the status frame but
     // the host has already settled the request either way)
     if (res == null || res['ok'] != true) {
-      return res?['reason']?.toString() ?? '发送超时，请检查连接';
+      return _answerFailureOutcome(card, res?['reason']?.toString() ?? '发送超时，请检查连接');
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
-    return null;
+    return WorkAnswerOutcome();
   }
 
   /// Submit a question card: one entry per question (selected = option labels,
-  /// custom = free text). Returns an error message or null on success.
-  Future<String?> answerQuestion(WorkInteraction card, List<Map<String, dynamic>> answers) async {
+  /// custom = free text). Returns a [WorkAnswerOutcome] (需求4改动7,语义同
+  /// [answerApproval]).
+  Future<WorkAnswerOutcome> answerQuestion(WorkInteraction card, List<Map<String, dynamic>> answers) async {
     final res = await _request({
       'type': 'question_answer',
       'sessionId': subscribedId.value ?? '',
@@ -904,27 +1602,81 @@ class WorkStore {
       'answers': answers,
     }, timeout: const Duration(seconds: 12), statusFrame: true);
     if (res == null || res['ok'] != true) {
-      return res?['reason']?.toString() ?? '发送超时，请检查连接';
+      return _answerFailureOutcome(card, res?['reason']?.toString() ?? '发送超时，请检查连接');
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
-    return null;
+    return WorkAnswerOutcome();
+  }
+
+  /// 需求4改动7共享尾:把 host 的拒绝 reason 归类 —— 「已结束」= 别端已
+  /// 处理(gone:移卡)、「已超时关闭」= 手机腿过期(真卡就地转只读保留);
+  /// 其余(超时/网络/旧 host)原样作为 error 文案返回。
+  WorkAnswerOutcome _answerFailureOutcome(WorkInteraction card, String reason) {
+    if (reason.contains('该请求已结束')) {
+      _ingestInteractionResolved(card.id);
+      return WorkAnswerOutcome(gone: true);
+    }
+    if (reason.contains('已超时关闭')) {
+      card.answerable = false;
+      pendingRequests.value = [...pendingRequests.value];
+      return WorkAnswerOutcome(error: reason);
+    }
+    return WorkAnswerOutcome(error: reason);
+  }
+
+  /// 需求4改动4/6:请求 host 重推一次当前待办的富化状态(pending_interactions_req)。
+  /// 返回 true = host 认了该类型(ack ok);false = 12 秒超时或 ok:false ——
+  /// 典型是旧 host 静默丢弃未知类型,UI 侧把只读镜像切到「插件可能版本过旧」
+  /// 文案。调用方决定是否 await;subscribe/kick 的自动补发用 unawaited。
+  Future<bool> requestPendingInteractions() async {
+    final res = await _request({
+      'type': 'pending_interactions_req',
+      'sessionId': subscribedId.value ?? '',
+    });
+    return res != null && res['ok'] != false;
   }
 
   // ── subscription + folding ────────────────────────────────────────────────
 
   void subscribe(String sessionId) {
-    if (subscribedId.value == sessionId && items.value.isNotEmpty) return;
+    if (subscribedId.value == sessionId && items.value.isNotEmpty) {
+      // 需求6:同会话重入不再纯短路——静默拉一次 delta(带 sinceSeq),保证
+      // 重新订阅仍能对账增量;items 保持不重建,UI 无感。显式重同步走
+      // [resyncSession]。
+      snapshotPhase.value = WorkSnapshotPhase.applyingDelta;
+      snapshotSlowHint.value = null;
+      _snapshotStartAt = DateTime.now();
+      _snapshotReceived = 0;
+      _snapshotBytesSeen = 0;
+      _rateMark = Duration.zero;
+      _rateMarkBytes = 0;
+      _armSnapshotStallWatch();
+      _sendSubscribe(sessionId, since: _maxSeenSeq());
+      unawaited(requestPendingInteractions());
+      return;
+    }
+    final gen = ++_subscribeGen;
     subscribedId.value = sessionId;
     items.value = [];
     _streamFlushTimer?.cancel();
     _streamFlushTimer = null;
-    _streamBuf.clear();
+    // G1(B5-1·M1): 双缓冲随 subscribe 双清；切会话不残留上一会话思维链
+    _streamBufText.clear();
+    _streamBufReasoning.clear();
     streamingText.value = '';
+    streamingReasoning.value = '';
     agentRunning.value = false;
     lastTurnEnd.value = null;
     approvals.value = [];
     pendingRequests.value = [];
+    // 需求2:权限快照随切会话清空(会话命名空间规则同 currentModel——挂着的
+    // in-flight loadPermission 完成后若已换会话,结果会被下一次拉取覆盖,此处
+    // 只保证 UI 不先显示上一会话的档位);currentModel 一并清空——修「切会话
+    // 沿用上一会话模型」的既有问题,新会话模型等 model_catalog_req/快照回填。
+    permissionState.value = null;
+    sessionStats.value = null; // 1.2.1:切会话不沿用上一会话的统计
+    currentModel.value = null;
     archivedBanner.value = null;
     _seenSeqs.clear();
     _pendingEvents.clear();
@@ -933,13 +1685,19 @@ class WorkStore {
     hasMoreHistory = false;
     loadingSnapshot.value = true;
     snapshotError.value = null;
-    _snapshotTimer?.cancel();
-    _snapshotTimer = Timer(const Duration(seconds: 12), () {
-      if (loadingSnapshot.value && items.value.isEmpty) {
-        loadingSnapshot.value = false;
-        snapshotError.value = '加载会话超时，请检查电脑端连接';
-      }
-    });
+    // 需求6:加载状态簿记重置;旧「订阅后 12 秒硬超时」改为停滞看门狗
+    // (每收到帧重置、连续约 10 秒无帧才报,见 _armSnapshotStallWatch)。
+    snapshotPhase.value = WorkSnapshotPhase.idle;
+    snapshotProgress.value = const WorkSnapshotProgress();
+    snapshotSlowHint.value = null;
+    _snapshotReceived = 0;
+    _snapshotBytesSeen = 0;
+    _snapshotStartAt = DateTime.now();
+    _rateMark = Duration.zero;
+    _rateMarkBytes = 0;
+    _snapshotOwnsFull = false;
+    _subscribeDelta = false;
+    _armSnapshotStallWatch();
     // pending rows of OTHER sessions die here; rows of THIS session survive
     // the re-entry (a failed/sending message must not vanish when the user
     // backs out and comes back). A durable echo with the same requestId later
@@ -950,7 +1708,135 @@ class WorkStore {
       if (stale) _sentImageBytes.remove(rid);
       return stale;
     });
-    _send({'type': 'session_subscribe', 'reqId': _newReqId(), 'sessionId': sessionId});
+    // fold bookkeeping of OTHER sessions dies here; THIS session's entries
+    // survive re-entry (same philosophy as the _pendingRows cleanup above).
+    // _turnExpand keys are `<sessionId>:<groupKey>` (audit S2-03) — a prefix
+    // filter is safe because sessionIds never contain ':'. _liveTurn is
+    // keyed by bare sessionId.
+    _turnExpand.removeWhere((k, _) => !k.startsWith('$sessionId:'));
+    _planExposed.removeWhere((k, _) => !k.startsWith('$sessionId:'));
+    _liveTurn.removeWhere((k, _) => k != sessionId);
+    // 需求3:归档思维链 key 是 `<sessionId>:t<turn>`,同前缀规则过滤(其他
+    // 会话的条目随切会话死亡,本会话条目存活——与 _liveTurn 同哲学)。
+    _liveReasoningByTurn.removeWhere((k, _) => !k.startsWith('$sessionId:'));
+    // 需求6 hydrate 优先:有 complete 缓存 → 先灌缓存再按缓存头部拉增量
+    // (loading 语义为 delta,不显示全量转圈);无缓存/缓存不完整 → 现行全量
+    // (订阅不带 sinceSeq)。
+    final meta = _cache?.metaFor(sessionId);
+    final hydratable = meta != null &&
+        meta.complete &&
+        meta.foldVersion == kWorkCacheFoldVersion &&
+        meta.schemaVersion == kWorkCacheSchemaVersion &&
+        meta.cachedMaxSeq >= 0;
+    if (hydratable) {
+      snapshotPhase.value = WorkSnapshotPhase.applyingDelta;
+      unawaited(_hydrate(gen, sessionId));
+    } else {
+      _snapshotOwnsFull = true; // 全量订阅,done 时才允许 markComplete
+      _sendSubscribe(sessionId);
+    }
+    // 需求4改动6:订阅后拉一次待办富化状态(host 会在 subscribe-replay 里回放
+    // 真 payload 卡,但 answerable 只读镜像要靠 approval_state 富化帧;新
+    // reqId、12 秒静默超时,unawaited 不阻塞 UI、不报错)
+    unawaited(requestPendingInteractions());
+  }
+
+  /// 需求6:显式重同步(UI 错误态的「重新加载」按钮)——无视「同会话 +
+  /// items 非空」短路,丢弃当前折叠态从缓存 hydrate + 拉增量重建。
+  void resyncSession() {
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    items.value = [];
+    subscribe(sid);
+  }
+
+  /// 需求6:统一订阅发送入口——记录 reqId(快照帧对账用)与增量语义;
+  /// ack 走 statusFrame 以拿到拒绝 reason:「会话不存在」→ 删本地缓存并
+  /// 就地报错(不再傻等停滞看门狗 10 秒)。旧 host 的 ack 形状不变,ok 缺省
+  /// true 分支静默通过。
+  ///
+  /// 不走 [_request]:它的 `future.timeout` 会创建一个 12 秒 Timer,而订阅
+  /// ack 在旧 host/测试环境下可能永远不来,testWidgets 的 !timersPending
+  /// 不变量就会被挂起的 Timer 炸掉。这里手工登记 _PendingAck(超时是惰性
+  /// 的——[_newReqId] 在下次发请求时 reap 过期条目,不建任何 Timer)。
+  /// [distrustRetry]=true 是 [_ingestSnapshot] 的 distrust 重订(每个订阅周期
+  /// 最多一次):不重置重试预算,其余入口(进入/重连/回前台/hydrate)都算新
+  /// 订阅周期,预算复位。
+  void _sendSubscribe(String sessionId, {int? since, bool distrustRetry = false}) {
+    // 新订阅 = host 的分片编号从 1 重新开始:已见分片集合必须清空,
+    // 否则上一轮残留的编号会让封口门(chunksAll)误判。
+    _snapshotChunksSeen.clear();
+    if (!distrustRetry) _distrustRetried.remove(sessionId);
+    final reqId = _newReqId();
+    _subscribeReqId = reqId;
+    _subscribeDelta = (since ?? 0) > 0;
+    final c = Completer<Map<String, dynamic>?>();
+    _statusAcks.add(reqId);
+    _pendingAcks[reqId] = _PendingAck(c, DateTime.now().add(const Duration(seconds: 12)));
+    unawaited(c.future.then((res) {
+      if (subscribedId.value != sessionId) return;
+      if (res != null && res['ok'] == false) {
+        final reason = res['reason']?.toString() ?? '';
+        if (reason.contains('会话不存在')) {
+          unawaited(_cache?.delete(sessionId));
+          _snapshotStallTimer?.cancel();
+          loadingSnapshot.value = false;
+          snapshotPhase.value = WorkSnapshotPhase.idle;
+          snapshotError.value = reason;
+        }
+      }
+    }));
+    _send({
+      'type': 'session_subscribe',
+      'reqId': reqId,
+      'sessionId': sessionId,
+      if (_subscribeDelta) 'sinceSeq': since,
+    });
+  }
+
+  /// 需求6:从缓存灌入已完成的会话日志(loading 语义为 delta,不显示全量
+  /// 转圈),再以缓存头部 seq 发订阅拉增量。load 失败(文件损坏等)→ 删残档
+  /// 回退全量订阅。gen/sid 双重校验:换代际或换会话的迟到灌入直接丢弃。
+  Future<void> _hydrate(int gen, String sessionId) async {
+    final cache = _cache;
+    if (cache == null) return;
+    final snap = await cache.load(sessionId);
+    if (gen != _subscribeGen || subscribedId.value != sessionId) return;
+    if (snap == null || snap.events.isEmpty) {
+      unawaited(cache.delete(sessionId));
+      _snapshotOwnsFull = true;
+      _sendSubscribe(sessionId);
+      return;
+    }
+    for (final e in snap.events) {
+      // cacheWrite:false——事件已在缓存文件里,灌内存即可,不要回写
+      _mergeEvent(e, cacheWrite: false);
+    }
+    _sortPendingEvents();
+    _refold();
+    _snapshotOwnsFull = true; // 缓存本身是完整前缀,增量 done 可继续 markComplete
+    snapshotPhase.value = WorkSnapshotPhase.applyingDelta;
+    if (items.value.isNotEmpty) loadingSnapshot.value = false;
+    _sendSubscribe(sessionId, since: _maxSeenSeq());
+  }
+
+  /// 需求6:停滞看门狗——每收到快照相关帧(begin/分片)重置;连续约 10 秒
+  /// 无任何帧才报「加载会话超时」。已有内容在显示(缓存灌入/delta 完成)时
+  /// 不再全屏报错,增量断流由 linkDown 横幅兜底。
+  void _armSnapshotStallWatch() {
+    _snapshotStallTimer?.cancel();
+    _snapshotStallTimer = Timer(const Duration(seconds: 10), () {
+      if (subscribedId.value == null) return;
+      if (items.value.isNotEmpty) {
+        loadingSnapshot.value = false;
+        snapshotPhase.value = WorkSnapshotPhase.done;
+        return;
+      }
+      if (!loadingSnapshot.value) return;
+      loadingSnapshot.value = false;
+      snapshotPhase.value = WorkSnapshotPhase.idle;
+      snapshotError.value = '加载会话超时，请检查电脑端连接';
+    });
   }
 
   /// Highest durable seq already folded for the CURRENT session (null = we
@@ -976,14 +1862,99 @@ class WorkStore {
     // after the user switched sessions must NOT fold its events into the new
     // timeline, let alone poison the per-session seq set.
     final fsid = frame['sessionId'] as String?;
-    if (fsid != subscribedId.value) {
+    if (fsid == null || fsid != subscribedId.value) {
       debugPrint('WorkStore: dropped stale snapshot (frame sessionId=$fsid, subscribed=${subscribedId.value})');
       return;
     }
-    _snapshotTimer?.cancel();
-    loadingSnapshot.value = false;
-    snapshotError.value = null;
+    // 需求6 对账①:帧 reqId 与当前订阅不符 = 上一代订阅的迟到分片,丢弃。
+    // tail-refresh / 旧 host 帧不带 reqId(null)→ 放行(ownership guard 已挡
+    // 跨会话污染)。
+    final frameReqId = frame['reqId']?.toString();
+    if (frameReqId != null && frameReqId != _subscribeReqId) {
+      debugPrint('WorkStore: dropped snapshot with stale reqId (frame=$frameReqId, current=$_subscribeReqId)');
+      return;
+    }
+    // 需求6 对账②:停滞看门狗重置(每收到帧重新计时,连续约 10 秒无帧才报)。
+    _snapshotStartAt ??= DateTime.now();
+    _armSnapshotStallWatch();
+
     final events = frame['events'] as List<dynamic>? ?? [];
+    final kind = frame['kind']?.toString();
+    final reset = frame['reset'] == true;
+    final headSeq = (frame['headSeq'] as num?)?.toInt();
+    // done 缺省 = true:旧 host / 单帧无分片即完整。它只是「末帧提示」——
+    // 真正的封口还要过分片/总量/hasMore/ownership 四道门(见下方 canSeal)。
+    final done = frame['done'] != false;
+    final eventTotal = (frame['eventTotal'] as num?)?.toInt();
+    // 需求6 多分片:host 对每一片都带 kind(full/delta)、chunkIndex/chunkTotal,
+    // 末片另带 done(bridge sendSnapshot)。只有首片允许执行重置清空,其余片
+    // 即使 host 再宣告 full/reset 也只能 merge——否则多片快照只剩最后一片。
+    final chunkIndex = (frame['chunkIndex'] as num?)?.toInt();
+    final chunkTotal = (frame['chunkTotal'] as num?)?.toInt();
+    final isFirstChunk = chunkIndex == null || chunkIndex <= 1;
+    final anchor = frame['anchor'] is Map ? (frame['anchor'] as Map).cast<String, dynamic>() : null;
+
+    // 需求6 对账③(拆分「主机权威声明」与「App 自身 distrust」):
+    // - hostReset:host 明确宣告 full/reset → 清空重建是安全的(帧本身是全量);
+    // - distrust:本地基线与主机分叉(头部 seq 倒退 / anchor 不符)。若本帧是
+    //   delta,它只含增量,拿它重建 = 前缀永久丢失,必须重发全量订阅。
+    final cachedMax = _maxSeenSeq() ?? _cache?.metaFor(fsid)?.cachedMaxSeq;
+    final hostReset = reset || kind == 'full';
+    final distrust = (headSeq != null && cachedMax != null && headSeq < cachedMax) ||
+        !_anchorMatches(fsid, anchor);
+    final frameIsDelta = kind == 'delta' || (kind == null && _subscribeDelta);
+    var degradedNoSeal = false;
+    if (distrust && frameIsDelta && !hostReset) {
+      // 本帧不得当作重建基线:丢弃本帧事件,清空本地折叠态与缓存,重发一次
+      // 不带 sinceSeq 的全量订阅(新 reqId);全量快照会覆盖这段空窗。
+      _seenSeqs.remove(fsid);
+      _pendingEvents.clear();
+      _pendingEchoes.clear();
+      if (_cache != null) unawaited(_cache!.delete(fsid));
+      _snapshotOwnsFull = false;
+      if (_distrustRetried.add(fsid)) {
+        _subscribeDelta = false;
+        _sendSubscribe(fsid, distrustRetry: true);
+        return;
+      }
+      // 已重试过仍 distrust:退化为「清空 + 按本帧重建 + 不封口」,不再重订。
+      // 不封口保证下次进入重新全量拉取,前缀不会永久丢失。
+      degradedNoSeal = true;
+    }
+    final needFullReset = hostReset || distrust;
+    // 非首片即使 host 带 full/reset 也不清空,直接 merge(防御多片快照)。
+    if (needFullReset && isFirstChunk) {
+      _seenSeqs.remove(fsid);
+      _pendingEvents.clear();
+      _pendingEchoes.clear();
+      if (_cache != null) unawaited(_cache!.delete(fsid));
+      _snapshotOwnsFull = !degradedNoSeal;
+      _snapshotChunksSeen.clear();
+    }
+
+    // 需求6 加载语义分化(旧「第一帧即撤 loading」):
+    // - delta(帧 kind=='delta',或旧 host 无 kind 但本订阅按增量发送):
+    //   不撤 loading 提示,阶段切「正在进行增量更新」;
+    // - full / 全量重建:撤转圈,UI 改走进度文案(downloadingFull)。
+    final deltaMode = !needFullReset && frameIsDelta;
+    if (deltaMode) {
+      snapshotPhase.value = WorkSnapshotPhase.applyingDelta;
+      snapshotError.value = null;
+    } else {
+      loadingSnapshot.value = false;
+      snapshotError.value = null;
+      snapshotPhase.value = WorkSnapshotPhase.downloadingFull;
+    }
+
+    // 进度与慢提示(需求6 文案分级的数据源)
+    _snapshotReceived += events.length;
+    _snapshotBytesSeen = (frame['bytesTotal'] as num?)?.toInt() ?? _snapshotBytesSeen;
+    snapshotProgress.value = WorkSnapshotProgress(
+      receivedEvents: _snapshotReceived,
+      totalEvents: eventTotal ?? snapshotProgress.value.totalEvents,
+    );
+    _evalSnapshotSlowHint();
+
     // merge: snapshots carry the newest window (tail); dedupe by seq, keep order
     for (final e in events) {
       if (e is Map<String, dynamic>) _mergeEvent(e);
@@ -991,10 +1962,128 @@ class WorkStore {
     _sortPendingEvents();
     hasMoreHistory = frame['hasMore'] == true;
     _refold();
+    // 分片到账记录:封口前必须保证 chunkTotal 片全部见过(chunksAll)。
+    if (chunkIndex != null) _snapshotChunksSeen.add(chunkIndex);
+    // 需求6 封口门:done 只是「末帧提示」;还必须是末片、分片/事件全部到齐、
+    // 没有降级 hasMore 窗口、且本订阅拥有完整视图(_snapshotOwnsFull——纯
+    // delta 补丁不允许把残缺事件集标成完整缓存)。旧 host 无 chunk 字段且无
+    // done 字段(单帧全量)时四门全过 = 保持原行为,不打死旧 host。
+    final isLastChunk = (chunkTotal != null && chunkIndex != null) ? chunkIndex >= chunkTotal : done;
+    final chunksAll = chunkTotal == null || _snapshotChunksSeen.length >= chunkTotal;
+    final receivedAll = eventTotal == null || _snapshotReceived >= eventTotal;
+    final canSeal = isLastChunk &&
+        chunksAll &&
+        receivedAll &&
+        frame['hasMore'] != true &&
+        _snapshotOwnsFull;
+    // delta 模式的 loading 收尾与封口解耦:有内容可看即撤转圈,即便本帧
+    // 不满足封口条件(缺分片/缺事件)也不把 UI 挂在全屏 loading 上。
+    if (deltaMode && items.value.isNotEmpty) loadingSnapshot.value = false;
+    if (canSeal) {
+      if (_cache != null) {
+        String? title;
+        String? cwd;
+        for (final r in sessions.value) {
+          if (r.sessionId == fsid) {
+            title = r.title;
+            cwd = r.cwd;
+            break;
+          }
+        }
+        unawaited(_cache!.markComplete(fsid, headSeq: headSeq ?? _maxSeenSeq(), title: title, cwd: cwd));
+      }
+      snapshotPhase.value = WorkSnapshotPhase.done;
+      // 全量基线已封口:本会话的 distrust 重试预算复位(下次分叉还能重订)。
+      if (hostReset) _distrustRetried.remove(fsid);
+    }
+  }
+
+  /// 需求6 对账④:anchor 是 host 从其 journal 取出的一条 {seq,type,time}——
+  /// 与本地同 seq 条目比对 type/time,不符 = 本地缓存已与主机分叉,必须
+  /// 回退全量。本地没有该 seq(缓存只覆盖更早/更晚窗口)→ 无从比对,放行。
+  bool _anchorMatches(String fsid, Map<String, dynamic>? anchor) {
+    if (anchor == null) return true;
+    final seq = (anchor['seq'] as num?)?.toInt();
+    if (seq == null || seq < 0) return true;
+    final seen = _seenSeqs[fsid];
+    if (seen == null || !seen.contains(seq)) return true;
+    Map<String, dynamic>? local;
+    for (final e in _pendingEvents) {
+      if ((e['seq'] as num?)?.toInt() == seq) {
+        local = e;
+        break;
+      }
+    }
+    if (local == null) return true;
+    final anchorType = anchor['type']?.toString();
+    final localType = local['type']?.toString();
+    if (anchorType != null && localType != null && anchorType != localType) return false;
+    final anchorTime = (anchor['time'] as num?)?.toInt();
+    final localTime = (local['time'] as num?)?.toInt();
+    if (anchorTime != null && localTime != null && anchorTime != localTime) return false;
+    return true;
+  }
+
+  /// 需求6:慢提示评估(每帧驱动,无额外定时器)——优先级:超 20 秒兜底 >
+  /// 0 字节仍在读 > 3 秒窗口速率 < 约 32KB/s。旧 host 无 bytesTotal(字节
+  /// 信息缺失)→ 速率档不评估,不瞎猜。
+  void _evalSnapshotSlowHint() {
+    final start = _snapshotStartAt;
+    if (start == null) return;
+    final elapsed = DateTime.now().difference(start);
+    if (elapsed > const Duration(seconds: 20)) {
+      snapshotSlowHint.value = kWorkSnapshotSlowFinalHint;
+      return;
+    }
+    if (_snapshotBytesSeen == 0 && elapsed > const Duration(seconds: 5)) {
+      snapshotSlowHint.value = '电脑端正在读取会话，请稍候…';
+      return;
+    }
+    if (_snapshotBytesSeen > 0) {
+      final inWindow = elapsed - _rateMark;
+      if (inWindow >= const Duration(seconds: 3)) {
+        final deltaBytes = _snapshotBytesSeen - _rateMarkBytes;
+        if (deltaBytes >= 0) {
+          final bps = deltaBytes / (inWindow.inMilliseconds / 1000.0);
+          snapshotSlowHint.value = bps < 32 * 1024 ? '网络较慢，仍在下载…' : null;
+        }
+        _rateMark = elapsed;
+        _rateMarkBytes = _snapshotBytesSeen;
+      }
+    }
+  }
+
+  /// 需求6 GC:session_list 驱动的缓存回收——
+  /// - 新 host 的 archivedSessionIds 命中即删;
+  /// - 「明确不在列表也不在归档集合」连续 2 次确认后删(计数持久化在缓存
+  ///   index 里);
+  /// - 列表为空(host 抖动)永远不删,沿用 wasListed 保护哲学。
+  void _gcCacheOnSessionList(Set<String> listedIds, Set<String>? archivedIds) {
+    final cache = _cache;
+    if (cache == null) return;
+    if (listedIds.isEmpty) return; // 空列表不当「全归档」处理
+    for (final sid in cache.cachedSessionIds()) {
+      if (archivedIds != null && archivedIds.contains(sid)) {
+        unawaited(cache.delete(sid));
+        continue;
+      }
+      if (listedIds.contains(sid)) {
+        cache.setMissingStreak(sid, 0);
+        continue;
+      }
+      final streak = (cache.metaFor(sid)?.missingStreak ?? 0) + 1;
+      if (streak >= 2) {
+        unawaited(cache.delete(sid));
+      } else {
+        cache.setMissingStreak(sid, streak);
+      }
+    }
   }
 
   /// Fold one durable-shaped event; live echoes (seq=-1) update in place.
-  void _mergeEvent(Map<String, dynamic> ev) {
+  /// [cacheWrite]=false 时不落缓存(hydrate 回灌——事件已在缓存文件里,
+  /// 再 append 会触发一次无意义的整文件重写)。
+  void _mergeEvent(Map<String, dynamic> ev, {bool cacheWrite = true}) {
     final seq = (ev['seq'] as num?)?.toInt() ?? -1;
     if (seq >= 0) {
       // per-session namespace (recheck-3: dsh seq restarts at 0 per session);
@@ -1006,6 +2095,12 @@ class WorkStore {
       // event (a snapshot of N events used to pay N full-list sorts:
       // O(N²·log N), seconds of CPU on long sessions — recheck-4 P2b)
       _pendingEvents.add(ev);
+      // 需求6:durable 事件追加进缓存(seq=-1 live 帧/乐观行/图片字节永不落盘;
+      // debounce 800ms 由 WorkCache 控制)
+      if (cacheWrite) {
+        final sid = subscribedId.value;
+        if (sid != null && _cache != null) unawaited(_cache!.append(sid, [ev]));
+      }
     } else {
       // live echo (seq=-1): kept in its OWN list. Mixing it into _pendingEvents
       // let the -1 sort to the HEAD of the fold order, so the echo folded
@@ -1032,30 +2127,55 @@ class WorkStore {
       case 'start':
         _streamFlushTimer?.cancel();
         _streamFlushTimer = null;
-        _streamBuf.clear();
-        streamingText.value = '';
+        _streamBufText.clear();
+        _streamBufReasoning.clear();
+        // G3(B5-1·M3)+G1(B5-1·M1): start 语义拆开——思维链段照常清空（渲染回
+        // 固定占位行），正文保留等待 end→tail refresh 的同帧交换（:1277 一带
+        // _refold 与清空同帧，无重复显示窗口）。防跨 turn 残留：start 带 turn
+        // 字段，turn 变化（含上一 turn 已被 durable turn/end 清出 _liveTurn）
+        // 时连正文一起双清——新回合的流不得叠在上一回合正文上。
+        // 需求3:清空改为先归档再清——step 边界的思维链段转入
+        // _liveReasoningByTurn,供 _refold 在 journal 缺 reasoning 时兜底并入。
+        final newTurn = (frame['turn'] as num?)?.toInt();
+        final prevTurn = _liveTurn[subscribedId.value ?? ''];
+        _archiveLiveReasoning(prevTurn ?? newTurn);
+        streamingReasoning.value = '';
+        if (newTurn != null && prevTurn != newTurn) streamingText.value = '';
+        // record the live turn number for _refold's synthetic group; shapes
+        // without it record nothing → the fold degrades to flat rows
+        if (newTurn != null) _liveTurn[subscribedId.value ?? ''] = newTurn;
         agentRunning.value = true;
         break;
       case 'chunk':
         // coalesce chunks behind a short timer: each chunk used to fire a
         // value change immediately (string concat + full-list rebuild + full
         // markdown reparse) — hundreds of times per second on fast streams
-        _streamBuf.write(_extractChunkText(frame['chunk']));
+        // G1(B5-1·M1): 按 chunk type 分道写双缓冲，同一个 50ms 定时器
+        final (textPart, reasoningPart) = _extractChunkParts(frame['chunk']);
+        if (textPart.isNotEmpty) _streamBufText.write(textPart);
+        if (reasoningPart.isNotEmpty) _streamBufReasoning.write(reasoningPart);
         _streamFlushTimer ??= Timer(const Duration(milliseconds: 50), _flushStreamBuffer);
         break;
       case 'end':
         // flush synchronously first: the durable rows below replace the live
         // buffer, and dropping unflushed bytes would eat the reply's tail
+        // G1(B5-1·M1): 双路同步 flush——两路余量各自并入，丢字节即吃尾巴
         _streamFlushTimer?.cancel();
         _streamFlushTimer = null;
-        if (_streamBuf.isNotEmpty) {
-          streamingText.value = streamingText.value + _streamBuf.toString();
-          _streamBuf.clear();
+        if (_streamBufText.isNotEmpty) {
+          streamingText.value = streamingText.value + _streamBufText.toString();
+          _streamBufText.clear();
+        }
+        if (_streamBufReasoning.isNotEmpty) {
+          streamingReasoning.value = streamingReasoning.value + _streamBufReasoning.toString();
+          _streamBufReasoning.clear();
         }
         final outcome = frame['outcome'];
         if (outcome is Map<String, dynamic> && outcome['kind'] == 'abandoned') {
           // the stream died without a durable record — drop the live buffer
+          // G1(B5-1·M1): 双清（流已死，思维链占位也不留）
           streamingText.value = '';
+          streamingReasoning.value = '';
         }
         // committed: the durable rows arrive via the tail refresh below; the
         // live buffer must yield to them the moment the merge lands (otherwise
@@ -1068,9 +2188,16 @@ class WorkStore {
 
   void _flushStreamBuffer() {
     _streamFlushTimer = null;
-    if (_streamBuf.isEmpty) return;
-    streamingText.value = streamingText.value + _streamBuf.toString();
-    _streamBuf.clear();
+    // G1(B5-1·M1): 双缓冲同一次 Timer 回调各自 flush（两路 ValueNotifier 同
+    // 帧赋值合并调度，一次 rebuild——无分帧风险）
+    if (_streamBufText.isNotEmpty) {
+      streamingText.value = streamingText.value + _streamBufText.toString();
+      _streamBufText.clear();
+    }
+    if (_streamBufReasoning.isNotEmpty) {
+      streamingReasoning.value = streamingReasoning.value + _streamBufReasoning.toString();
+      _streamBufReasoning.clear();
+    }
   }
 
   /// WS died mid-session (link loss, not a user detach): raise the in-chat
@@ -1088,8 +2215,9 @@ class WorkStore {
   /// the durable records (assistant/message, tool results, turn/end reason)
   /// land without a full snapshot reload.
   /// Set when a stream end asked the pending tail refresh to also drop the
-  /// live buffer — later _refreshTail() callers (agent status etc.) must NOT
-  /// erase this flag, they only ever add to the pending refresh.
+  /// live buffers (text + reasoning, G1 双清) — later _refreshTail() callers
+  /// (agent status etc.) must NOT erase this flag, they only ever add to the
+  /// pending refresh.
   bool _tailClearPending = false;
 
   void _refreshTail({bool clearStreaming = false}) {
@@ -1101,18 +2229,45 @@ class WorkStore {
       _tailClearPending = false;
       final sid = subscribedId.value;
       if (sid == null || !(_socket?.isConnected ?? false)) {
-        if (clear) streamingText.value = '';
+        // G1(B5-1·M1): clear 双清（正文/思维链同帧交给 durable 或一起落空）
+        // 需求3:双清前先归档思维链段(turn 边界抢救,键取 _liveTurn 标记)
+        if (clear) {
+          _archiveLiveReasoning(_liveTurn[sid]);
+          streamingText.value = '';
+          streamingReasoning.value = '';
+        }
         return;
       }
-      final data = await _request({'type': 'history_page', 'sessionId': sid, 'maxMessages': 40});
+      // sample the newest folded seq BEFORE building the request: the host
+      // (bridge.ts handleHistoryPage) then returns only events past it —
+      // the live stream already delivered the rest this turn, so the full
+      // 40-row window was pure bandwidth (H11). Omitted when we hold nothing.
+      final since = _maxSeenSeq();
+      final data = await _request({
+        'type': 'history_page',
+        'sessionId': sid,
+        'maxMessages': 40,
+        if (since != null && since > 0) 'sinceSeq': since,
+      });
       if (data == null) {
         // no tail available: still clear the live buffer so the composer's
         // stop state never sticks on a finished stream
-        if (clear) streamingText.value = '';
+        // G1(B5-1·M1): 双清兜底(需求3:清前同样先归档)
+        if (clear) {
+          _archiveLiveReasoning(_liveTurn[sid]);
+          streamingText.value = '';
+          streamingReasoning.value = '';
+        }
         return;
       }
       _refold();
-      if (clear) streamingText.value = '';
+      // G1(B5-1·M1): durable 行落 items 与双清同帧执行（同帧交换，无重复
+      // 显示窗口——G3 语义下正文在这里完成交接）。需求3:清前先归档。
+      if (clear) {
+        _archiveLiveReasoning(_liveTurn[sid]);
+        streamingText.value = '';
+        streamingReasoning.value = '';
+      }
     });
   }
 
@@ -1143,14 +2298,27 @@ class WorkStore {
     _refold();
   }
 
-  String _extractChunkText(dynamic chunk) {
-    // StreamChunk shapes vary by content type; be permissive, render text only
-    if (chunk is String) return chunk;
+  /// G1(B5-1·M1): 由旧 _extractChunkText 演化——上游 StreamChunk 协议里
+  /// 思维链与正文天生分流（dsh-llm types.ts:496-508：'text-delta' vs
+  /// 'reasoning-delta'），但两种 delta 的文本字段同名都叫 text，按字段取值
+  /// 就会混淆（旧实现因此把思维链混进正文流直出）。分道规则：
+  /// - 'text-delta' → 正文；
+  /// - 'reasoning-delta' → 思维链（即使带 delta 字段也只认 text）；
+  /// - 兼容兜底（旧宿主/mock 流，bridge.ts 的 text-delta 形状不受影响）：
+  ///   chunk is String 或 Map 无 type 字段 → 正文；
+  /// - 未知 type 维持 text/delta 字段兜底（宽容原则延续——block-start/end、
+  ///   usage、finish 等顶层无 text/delta 字段 → 空串，与旧行为一致）。
+  (String, String) _extractChunkParts(dynamic chunk) {
+    if (chunk is String) return (chunk, '');
     if (chunk is Map) {
+      if (chunk['type'] == 'reasoning-delta') {
+        final t = chunk['text'];
+        return ('', t is String ? t : '');
+      }
       final t = chunk['text'] ?? chunk['delta'];
-      if (t is String) return t;
+      if (t is String) return (t, '');
     }
-    return '';
+    return ('', '');
   }
 
   // ── folding (events → rows) ───────────────────────────────────────────────
@@ -1164,11 +2332,29 @@ class WorkStore {
     final userRows = <String, WorkItem>{};
     // commandId → folded /command row (run pairs with done across events)
     final commandRows = <String, WorkItem>{};
-    // Desktop-parity turn folding: tool calls + intermediate narration fold
-    // into a WorkTurnGroup behind a summary line; the final answer (last
-    // non-empty note at turn/end) is promoted back out as an exposed bubble.
+    // Turn folding: tool calls + intermediate narration fold into a
+    // WorkTurnGroup behind a summary line. 问题 4 是窄修，不是桌面
+    // foldedReplies='all' 的完全对齐：普通回合保留旧规则（turn/end 时只
+    // 提升最后一条非空 note，work_fold_test ④）；只有停在阻塞式提问
+    // (ask_user_question — 卡片待答期间 turn/end 不会到) 的回合，才由
+    // _exposePlan 当场全量提升 assistant 正文，避免整段方案被折叠头吞掉。
     WorkTurnGroup? current;
     final closedGroups = <WorkTurnGroup>[];
+    // Loose rows folded while NO durable group was open (their turn/start
+    // fell outside the paging window). Only turn-content kinds collect here;
+    // user/command/system rows are never collected — they never belong
+    // inside a turn. The tail below NEVER drops them: it flushes them flat
+    // before the wrapper (durable open group), files them into the synthetic
+    // live-turn group by their turn marker, or degrades to flat rows.
+    final looseNotes = <WorkItem>[];
+    final looseTools = <WorkItem>[];
+    // 需求3:无 durable 组时折叠的思维链行——尾部装配三分支与 notes/tools
+    // 对称处理(flush flat / 按 turn 标记归入 synthetic 组)。
+    final looseReasoning = <WorkItem>[];
+    // Newest workspace/changes seq seen this pass outside a durable group —
+    // the synthetic group hangs it so the lazy "edited N files" card still
+    // gets its line-count summary.
+    int? liveChangesSeq;
     int lastKey = 0;
     String nk() => 'k${lastKey++}';
     // identities/callIds folded from DURABLE events THIS pass — their echo
@@ -1182,18 +2368,29 @@ class WorkStore {
       g.endTime = endTime;
       _deriveFileEdits(g);
       _countCategories(g);
+      // 问题 4：先按提问/已判定粘性决定是否全量提升正文。提问阻塞的回合在
+      // 待答期间已被提升过——closeGroup（回答完、续写结束后的 turn/end）必须
+      // 延续同一归属，否则整段方案会在回合闭合瞬间折回组内。
+      _exposePlan(g);
+      final exposed = _planExposed[_turnExpandKey(g.key)] == true;
       // promote the final answer: the last non-empty note is the turn's
       // actual reply and must stay an exposed Markdown bubble
       WorkItem? answer;
-      for (final n in g.notes.reversed) {
-        if (n.text.isNotEmpty) {
-          answer = n;
-          break;
+      if (!exposed) {
+        for (final n in g.notes.reversed) {
+          if (n.text.isNotEmpty) {
+            answer = n;
+            break;
+          }
         }
+        if (answer != null) g.notes.remove(answer);
       }
-      if (answer != null) g.notes.remove(answer);
       rows.add(WorkItem(key: 'turnwrap-${g.key}', kind: 'turnGroup', group: g, seq: g.startSeq));
-      if (answer != null) rows.add(answer);
+      if (exposed) {
+        rows.addAll(g.answer);
+      } else if (answer != null) {
+        rows.add(answer);
+      }
       closedGroups.add(g);
     }
 
@@ -1226,19 +2423,31 @@ class WorkStore {
             final pending = rpcId != null ? _pendingRows.remove(rpcId) : null;
             if (pending != null) {
               row = pending..sendState = 'delivered';
-              // adopt branch: the pending row's own bytes ARE the thumbnails —
-              // free the cache entry or it pins until detach (lane-04 #4)
+              // Adopt branch: this row still holds the REAL bytes this phone
+              // sent. The durable event is the first place the attachment ids
+              // appear, so this single instant is the only one where bytes and
+              // ids coexist — bind them here and persist the pixels, then the
+              // row survives every later refold, restart and cache hydration.
+              _bindDurableAttachments(row, msg);
+              // free the per-send byte map or it pins ~1.2MB per image until detach
               if (rpcId != null) _sentImageBytes.remove(rpcId);
             } else {
               final parts = _messageParts(msg);
-              if (parts.$1.isEmpty && parts.$2.isEmpty) break; // empty user part (retry marker) — skip
-              row = WorkItem(key: nk(), kind: 'user', text: parts.$1.join('\n'), images: parts.$2, seq: seq, sendState: 'delivered');
-              // this phone sent those images: restore the real thumbnails the
-              // durable event's name-only attachments can never carry. remove()
-              // (not read): the bytes live on in row.images now, and leaving
-              // the entry behind would pin ~1.2MB per image until detach
+              if (parts.$1.isEmpty && parts.$2.isEmpty && parts.$3.isEmpty) break; // empty user part (retry marker) — skip
+              row = WorkItem(
+                key: nk(),
+                kind: 'user',
+                text: parts.$1.join('\n'),
+                images: parts.$2,
+                files: parts.$3,
+                seq: seq,
+                sendState: 'delivered',
+              );
+              // this phone sent those images (but the echo got here first):
+              // restore the real thumbnails, then bind their durable ids.
               final sent = rpcId != null ? _sentImageBytes.remove(rpcId) : null;
               if (sent != null && row.images.length == sent.length) row.images = sent;
+              _bindDurableAttachments(row, msg);
             }
             if (identity != null) userRows[identity] = row;
             if (identity != null && seq >= 0) durableUserIdentities.add(identity);
@@ -1275,9 +2484,22 @@ class WorkStore {
           final cid = map?['commandId']?.toString();
           final row = cid != null && cid.isNotEmpty ? commandRows[cid] : null;
           final text = map?['text']?.toString();
+          // compact 的可辨识落点：成功态气泡本会只显示 host 原文或兜底的
+          // 「已执行」，压缩是否生效无从辨认 —— 命令名为 compact 时给文案
+          // 带「已压缩对话」字样。名字优先取 run 行的 commandName（实测字段），
+          // done-without-run 时退而探测 done 事件的 name（形状未实测，缺了
+          // 就维持原样，绝不 throw）。
+          final name = row?.commandName ?? map?['name']?.toString() ?? '';
+          final suffix = name == 'compact' ? '已压缩对话' : null;
+          String withSuffix(String? base) {
+            if (suffix == null) return base ?? '';
+            if (base == null || base.isEmpty) return suffix;
+            return base.contains(suffix) ? base : '$base · $suffix';
+          }
           if (row != null) {
             row.commandKind = map?['kind']?.toString();
             if (text != null && text.isNotEmpty) row.commandText = text;
+            if (suffix != null) row.commandText = withSuffix(row.commandText);
           } else {
             // done without its run (paging window clipped it) — still show it
             rows.add(WorkItem(
@@ -1286,7 +2508,7 @@ class WorkStore {
               text: '/${cid ?? '命令'}',
               commandId: cid,
               commandKind: map?['kind']?.toString(),
-              commandText: text,
+              commandText: text != null || suffix != null ? withSuffix(text) : null,
               seq: seq,
               sendState: 'delivered',
             ));
@@ -1305,6 +2527,23 @@ class WorkStore {
         case 'assistant/message': {
           final msg = map?['message'] as Map<String, dynamic>?;
           final text = _messageText(msg);
+          // 需求3:思维链双路——reasoning 块非空即建行(current 归组 / 无组入
+          // looseReasoning),永不进 notes/answer(纯思考回合不吞行、不提升)。
+          final blocks = _reasoningBlocks(msg);
+          if (blocks.isNotEmpty) {
+            final rrow = WorkItem(
+              key: nk(),
+              kind: 'reasoning',
+              text: blocks.join('\n'),
+              seq: seq,
+              turn: (map?['turn'] as num?)?.toInt(),
+            );
+            if (current != null) {
+              current.reasoningRows.add(rrow);
+            } else {
+              looseReasoning.add(rrow);
+            }
+          }
           if (text.isNotEmpty) {
             final row = WorkItem(
               key: nk(),
@@ -1317,8 +2556,11 @@ class WorkStore {
             );
             if (current != null) {
               current.notes.add(row); // promoted to the exposed answer at turn/end
+              // 问题 4：组内最新一条是正文行（不是工具行）→ 不构成「提问/工具
+              // 结尾」，普通回合不当场提升。
+              current.trailerIsTool = false;
             } else {
-              rows.add(row);
+              looseNotes.add(row);
             }
           }
           break;
@@ -1337,6 +2579,9 @@ class WorkStore {
             key: nk(),
             kind: 'tool',
             toolName: map?['name']?.toString() ?? 'tool',
+            // 只有 tool 行携带 callId（界面不读、不参与布局）：留给折叠域把
+            // 工具行与后续结果/卡片配对。
+            callId: callId.isEmpty ? null : callId,
             argsText: _prettyJson(map?['arguments']),
             seq: seq,
             turn: (map?['turn'] as num?)?.toInt() ?? (seq < 0 && current != null ? current.turn : null),
@@ -1346,8 +2591,11 @@ class WorkStore {
           if (seq >= 0 && callId.isNotEmpty) durableToolCallIds.add(callId);
           if (current != null) {
             current.toolRows.add(row);
+            // 问题 4：组内最新一条是工具行——ask 工具以本次调用结尾即「提问
+            // 阻塞」，回合在卡片待答期间不会有 turn/end。
+            current.trailerIsTool = true;
           } else {
-            rows.add(row);
+            looseTools.add(row);
           }
           break;
         }
@@ -1370,6 +2618,11 @@ class WorkStore {
           if (row != null) {
             row.toolOk = !failed;
             row.resultText = resultText;
+            // 结果落到本回合已有的工具行 = 组内最新一条仍是工具行。只认
+            // current 自己的行：上一回合（已闭合）的结果不得翻转本回合标记。
+            if (current != null && current.toolRows.contains(row)) {
+              current.trailerIsTool = true;
+            }
           } else if (current != null) {
             // orphan result inside an active turn (its call fell outside the
             // paging window) — fold it like a call so the detail stays coherent
@@ -1377,16 +2630,19 @@ class WorkStore {
               key: nk(),
               kind: 'tool',
               toolName: '(result)',
+              callId: (callId != null && callId.isNotEmpty) ? callId : null,
               resultText: resultText,
               toolOk: !failed,
               seq: seq,
               turn: (map?['turn'] as num?)?.toInt(),
             ));
+            current.trailerIsTool = true;
           } else {
-            rows.add(WorkItem(
+            looseTools.add(WorkItem(
               key: nk(),
               kind: 'tool',
               toolName: '(result)',
+              callId: (callId != null && callId.isNotEmpty) ? callId : null,
               resultText: resultText,
               toolOk: !failed,
               seq: seq,
@@ -1398,6 +2654,10 @@ class WorkStore {
           // per-turn mutation announcement: just the seq (line counts come
           // from the host's summary service, fetched lazily by the card)
           if (current != null) current.changesSeq = seq;
+          // newest this pass, recorded regardless of a durable group: the
+          // synthetic live-turn group hangs it too (V1 P10) so its header
+          // keeps the +X -Y summary while its turn/start stays out of window
+          liveChangesSeq = seq;
           break;
         }
         case 'turn/end': {
@@ -1409,14 +2669,28 @@ class WorkStore {
           if (g != null) {
             closeGroup(g, reason: kind, endTime: evTime);
           }
+          // the durable end retires the live-turn marker (journal turn/end
+          // carries data.turn) — a stale marker must never resurrect a
+          // finished turn behind _refold's closedGroups guard
+          final endTurn = (map?['turn'] as num?)?.toInt();
+          final sid = subscribedId.value ?? '';
+          if (endTurn != null && _liveTurn[sid] == endTurn) _liveTurn.remove(sid);
+          // 需求3:回合定稿即退役该 turn 的 live 思维链归档——journal 里该回合
+          // 的 reasoning 要么已折叠(reasoningRows 非空,归档段本就被防重复跳过)
+          // 要么缺失(live 段随回合结束一并丢弃,见 _archiveLiveReasoningInto)。
+          if (endTurn != null) _liveReasoningByTurn.remove('$sid:t$endTurn');
           break;
         }
         case 'agent/error': {
           final row = WorkItem(key: nk(), kind: 'tool', toolName: '错误', toolOk: false, resultText: map?['error']?.toString() ?? '模型调用出错', seq: seq);
           if (current != null) {
             current.notes.add(row..text = row.resultText ?? '');
+            // 错误行按正文 note 渲染（不是工具行）→ 不构成工具结尾
+            current.trailerIsTool = false;
           } else {
-            rows.add(row);
+            // text is filled: loose rows join a group whose notes render
+            // item.text (flat _ToolRow rendering reads resultText, unaffected)
+            looseNotes.add(row..text = row.resultText ?? '');
           }
           break;
         }
@@ -1429,22 +2703,127 @@ class WorkStore {
             sessions.value = [...sessions.value];
           }
           break;
+        case 'assistant/attempt': {
+          // 需求3:形状同 assistant/message(有 data.message.content 就走同一
+          // helper)——reasoning/text 双路折叠,纯思考 attempt 不再整条被吞
+          // (旧实现该事件落 default 全部丢弃)。interrupted/usage 字段缺失时
+          // 宽容读取(形状未实测,缺省即默认)。
+          final msg = map?['message'] as Map<String, dynamic>?;
+          final text = _messageText(msg);
+          final blocks = _reasoningBlocks(msg);
+          if (blocks.isNotEmpty) {
+            final rrow = WorkItem(
+              key: nk(),
+              kind: 'reasoning',
+              text: blocks.join('\n'),
+              seq: seq,
+              turn: (map?['turn'] as num?)?.toInt(),
+            );
+            if (current != null) {
+              current.reasoningRows.add(rrow);
+            } else {
+              looseReasoning.add(rrow);
+            }
+          }
+          if (text.isNotEmpty) {
+            final row = WorkItem(
+              key: nk(),
+              kind: 'assistant',
+              text: text,
+              seq: seq,
+              interrupted: map?['interrupted'] == true,
+              usage: _usageText(map?['usage']),
+              turn: (map?['turn'] as num?)?.toInt(),
+            );
+            if (current != null) {
+              current.notes.add(row);
+              current.trailerIsTool = false;
+            } else {
+              looseNotes.add(row);
+            }
+          }
+          break;
+        }
         default:
           break; // compaction, sandbox, job/* … stay invisible for now
       }
     }
 
-    // a still-open turn (live): its content stays exposed on the tail —
-    // running detail lines are exactly what the user should watch; the next
-    // tail refresh lands turn/end and folds everything into place
+    // Tail assembly, three shapes. Loose rows (turn-content rows folded
+    // while NO durable group was open — e.g. the previous turn's tail when
+    // its start AND end both fell outside the paging window) must NEVER be
+    // dropped: branches 1 and 2 both flush them flat BEFORE the wrapper.
+    // Flat flush order is notes first then tools — a readability layout,
+    // NOT the old per-event time order (the collector holds rows in two
+    // lists, so the interleaving is unrecoverable here).
+    // 1) durable OPEN group (turn/start landed, turn/end not yet): flush
+    //    the loose rows, then emit the wrapper — every echo re-folds from
+    //    scratch, so the header counts grow live with each tool call. NOT
+    //    closeGroup(): no endReason/endTime, no closedGroups entry. 问题 4:
+    //    这里必须补 _exposePlan——回合卡在 ask_user_question 上时 turn/end
+    //    不会到达，不提升的话整段方案正文会一直留在折叠头里。
+    // 2) NO durable group but a live turn is streaming (its turn/start fell
+    //    outside the paging window): synthesize one from the loose rows.
+    //    Rows carrying a DIFFERENT turn number (previous turn's tail) flush
+    //    flat instead of being misfiled under this group's header; rows
+    //    without a turn marker (echoes rarely carry one) follow the live
+    //    window. Key is the same `t<turn>` the durable turn/start would
+    //    mint, so an expand override carries across the synthetic→durable
+    //    handoff. The closedGroups guard stops an ALREADY-ENDED turn (its
+    //    turn/end arrived while its start stayed clipped) from resurrecting;
+    //    once the durable end lands it retires on the next refold. The
+    //    synthetic group never calls closeGroup and never enters
+    //    closedGroups.
+    // 3) neither (no live-turn marker, e.g. a snapshot-only view): flat
+    //    tail rows — notes first then tools, same readability layout.
     final g = current;
+    final liveTurn = _liveTurn[subscribedId.value ?? ''];
+    bool belongsToSynth(WorkItem r) => r.turn == null || r.turn == liveTurn;
     if (g != null) {
-      for (final n in g.notes) {
-        rows.add(n);
-      }
-      for (final t in g.toolRows) {
-        rows.add(t);
-      }
+      // 需求3:durable journal 缺本回合 reasoning 时,live 归档段兜底并入。
+      _archiveLiveReasoningInto(g);
+      rows
+        ..addAll(looseReasoning)
+        ..addAll(looseNotes)
+        ..addAll(looseTools);
+      _deriveFileEdits(g);
+      _countCategories(g);
+      rows.add(WorkItem(key: 'turnwrap-${g.key}', kind: 'turnGroup', group: g, seq: g.startSeq));
+      // 问题 4 主症状修复点：open 回合（提问待答）也把正文提升到组外——
+      // 提升行按 items 顺序排在折叠头之后，界面沿用 _AssistantBubble。
+      _exposePlan(g);
+      if (g.answer.isNotEmpty) rows.addAll(g.answer);
+    } else if (liveTurn != null && !closedGroups.any((cg) => cg.turn == liveTurn)) {
+      rows
+        ..addAll(looseReasoning.where((r) => !belongsToSynth(r)))
+        ..addAll(looseNotes.where((r) => !belongsToSynth(r)))
+        ..addAll(looseTools.where((r) => !belongsToSynth(r)));
+      final synth = WorkTurnGroup(
+        key: 't$liveTurn',
+        startSeq: -1,
+        turn: liveTurn,
+        startTime: DateTime.now().millisecondsSinceEpoch,
+      );
+      // 需求3:合成组同样吃 live 归档兜底(其 turn/start 落在分页窗口外,
+      // journal 里 assistant/message 大概率同样缺位)。
+      _archiveLiveReasoningInto(synth);
+      synth
+        ..reasoningRows.addAll(looseReasoning.where(belongsToSynth))
+        ..notes.addAll(looseNotes.where(belongsToSynth))
+        ..toolRows.addAll(looseTools.where(belongsToSynth))
+        ..changesSeq = liveChangesSeq;
+      _deriveFileEdits(synth);
+      _countCategories(synth);
+      rows.add(WorkItem(key: 'turnwrap-${synth.key}', kind: 'turnGroup', group: synth, seq: synth.startSeq));
+      // 同为提问待答的承载形态（turn/start 落在分页窗口外）：合成组也要
+      // 全量提升正文，否则长回合的方案同样被折叠头吞掉。
+      _exposePlan(synth);
+      if (synth.answer.isNotEmpty) rows.addAll(synth.answer);
+    } else {
+      rows
+        ..addAll(looseReasoning)
+        ..addAll(looseNotes)
+        ..addAll(looseTools);
     }
 
     // still-unconfirmed optimistic rows stay at the bottom (queue semantics);
@@ -1490,6 +2869,42 @@ class WorkStore {
     // seq-ordered because durable events fold first and echoes last
     items.value = rows;
   }
+
+  /// 需求3:把 [streamingReasoning] 当前值归档进 [_liveReasoningByTurn]——
+  /// turn 边界双清前的抢救步骤,键取该回合号([_liveTurn] 标记或 start 帧的
+  /// 新 turn 号)。空值 / 无 turn 标记 / 未订阅时 no-op(无处可挂,只能丢)。
+  void _archiveLiveReasoning(int? turn) {
+    final v = streamingReasoning.value;
+    if (turn == null || v.isEmpty) return;
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    _liveReasoningByTurn['$sid:t$turn'] = v;
+  }
+
+  /// 需求3:把归档的 live 思维链段并入组(_refold 尾部 current/synth 通用)。
+  /// durable 已有该回合的 reasoning 行时跳过并入(防重复——journal 已承载,
+  /// live 段只是 step 边界残留);条目保留在 map 里(每次 _refold 全量重建
+  /// rows,删除会让兜底行下一帧消失),直到 durable turn/end / detach /
+  /// subscribe 正式清理。兜底行 key 跨 refold 稳定(`live-reasoning-t<turn>`,
+  /// 同回合同 key;高度缓存契约与 turnwrap 同级)。
+  void _archiveLiveReasoningInto(WorkTurnGroup g) {
+    if (g.turn == null) return;
+    final sid = subscribedId.value ?? '';
+    final live = _liveReasoningByTurn['$sid:t${g.turn}'];
+    if (live == null || live.isEmpty) return;
+    if (g.reasoningRows.isNotEmpty) return; // durable 已覆盖 → 丢弃 live 段,防重复
+    g.reasoningRows.add(WorkItem(
+      key: 'live-reasoning-t${g.turn}',
+      kind: 'reasoning',
+      text: live,
+      seq: -1,
+      turn: g.turn,
+    ));
+  }
+
+  /// 需求3:归档 map 的测试观测口(私有字段无法被 test 直接引用)。
+  @visibleForTesting
+  Map<String, String> get debugLiveReasoningByTurn => _liveReasoningByTurn;
 
   /// Desktop activity() classification, mobile labels: drives the collapsed
   /// line's category summary ("已读取文件、执行了命令…") and the detail-line
@@ -1546,30 +2961,76 @@ class WorkStore {
 
   void _countCategories(WorkTurnGroup g) {
     g.categoryCounts.clear();
+    // 需求3:思维链段计入「思考」类(折叠头分类摘要可见;纯思考回合也有一条
+    /// 分类可读,不再是无任何迹象的空组)。
+    if (g.reasoningRows.isNotEmpty) {
+      g.categoryCounts['思考'] = g.reasoningRows.length;
+    }
     for (final t in g.toolRows) {
       final c = _toolCategory(t.toolName ?? '');
       g.categoryCounts[c] = (g.categoryCounts[c] ?? 0) + 1;
     }
   }
 
-  /// Default expand rule (desktop parity): open turns and the newest closed
-  /// one are expanded; older closed turns collapse. A stored override wins
-  /// until the user taps again.
-  bool isTurnExpanded(WorkTurnGroup g, {required bool isLatestClosed}) {
-    final override = _turnExpand[g.key];
-    if (override != null) return override;
-    if (g.open) return true;
-    if (isLatestClosed) {
-      // "until the next input" is naturally implemented by newest-closed:
-      // the next send opens a new turn, demoting this one to collapsed
-      final kind = g.endReason;
-      return kind == 'aborted' || kind == 'interrupted' || kind == 'error' || kind == 'completed' || kind == 'max-tokens';
+  /// 问题 4：阻塞式提问工具（dsh-tool-ask-user 包）。仓库内只有这一个工具
+  /// 名有证据；「request_user_input」等旧猜测不收录，避免误判普通工具。
+  static const _askTools = {'ask_user_question'};
+
+  /// 直接形态：组内最新一条是工具行，且最后一个工具正是提问工具——ask 是
+  /// 阻塞工具，用户回答前 step/turn 都不会结束，turn/end 不会到。
+  bool _isAskTrailer(WorkTurnGroup g) =>
+      g.trailerIsTool && g.toolRows.isNotEmpty && _askTools.contains(g.toolRows.last.toolName);
+
+  /// 卡片形态：待答提问卡的 callId 能配到本回合的工具行。卡片可能先于
+  /// tool/call echo 到达、echo 也可能一直没来，任一侧缺 callId 时退化为
+  /// 宽松判定（组尾是工具行 + 存在待答提问卡）；两侧都有 callId 却不匹配
+  /// = 卡片属于别的回合（timed 模式的旧卡），不得提升本回合。
+  bool _hasPendingQuestion(WorkTurnGroup g) {
+    final pending = pendingRequests.value.where((c) => c.kind == 'question').toList();
+    if (pending.isEmpty) return false;
+    final callIds = <String>{
+      for (final t in g.toolRows)
+        if (t.callId != null && t.callId!.isNotEmpty) t.callId!,
+    };
+    final cardCallIds = [for (final c in pending) if (c.callId != null && c.callId!.isNotEmpty) c.callId!];
+    if (callIds.isEmpty || cardCallIds.isEmpty) return g.trailerIsTool;
+    return cardCallIds.any((id) => callIds.contains(id));
+  }
+
+  /// 问题 4：本回合停在「等用户」上——提问工具结尾，或待答提问卡属于本组。
+  bool _pausedOnUser(WorkTurnGroup g) => _isAskTrailer(g) || _hasPendingQuestion(g);
+
+  /// 问题 4（窄修，非桌面 foldedReplies='all' 完全对齐）：只有提问阻塞/待答
+  /// 的回合才把 assistant 正文行全量提升到组外——回答性文本不折叠，只折
+  /// 工具调用/过程。普通回合仍保留 work_fold_test ④ 的「最后一条非空 note」
+  /// 语义。判定成立或历史上已判定（[_planExposed] 粘性）即生效；只搬
+  /// kind=='assistant' 的 note，agent/error 等过程行留在组内。提升行仍是
+  /// 顶层 assistant WorkItem，排在 turnwrap 之后，界面沿用 _AssistantBubble，
+  /// 无需新渲染分支。
+  void _exposePlan(WorkTurnGroup g) {
+    final key = _turnExpandKey(g.key);
+    if (_planExposed[key] != true && !_pausedOnUser(g)) return;
+    _planExposed[key] = true;
+    for (final n in g.notes.where((n) => n.kind == 'assistant')) {
+      g.answer.add(n);
     }
-    return false;
+    g.notes.removeWhere((n) => n.kind == 'assistant');
+  }
+
+  /// Expand rule: the user's manual tap wins — an override survives every
+  /// refold (groups are rebuilt, this store map is not). EVERYTHING else,
+  /// running or closed, stays collapsed. Collapsing only hides the PROCESS
+  /// (tool rows, error notes): a normal turn promotes its final answer out
+  /// at turn/end, and a turn paused on a blocking question promotes ALL
+  /// assistant reply rows out (_exposePlan) even though it stays open — so
+  /// the visible transcript keeps its 正文 either way.
+  bool isTurnExpanded(WorkTurnGroup g) {
+    return _turnExpand[_turnExpandKey(g.key)] ?? false;
   }
 
   /// Convenience for the row widgets: which turnGroup wrapper is the newest
-  /// CLOSED one in the current items list (drives the default expand rule).
+  /// CLOSED one in the current items list — feeds ONLY the collapsed row's
+  /// border highlight in _TurnGroupRow; expand defaults no longer read it.
   String? latestClosedGroupKey() {
     final list = items.value;
     for (var i = list.length - 1; i >= 0; i--) {
@@ -1580,13 +3041,29 @@ class WorkStore {
     return null;
   }
 
-  bool isGroupExpanded(WorkTurnGroup g) {
-    return isTurnExpanded(g, isLatestClosed: latestClosedGroupKey() == g.key);
-  }
+  bool isGroupExpanded(WorkTurnGroup g) => isTurnExpanded(g);
 
   void setTurnExpanded(String groupKey, bool expanded) {
-    _turnExpand[groupKey] = expanded;
+    _turnExpand[_turnExpandKey(groupKey)] = expanded;
     _publishItems();
+  }
+
+  /// Session-list group fold (B1): override wins; otherwise the default rule
+  /// is "any member running → expanded, else collapsed". [anyRunning] is
+  /// computed by the caller off the CURRENT members (the store holds no
+  /// group structure — groups are a per-build derivation). Search
+  /// punch-through is caller logic too: the UI bypasses this method
+  /// entirely while _query is non-empty.
+  bool isSessionListGroupExpanded(String key, {required bool anyRunning}) {
+    return _groupExpand[key] ?? anyRunning;
+  }
+
+  /// 组头 tap：写内存 + fire-and-forget 落盘（跨启动记忆，detach 不清）。
+  /// UI 重建由调用方 setState 负责——本方法不写任何 notifier（列表没有组
+  /// notifier，组结构每次 build 派生），也不会被轮询/刷新自动调用。
+  void setGroupExpanded(String key, bool expanded) {
+    _groupExpand[key] = expanded;
+    unawaited(_store?.setWorkGroupExpanded(key, expanded));
   }
 
   /// Line-count summary for a turn's "edited N files" card, fetched from the
@@ -1598,16 +3075,20 @@ class WorkStore {
 
   Future<void> ensureChangesSummary(String sessionId, int changesSeq) async {
     final key = '$sessionId:$changesSeq';
-    if (_changesCache.containsKey(key) || _changesInflight.contains(changesSeq)) return;
-    _changesInflight.add(changesSeq);
+    if (_changesCache.containsKey(key) || _changesInflight.contains(key)) return;
+    _changesInflight.add(key);
     try {
       final res = await _request({'type': 'changes_summary', 'sessionId': sessionId, 'seq': changesSeq}, timeout: const Duration(seconds: 8));
-      if (res != null && res['ok'] == true && res['data'] is Map<String, dynamic>) {
-        _changesCache[key] = res['data'] as Map<String, dynamic>;
+      // no statusFrame: _ingestAck's default branch resolves the bare data
+      // map (null on failure/timeout) — the {ok, reason, ...data} envelope
+      // shape never exists here, so the old res['ok']/res['data'] checks
+      // were always false and the cache was never written
+      if (res != null) {
+        _changesCache[key] = res;
         _publishItems();
       }
     } finally {
-      _changesInflight.remove(changesSeq);
+      _changesInflight.remove(key);
     }
   }
 
@@ -1638,7 +3119,9 @@ class WorkStore {
     if (content is List) {
       return content
           .whereType<Map>()
-          .map((c) => c['type'] == 'text' ? (c['text']?.toString() ?? '') : (c['type'] == 'image' ? '[图片]' : ''))
+          .map((c) => c['type'] == 'text'
+              ? (c['text']?.toString() ?? '')
+              : (c['type'] == 'image' ? '[图片]' : (c['type'] == 'file' ? '[文件]' : '')))
           .where((s) => s.isNotEmpty)
           .join('\n');
     }
@@ -1646,31 +3129,71 @@ class WorkStore {
     return '';
   }
 
-  /// Split a message's content blocks into (texts, images): text blocks feed
-  /// the bubble text, image blocks — durable attachment refs carrying NO
-  /// bytes on the wire — become name-only placeholder cards. Field shapes
-  /// verified against the host's durable event JSON (image.attachment.name).
-  (List<String>, List<WorkImage>) _messageParts(dynamic msg) {
-    if (msg is! Map) return ([msg?.toString() ?? ''], const []);
+  /// 需求3:取消息 content 中 type=='reasoning' 块的 text 列表(durable 思维链
+  /// 与正文同住 content、按 block type 分道——真机形状 .tmp-host-forward-probe/
+  /// snapshots.json 的 assistant/message)。trim 空段(如 '\n\n' 占位)跳过不入
+  /// 列,避免「思考 N 段」被空白段虚增;文本保留原文不 trim。
+  List<String> _reasoningBlocks(dynamic msg) {
+    if (msg is! Map) return const [];
+    final content = msg['content'];
+    if (content is! List) return const [];
+    final out = <String>[];
+    for (final b in content) {
+      if (b is! Map || b['type'] != 'reasoning') continue;
+      final t = b['text']?.toString() ?? '';
+      if (t.trim().isNotEmpty) out.add(t);
+    }
+    return out;
+  }
+
+  /// Split a message's content blocks into (texts, images, files).
+  ///
+  /// Durable blocks carry an attachment REF, never bytes:
+  /// - `{type:'image', attachment:{attachmentId,mediaType,bytes,width,height,name}}`
+  /// - `{type:'file',  attachment:{attachmentId,name,bytes}}`
+  ///
+  /// Every ref field is kept (it is the key the asset cache and
+  /// `attachment_read` need); only the pixels stay out of this path.
+  (List<String>, List<WorkImage>, List<WorkFileAttachment>) _messageParts(dynamic msg) {
+    if (msg is! Map) return ([msg?.toString() ?? ''], const [], const []);
     final content = msg['content'];
     if (content is List) {
       final texts = <String>[];
       final images = <WorkImage>[];
+      final files = <WorkFileAttachment>[];
       for (final b in content) {
         if (b is! Map) continue;
-        if (b['type'] == 'text') {
+        final type = b['type'];
+        if (type == 'text') {
           final t = b['text']?.toString() ?? '';
           if (t.isNotEmpty) texts.add(t);
-        } else if (b['type'] == 'image') {
+        } else if (type == 'image') {
           final att = b['attachment'];
-          final name = att is Map ? att['name']?.toString() : null;
-          images.add(WorkImage(name: name != null && name.isNotEmpty ? name : '图片'));
+          final m = att is Map ? att : const {};
+          final name = m['name']?.toString();
+          images.add(WorkImage(
+            name: name != null && name.isNotEmpty ? name : '图片',
+            attachmentId: m['attachmentId']?.toString(),
+            mediaType: m['mediaType']?.toString(),
+            size: (m['bytes'] as num?)?.toInt(),
+            width: (m['width'] as num?)?.toInt(),
+            height: (m['height'] as num?)?.toInt(),
+          ));
+        } else if (type == 'file') {
+          final att = b['attachment'];
+          final m = att is Map ? att : const {};
+          final name = m['name']?.toString();
+          files.add(WorkFileAttachment(
+            name: name != null && name.isNotEmpty ? name : '文件',
+            attachmentId: m['attachmentId']?.toString(),
+            size: (m['bytes'] as num?)?.toInt() ?? 0,
+          ));
         }
       }
-      return (texts, images);
+      return (texts, images, files);
     }
-    if (content is String) return ([content], const []);
-    return (const [], const []);
+    if (content is String) return ([content], const [], const []);
+    return (const [], const [], const []);
   }
 
   String? _sourceRpcId(dynamic msg) {
@@ -1680,6 +3203,138 @@ class WorkStore {
     }
     return null;
   }
+
+  /// Bind the durable attachment ids of [msg] onto [row], and persist the
+  /// pixels this row already holds.
+  ///
+  /// Called exactly where the two halves coexist: the adopted optimistic row
+  /// still carries the real bytes this phone sent, while the durable content
+  /// block is the first place `attachmentId` appears. Writing the bytes to the
+  /// session's asset directory here is what makes the thumbnail survive the
+  /// next `_refold` — without it the very next rebuild falls back to a
+  /// name-only image and the card goes grey mid-conversation.
+  ///
+  /// Matching is by index (the host preserves content order), and only when
+  /// the counts agree — a mismatch means the message was reshaped and the
+  /// bytes cannot be attributed safely, so nothing is bound (the id is still
+  /// recorded, letting the lazy `attachment_read` path fetch the right image).
+  void _bindDurableAttachments(WorkItem row, dynamic msg) {
+    if (msg is! Map) return;
+    final content = msg['content'];
+    if (content is! List) return;
+    final durableImages = <Map>[];
+    final durableFiles = <Map>[];
+    for (final b in content) {
+      if (b is! Map) continue;
+      final att = b['attachment'];
+      if (att is! Map) continue;
+      if (b['type'] == 'image') durableImages.add(att);
+      if (b['type'] == 'file') durableFiles.add(att);
+    }
+    final assets = <(String, Uint8List)>[];
+    if (durableImages.length == row.images.length) {
+      for (var i = 0; i < row.images.length; i++) {
+        final id = durableImages[i]['attachmentId']?.toString();
+        final bytes = row.images[i].bytes;
+        row.images[i] = WorkImage(
+          name: row.images[i].name,
+          bytes: bytes,
+          attachmentId: id,
+          mediaType: durableImages[i]['mediaType']?.toString() ?? row.images[i].mediaType,
+          size: (durableImages[i]['bytes'] as num?)?.toInt() ?? row.images[i].size,
+          width: (durableImages[i]['width'] as num?)?.toInt() ?? row.images[i].width,
+          height: (durableImages[i]['height'] as num?)?.toInt() ?? row.images[i].height,
+        );
+        if (id != null && id.isNotEmpty && bytes != null && bytes.isNotEmpty) {
+          assets.add((id, bytes));
+        }
+      }
+    }
+    // Files never carry bytes on the phone (they go straight to the host), so
+    // only the durable ref is bound here.
+    if (durableFiles.isNotEmpty && (row.files.isEmpty || row.files.length == durableFiles.length)) {
+      row.files = [
+        for (var i = 0; i < durableFiles.length; i++)
+          WorkFileAttachment(
+            name: durableFiles[i]['name']?.toString() ?? (i < row.files.length ? row.files[i].name : '文件'),
+            attachmentId: durableFiles[i]['attachmentId']?.toString(),
+            size: (durableFiles[i]['bytes'] as num?)?.toInt() ?? (i < row.files.length ? row.files[i].size : 0),
+          ),
+      ];
+    }
+    final sid = subscribedId.value;
+    final cache = _cache;
+    if (sid != null && cache != null && assets.isNotEmpty) {
+      // fire-and-forget: the UI already has the bytes in memory this pass, the
+      // disk copy only has to be there for the NEXT rebuild.
+      unawaited(() async {
+        for (final (id, bytes) in assets) {
+          await cache.writeAsset(sid, id, bytes);
+        }
+      }());
+    }
+  }
+
+  /// Lazily fetch the pixels of one durable image and cache them on disk.
+  ///
+  /// Order of resolution — local first, host second, never the reverse:
+  /// 1. memory [WorkImage.bytes] (optimistic row, or already resolved);
+  /// 2. the session's asset directory (a previous fetch);
+  /// 3. `attachment_read` → host `sessionController.attachment` → base64,
+  ///    written back to the asset directory so the next entry is free.
+  ///
+  /// Returns null when the image genuinely cannot be obtained (no
+  /// attachmentId, host too old to expose the request, or the fetch failed).
+  /// The caller renders the name-only placeholder for that case, which is the
+  /// correct state for images this device never saw and cannot reach.
+  Future<Uint8List?> resolveImageBytes(WorkImage image) async {
+    final inline = image.bytes;
+    if (inline != null && inline.isNotEmpty) return inline;
+    final id = image.attachmentId;
+    final sid = subscribedId.value;
+    if (id == null || id.isEmpty || sid == null) return null;
+    final cache = _cache;
+    if (cache != null) {
+      final hit = await cache.readAsset(sid, id);
+      if (hit != null) return hit;
+    }
+    final ref = image.durableRef;
+    if (ref == null) return null;
+    if (_imageFetchInflight.contains(id)) return _imageFetchPending[id];
+    final task = _fetchImageBytes(sid, id, ref, cache);
+    _imageFetchInflight.add(id);
+    _imageFetchPending[id] = task;
+    try {
+      return await task;
+    } finally {
+      _imageFetchInflight.remove(id);
+      _imageFetchPending.remove(id);
+    }
+  }
+
+  Future<Uint8List?> _fetchImageBytes(String sid, String id, Map<String, dynamic> ref, WorkCache? cache) async {
+    if (!(_socket?.isConnected ?? false)) return null;
+    try {
+      final data = await _request(
+        {'type': 'attachment_read', 'sessionId': sid, 'attachment': ref},
+        timeout: const Duration(seconds: 30),
+      );
+      final b64 = data?['dataBase64']?.toString();
+      if (b64 == null || b64.isEmpty) return null;
+      final bytes = base64Decode(b64);
+      if (bytes.isEmpty) return null;
+      if (cache != null) await cache.writeAsset(sid, id, bytes);
+      return bytes;
+    } catch (e) {
+      debugPrint('WorkStore: attachment_read $id failed ($e)');
+      return null;
+    }
+  }
+
+  /// attachmentId → in-flight fetch, so a list that rebuilds on every frame
+  /// cannot stampede the host with the same request.
+  final Set<String> _imageFetchInflight = {};
+  final Map<String, Future<Uint8List?>> _imageFetchPending = {};
 
   String? _usageText(dynamic usage) {
     if (usage is! Map) return null;
@@ -1709,7 +3364,13 @@ class WorkStore {
   /// A leading-`/` text is folded as a command row; the host decides whether
   /// it dispatches through CommandRuntime (ack carries the execution result)
   /// or fails as unknown. Images ride as base64 image parts of the prompt.
-  Future<String?> send(String text, {String mode = 'queue', String? requestId, List<WorkSendAttachment> images = const []}) async {
+  Future<String?> send(
+    String text, {
+    String mode = 'queue',
+    String? requestId,
+    List<WorkSendAttachment> images = const [],
+    List<WorkSendFile> files = const [],
+  }) async {
     final sid = subscribedId.value;
     if (sid == null || !(_socket?.isConnected ?? false)) return '未连接接收端';
     final rid = requestId ?? const Uuid().v4();
@@ -1722,6 +3383,7 @@ class WorkStore {
       sendState: 'sending',
       requestId: rid,
       images: [for (final a in images) WorkImage(name: a.name, bytes: a.bytes)],
+      files: [for (final f in files) WorkFileAttachment(name: f.name, bytes: f.bytes, size: f.bytes.length)],
     );
     if (isCommand) {
       final token = trimmed.split(RegExp(r'\s+')).first;
@@ -1730,21 +3392,31 @@ class WorkStore {
     _pendingRows[rid] = row;
     row.sessionKey = sid;
     if (row.images.isNotEmpty) _sentImageBytes[rid] = row.images;
-    _publishItems();
+    // 乐观行必须走 _refold 而不是 _publishItems：命令没有 host live 回显，
+    // _publishItems 只拷贝 items 列表、从不折 _pendingRows，命令行会永远
+    // 等不到第一次 refold 而消失。_refold 尾段把未确认的乐观行并入 items。
+    _refold();
     final frame = <String, dynamic>{'type': 'work_send', 'sessionId': sid, 'requestId': rid, 'text': text, 'mode': mode};
     if (images.isNotEmpty) {
       frame['images'] = [
         for (final a in images) {'mediaType': a.mediaType, 'data': base64Encode(a.bytes), 'name': a.name}
       ];
     }
+    if (files.isNotEmpty) {
+      frame['files'] = [
+        for (final f in files) {'data': base64Encode(f.bytes), 'name': f.name}
+      ];
+    }
     // commands execute synchronously on the host (compact can take a while);
     // image prompts pay the host's attachment admission (decode+normalize+
-    // durable store per image) — both need a bigger envelope than plain text
+    // durable store per image); files pay a streamed stage each — all need a
+    // bigger envelope than plain text.
+    final heavy = images.isNotEmpty || files.isNotEmpty;
     final data = await _request(
       frame,
       timeout: isCommand
-          ? const Duration(seconds: 95)
-          : (images.isNotEmpty ? const Duration(seconds: 60) : const Duration(seconds: 20)),
+          ? const Duration(seconds: 300) // compact on long sessions can outlive the old 95s envelope
+          : (heavy ? const Duration(seconds: 120) : const Duration(seconds: 20)),
       statusFrame: true, // surface the host's rejection reason (e.g. archived session)
     );
     if (data == null || data['ok'] != true) {
@@ -1784,7 +3456,23 @@ class WorkStore {
         for (final a in retryImages) {'mediaType': a.mediaType, 'data': base64Encode(a.bytes), 'name': a.name}
       ];
     }
-    final data = await _request(frame, timeout: row.kind == 'command' ? const Duration(seconds: 95) : const Duration(seconds: 20), statusFrame: true);
+    final retryFiles = [for (final f in row.files) if (f.bytes != null) WorkSendFile(bytes: f.bytes!, name: f.name)];
+    if (retryFiles.isNotEmpty) {
+      frame['files'] = [
+        for (final f in retryFiles) {'data': base64Encode(f.bytes), 'name': f.name}
+      ];
+    }
+    // Command retries must share send()'s 300s envelope: /compact on a long
+    // session routinely outlives 95s, and a shorter retry timeout would fail
+    // an operation the host is still (successfully) running.
+    final heavy = retryImages.isNotEmpty || retryFiles.isNotEmpty;
+    final data = await _request(
+      frame,
+      timeout: row.kind == 'command'
+          ? const Duration(seconds: 300)
+          : (heavy ? const Duration(seconds: 120) : const Duration(seconds: 20)),
+      statusFrame: true,
+    );
     if (data == null || data['ok'] != true) {
       row.sendState = 'failed';
       _publishItems();
@@ -1831,9 +3519,106 @@ class WorkStore {
     return null;
   }
 
-  Future<void> loadCatalog() async {
-    final data = await _request({'type': 'model_catalog_req'}, timeout: const Duration(seconds: 12));
+  /// 需求2:入口 sheet 预取与模型弹窗共用同一 in-flight Future——并发调用不
+  /// 重复发帧,完成后字段归 null(下次调用重新拉)。host ack 里的 current 只在
+  /// 带 sessionId 时回填,所以请求携带当前会话 id。
+  Future<void>? _catalogInflight;
+  Future<void> loadCatalog() {
+    return _catalogInflight ??= _loadCatalogNow().whenComplete(() => _catalogInflight = null);
+  }
+
+  Future<void> _loadCatalogNow() async {
+    final sid = subscribedId.value;
+    final data = await _request({'type': 'model_catalog_req', if (sid != null) 'sessionId': sid}, timeout: const Duration(seconds: 12));
     if (data != null) _ingestCatalog(data);
+  }
+
+  /// 需求2:权限快照拉取(6 秒超时)。入口 sheet 预取与权限弹窗复用同一
+  /// in-flight Future(同 [loadCatalog] 规则)。旧 host 静默丢弃未知类型 →
+  /// 超时返回 null 且 permissionState 保持原值,不抛异常(UI 显示「插件需要
+  /// 升级」);未进入会话同样返回 null。
+  Future<WorkPermissionState?>? _permissionInflight;
+  Future<WorkPermissionState?> loadPermission() {
+    return _permissionInflight ??= _loadPermissionNow().whenComplete(() => _permissionInflight = null);
+  }
+
+  Future<WorkPermissionState?> _loadPermissionNow() async {
+    final sid = subscribedId.value;
+    if (sid == null) return null;
+    final data = await _request({'type': 'permission_catalog_req', 'sessionId': sid}, timeout: const Duration(seconds: 6));
+    if (data == null || data['ok'] == false) return null;
+    final parsed = _parsePermissionSnapshot(data);
+    if (parsed != null) permissionState.value = parsed;
+    return parsed;
+  }
+
+  /// 1.2.1:会话统计拉取(6 秒超时;入口 sheet 预取与上下文弹层复用同一
+  /// in-flight Future,同 [loadPermission] 规则)。旧 host 对未知类型静默丢弃
+  /// → 超时返回 null 且 sessionStats 保持原值(卡片显示「—」);未进入会话
+  /// 同样返回 null。[force] 供二级卡打开时绕过复用直接刷新。
+  Future<WorkSessionStats?>? _statsInflight;
+  Future<WorkSessionStats?> loadSessionStats({bool force = false}) {
+    if (force) _statsInflight = null;
+    return _statsInflight ??= _loadSessionStatsNow().whenComplete(() => _statsInflight = null);
+  }
+
+  Future<WorkSessionStats?> _loadSessionStatsNow() async {
+    final sid = subscribedId.value;
+    if (sid == null) return null;
+    final data = await _request({'type': 'session_stats_req', 'sessionId': sid}, timeout: const Duration(seconds: 6));
+    if (data == null || data['ok'] == false) return null;
+    final parsed = WorkSessionStats.fromJson(data);
+    // ack ok but no usable figure (old host answered an empty map): keep the
+    // previous snapshot instead of blanking the card
+    if (parsed.isEmpty) return null;
+    sessionStats.value = parsed;
+    return parsed;
+  }
+
+  /// PermissionSnapshot(ack data)→ [WorkPermissionState];缺 options 字段视为
+  /// 非法快照返回 null(保持 permissionState 原值)。
+  WorkPermissionState? _parsePermissionSnapshot(Map data) {
+    final rawOptions = data['options'];
+    if (rawOptions is! List) return null;
+    final options = <WorkPermissionOption>[];
+    for (final o in rawOptions) {
+      if (o is! Map) continue;
+      final value = o['value']?.toString() ?? '';
+      if (value.isEmpty) continue;
+      options.add(WorkPermissionOption(value: value, name: o['name']?.toString() ?? value, description: o['description']?.toString()));
+    }
+    return WorkPermissionState(
+      options: options,
+      current: data['current']?.toString() ?? '',
+      defaultPreset: data['defaultPreset']?.toString(),
+      writable: data['writable'] == true,
+    );
+  }
+
+  /// 需求2:切换会话权限档位。返回 null = 成功(快照 current 已随 ack 的
+  /// selected 并入 permissionState);非 null = host reason 文案。30 秒超时
+  /// (电脑端经由 /permission 命令执行,比普通 ack 慢);statusFrame:true 保留
+  /// ok/reason 信封——失败原因必须能透传给 UI。
+  Future<String?> selectPermission(String value) async {
+    final sid = subscribedId.value;
+    if (sid == null) return '未进入会话';
+    final data = await _request({'type': 'work_select_permission', 'sessionId': sid, 'permission': value}, timeout: const Duration(seconds: 30), statusFrame: true);
+    if (data == null) return '切换失败';
+    if (data['ok'] != true) {
+      final reason = data['reason'];
+      return reason is String && reason.isNotEmpty ? reason : '切换失败';
+    }
+    final selected = data['selected']?.toString() ?? '';
+    // ack 带回的是完整快照（折叠后表达能力的变化可能增删档位），整体替换优先；
+    // selected 是权威当前值，快照 current 理论上一致，仍以 ack 字段修正一次。
+    final parsed = _parsePermissionSnapshot(data);
+    if (parsed != null) {
+      permissionState.value = selected.isEmpty ? parsed : parsed.copyWith(current: selected);
+    } else {
+      final cur = permissionState.value;
+      if (selected.isNotEmpty && cur != null) permissionState.value = cur.copyWith(current: selected);
+    }
+    return null;
   }
 
   // ── slash commands & @-mentions (composer support) ────────────────────────
@@ -1886,6 +3671,7 @@ class WorkStore {
           .map((s) => WorkMentionSession(label: s['label']?.toString() ?? '', title: s['title']?.toString(), mention: s['mention']?.toString() ?? ''))
           .where((s) => s.mention.isNotEmpty)
           .toList(),
+      degraded: data['degraded']?.toString(),
     );
   }
 
@@ -1915,6 +3701,21 @@ class WorkStore {
     }
     final failures = ((data['failures'] as List? ?? [])).map((f) => f is Map ? '${f['name'] ?? f['id']}: ${f['message'] ?? ''}' : f.toString()).toList();
     catalog.value = WorkModelCatalog(groups: groups, defaultSelection: data['default'] is Map ? (data['default'] as Map).cast<String, String>() : null, failures: failures);
+    // 需求2:host ack 新增可选 current(本会话实际生效模型)——回填覆盖兜底;
+    // 无该字段(旧 host)保持 currentModel 现状,弹层 initState 走
+    // defaultSelection 兜底。provider/model 缺一不可。
+    final cur = data['current'];
+    if (cur is Map) {
+      final provider = cur['provider']?.toString() ?? '';
+      final model = cur['model']?.toString() ?? '';
+      if (provider.isNotEmpty && model.isNotEmpty) {
+        currentModel.value = {
+          'provider': provider,
+          'model': model,
+          if (cur['reasoningEffort'] != null) 'reasoningEffort': cur['reasoningEffort'].toString(),
+        };
+      }
+    }
   }
 
   Future<List<WorkFileEntry>?> listFiles(String path) async {
@@ -1939,11 +3740,110 @@ class WorkStore {
     return sid.length > 8 ? sid.substring(0, 8) : sid;
   }
 
-  /// Basename of a cwd — the desktop's workspace notion, same notion as the
-  /// session list's grouping key (work_screen _groupKey).
+  /// Basename of a cwd — used as the session-list group DISPLAY-name
+  /// fallback (registry title first) and by the devices sheet's "same
+  /// project" tier. NOT the list's group key anymore: the key is
+  /// [normPath] (contract A1), which matches the desktop's
+  /// resolveWorkspaceId byte-for-byte.
   static String? cwdBaseName(String cwd) {
     final parts = cwd.replaceAll('\\', '/').split('/').where((p) => p.isNotEmpty).toList();
     return parts.isNotEmpty ? parts.last : null;
+  }
+
+  /// Session-list group-key normalization (contract A1). BYTE-FOR-BYTE
+  /// equivalent of the host's `norm` inside resolveWorkspaceId
+  /// (packages/phone-lens/src/work/bridge.ts:2236):
+  /// `p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase()`.
+  /// 等价要求写死：任何一侧口径漂移（多/少折叠一段尾斜杠、大小写差异）都
+  /// 会让 App 组键与 registry path 对不上 → registry 组永远 0 成员，其 '+'
+  /// 回落 bare cwd createSession → 电脑端 resolveWorkspaceId 匹配失败 →
+  /// 会话在电脑端落 ungrouped。
+  static String normPath(String p) {
+    if (p.isEmpty) return p; // 空串返回空串（host resolveWorkspaceId 的 !target 同款防空）
+    return p.replaceAll(RegExp(r'[\\/]+'), '/').replaceAll(RegExp(r'/+$'), '').toLowerCase();
+  }
+
+  /// The trailing pseudo-group that catches every session whose cwd has no
+  /// registry bucket (desktop-tree "未分组" partition parity; user ruling
+  /// 2026-11-21). Fixed key so lens.workGroupExpand fold memory sticks.
+  static const String ungroupedGroupKey = 'ungrouped';
+
+  /// Pure grouping for the session list (unit-testable; the UI renders this
+  /// verbatim). Contract A1 semantics:
+  /// · registry rows seed buckets FIRST — a session whose normPath(cwd)
+  ///   equals normPath(registry.path) folds into that bucket, so a 0-member
+  ///   registry row still renders (empty-group hardening, V1 P6);
+  /// · every UNMATCHED session (any cwd, or no cwd at all) folds into the
+  ///   single trailing [ungroupedGroupKey] pseudo-group — the old
+  ///   per-basename buckets and the literal-'其他' catch-all are gone
+  ///   (user ruling: one "未分组" group, pinned last, no "+" since there is
+  ///   no single cwd to create a session in; members show their cwd basename
+  ///   via the tile subtitle);
+  /// · display name = registry title first → cwd basename; representative
+  ///   path ("+" target) = registry path first → first member's cwd —
+  ///   createSession(repPath) closes the loop through the host's
+  ///   resolveWorkspaceId, which maps that cwd back onto the registry row;
+  /// · sort: the ungrouped pseudo-group is always LAST; the rest — member
+  ///   buckets by newest member updatedAt desc, 0-member buckets trail by
+  ///   display name;
+  /// · [query] (already lower-cased by the caller) filters 0-member
+  ///   registry buckets by title/path — an empty group only shows while it
+  ///   matches the search, member buckets always show (their members
+  ///   matched).
+  static List<WorkSessionGroup> buildSessionGroups(List<WorkSessionRow> rows, List<WorkWorkspaceRow> workspaces, {String query = ''}) {
+    final q = query.toLowerCase();
+    final drafts = <String, _SessionGroupDraft>{};
+    for (final ws in workspaces) {
+      final key = normPath(ws.path);
+      if (key.isEmpty) continue;
+      final title = (ws.title != null && ws.title!.isNotEmpty) ? ws.title! : (cwdBaseName(ws.path) ?? ws.path);
+      drafts[key] = _SessionGroupDraft(key: key, title: title, repPath: ws.path, registry: true);
+    }
+    for (final r in rows) {
+      // 桌面 tree.ts sessionVisible() parity:blank 会话(create 后从未
+      // turn/start 的暂存会话)只在桌面「当前选中」时可见;列表页没有选中
+      // 态 → 一律不渲染。dsh 要到首个 turn/start 才把会话落盘,退出未发言
+      // 的空白会话后,它就成了电脑端看不到、readSession 也读不到(订阅必
+      // 超时)的「伪会话」——列出来只会让用户点进一个加载失败的壳。
+      // 注意:只在这里(渲染分组)过滤,不剪 sessions.value —— 聊天页标题/
+      // cwd 查询与缓存 markComplete 仍需要这一行。
+      if (r.blank) continue;
+      final cwd = r.cwd;
+      final key = (cwd != null && cwd.isNotEmpty) ? normPath(cwd) : '';
+      final d = key.isNotEmpty ? drafts[key] : null;
+      if (d != null) {
+        d.members.add(r);
+      } else {
+        // bare-cwd session (no registry bucket) → the single trailing
+        // ungrouped pseudo-group (created on demand)
+        (drafts[ungroupedGroupKey] ??= _SessionGroupDraft(key: ungroupedGroupKey, title: '未分组')).members.add(r);
+      }
+    }
+    final out = <WorkSessionGroup>[];
+    for (final d in drafts.values) {
+      if (d.members.isEmpty && (!d.registry || (q.isNotEmpty && !(d.title.toLowerCase().contains(q) || (d.repPath ?? '').toLowerCase().contains(q))))) {
+        continue;
+      }
+      out.add(WorkSessionGroup(key: d.key, title: d.title, repPath: d.repPath, members: List<WorkSessionRow>.of(d.members)));
+    }
+    out.sort((a, b) {
+      if (a.key == ungroupedGroupKey) return 1;
+      if (b.key == ungroupedGroupKey) return -1;
+      final aHas = a.members.isNotEmpty;
+      final bHas = b.members.isNotEmpty;
+      if (aHas != bHas) return aHas ? -1 : 1;
+      if (!aHas) return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+      var aNew = 0;
+      for (final m in a.members) {
+        if (m.updatedAt > aNew) aNew = m.updatedAt;
+      }
+      var bNew = 0;
+      for (final m in b.members) {
+        if (m.updatedAt > bNew) bNew = m.updatedAt;
+      }
+      return bNew.compareTo(aNew);
+    });
+    return out;
   }
 
   /// cwd of the session being viewed (from the sessions list; same lookup as

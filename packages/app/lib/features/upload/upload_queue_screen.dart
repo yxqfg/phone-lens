@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/api.dart';
 import '../../core/upload_queue.dart';
+import '../../ui/theme_tokens.dart';
 
 /// Queue management: every photo waiting to reach the receiver, with its live
 /// status (waiting / uploading / hard-failed), per-item cancel + retry, and a
@@ -75,13 +76,13 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
       ),
       body: ValueListenableBuilder<List<UploadItem>>(
         valueListenable: UploadQueue.instance.items,
-        builder: (_, items, __) {
+        builder: (context, items, __) {
           if (items.isEmpty) {
-            return const Center(
+            return Center(
               child: Text(
                 '队列为空\n\n拍好的照片会先临时存放在这里,\n由后台自动依次上传;网络不稳时\n拍照不受影响,恢复后自动续传。',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white54, height: 1.7),
+                style: TextStyle(color: PLColors.of(context).textTertiary, height: 1.7),
               ),
             );
           }
@@ -96,8 +97,10 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
 
   Widget _row(UploadItem item) {
     final file = File(item.filePath);
-    final (statusText, statusColor, statusIcon) = _status(item);
-    return ListTile(
+    return Builder(builder: (context) {
+      final c = PLColors.of(context);
+      final (statusText, statusColor, statusIcon) = _status(context, item);
+      return ListTile(
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(6),
         child: SizedBox(
@@ -109,14 +112,14 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
                   file,
                   fit: BoxFit.cover,
                   cacheWidth: 112,
-                  errorBuilder: (_, __, ___) => const ColoredBox(
-                    color: Colors.white12,
-                    child: Icon(Icons.broken_image_outlined, color: Colors.white38),
+                  errorBuilder: (_, __, ___) => ColoredBox(
+                    color: c.divider,
+                    child: Icon(Icons.broken_image_outlined, color: c.textTertiary),
                   ),
                 )
-              : const ColoredBox(
-                  color: Colors.white12,
-                  child: Icon(Icons.broken_image_outlined, color: Colors.white38),
+              : ColoredBox(
+                  color: c.divider,
+                  child: Icon(Icons.broken_image_outlined, color: c.textTertiary),
                 ),
         ),
       ),
@@ -146,28 +149,31 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
             ),
           IconButton(
             tooltip: '取消并删除',
-            icon: Icon(Icons.close, size: 20, color: statusIcon == UploadStatus.uploading ? Colors.white38 : Colors.white54),
+            icon: Icon(Icons.close, size: 20, color: statusIcon == UploadStatus.uploading ? c.textTertiary : c.textSecondary),
             onPressed: () => _cancel(item),
           ),
         ],
       ),
-    );
+      );
+    });
   }
 
-  (String, Color, UploadStatus) _status(UploadItem item) {
+  (String, Color, UploadStatus) _status(BuildContext context, UploadItem item) {
+    // R6:状态色走 token,按 ambient 亮度取档。
+    final c = PLColors.of(context);
     switch (item.status) {
       case UploadStatus.uploading:
-        return ('上传中…', Colors.lightBlueAccent, UploadStatus.uploading);
+        return ('上传中…', c.accent, UploadStatus.uploading);
       case UploadStatus.failed:
-        return ('失败:${uploadErrorText(item.errorCode)},可重试', Colors.red, UploadStatus.failed);
+        return ('失败:${uploadErrorText(item.errorCode)},可重试', c.danger, UploadStatus.failed);
       case UploadStatus.queued:
         if (item.errorCode == 'NETWORK_ERROR') {
-          return ('网络异常,将自动重试', Colors.orange, UploadStatus.queued);
+          return ('网络异常,将自动重试', c.warning, UploadStatus.queued);
         }
         if (item.attempts > 0) {
-          return ('上次失败(${uploadErrorText(item.errorCode)}),将自动重试', Colors.orange, UploadStatus.queued);
+          return ('上次失败(${uploadErrorText(item.errorCode)}),将自动重试', c.warning, UploadStatus.queued);
         }
-        return ('等待上传', Colors.white54, UploadStatus.queued);
+        return ('等待上传', c.textTertiary, UploadStatus.queued);
     }
   }
 }

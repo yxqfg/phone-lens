@@ -153,9 +153,17 @@ class UploadQueue {
       final meta = File('$_dirPath/queue.json');
       if (await meta.exists()) {
         final raw = jsonDecode(await meta.readAsString()) as List;
-        final restored = raw
-            .map((e) => UploadItem.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList();
+        // parse entry by entry with a per-entry catch: ONE corrupt row (a
+        // null id or filePath throws in UploadItem.fromJson) used to abort
+        // the whole restore and wipe every queued photo from the UI
+        final restored = <UploadItem>[];
+        for (final e in raw) {
+          try {
+            restored.add(UploadItem.fromJson(Map<String, dynamic>.from(e as Map)));
+          } catch (_) {
+            debugPrint('[lens-mate] upload queue: skipped a corrupt queue.json entry');
+          }
+        }
         for (final it in restored) {
           if (it.status != UploadStatus.failed) {
             it

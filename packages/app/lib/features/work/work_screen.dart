@@ -1,19 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show Uint8List, compute;
+import 'package:flutter/foundation.dart' show Uint8List, ValueListenable, compute, listEquals, visibleForTesting; // G2: ValueListenable(_StreamingRow 思维链行内自监听);G10 乙组: 观测钩子注解
 import 'package:flutter/material.dart';
+// R2/D2 的 UserScrollNotification.direction 类型 ScrollDirection 只由
+// rendering.dart 导出（widgets.dart 不导出它，SDK 实证）；与 material.dart
+// 重叠导出的符号同源，不构成名字冲突。
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../core/api.dart';
 import '../../core/camera_socket.dart' show LensLinkState;
+import '../../core/file_pick.dart';
 import '../../core/global_link.dart';
 import '../../core/jpeg.dart' show fitJpegBytes;
 import '../../core/open_with.dart';
 import '../../core/upload_queue.dart' show UploadQueue;
+import '../../ui/theme_tokens.dart';
 import 'work_store.dart';
 
 /// Compute-arg wrapper: compress a picked/captured image into the work
@@ -38,8 +45,11 @@ Uint8List _fitWorkImage(_WorkImgArgs a) => fitJpegBytes(a.bytes, 1200 * 1024, 16
 /// 避险二: 外面再包一层透明 Material,兜住其他潜在的 material 依赖组件。
 const Color _workAccent = Color(0xFF7FB8E6);
 
-final GptMarkdownStyleSheet _workMarkdownStyleSheet = GptMarkdownStyleSheet(
-  heading: const HeadingStyle(
+/// 深色档样式表:工作区现值原样(R6/C10 深色观感不变)。link/list/alert/
+/// highlight/sourceTag 深色档不显式配置、继续走库默认(ambient scheme 恒为
+/// dark,与浅色化前完全一致)。
+const GptMarkdownStyleSheet _workStyleSheetDark = GptMarkdownStyleSheet(
+  heading: HeadingStyle(
     textStyle: TextStyle(
       color: Colors.white,
       fontWeight: FontWeight.w600,
@@ -47,7 +57,7 @@ final GptMarkdownStyleSheet _workMarkdownStyleSheet = GptMarkdownStyleSheet(
     dividerColor: Colors.white24,
     dividerThickness: 1.0,
   ),
-  table: const TableStyle(
+  table: TableStyle(
     borderColor: Colors.white24,
     borderWidth: 1.0,
     borderRadius: Radius.circular(6),
@@ -59,38 +69,140 @@ final GptMarkdownStyleSheet _workMarkdownStyleSheet = GptMarkdownStyleSheet(
     ),
     rowStripeColor: Color(0x0FFFFFFF),
   ),
-  codeBlock: const CodeBlockStyle(
+  codeBlock: CodeBlockStyle(
     backgroundColor: Color(0xFF1E2228),
     borderColor: Colors.white12,
     textColor: Color(0xFFD4D4D4),
+    // F3(B4-2·C1):流式中未闭合代码块不做语法高亮(闭合后一次性高亮)——
+    // 库默认 true 会每 50ms flush 对整个未闭合 fence 全量 rehighlight
+    // (shared_render.dart:579),长代码块主线程阻塞掉帧放大抖动。高亮只改
+    // 颜色不改字体,不引入行高变化,不影响 golden。
+    highlightWhileStreaming: false,
   ),
-  // 行内代码:三色必须显式全给——样式表里 inlineCode 是整对象替换,留空的
-  // 字段会由库按 material_ui 的浅色 fallback 补(黑字/黑底),叠在暗色气泡上
-  // 就是黑底黑字(2026-11-13 真机)。配色与 codeBlock 同款保持视觉统一。
-  inlineCode: const InlineCodeStyle(
+  // 行内代码:三色必须显式全给。机理修正(原注释与 1.4.1 现实现不符):
+  // resolvedStyleSheet 是逐字段 merge(markdown_component.dart:1262-1268),
+  // 留空字段由 InlineCodeStyle.resolve 按 ambient ColorScheme 派生
+  // (inline_code.dart:150-175),并非"整对象替换 + material_ui 固定浅色
+  // fallback 黑字黑底";但留空即随档位漂移,"三色显式全给"纪律仍成立且
+  // 必要——显式值随样式表走,两档都稳(2026-11-13 真机事故的现行解法)。
+  inlineCode: InlineCodeStyle(
     color: Color(0xFFD4D4D4),
     backgroundColor: Color(0xFF1E2228),
     borderColor: Colors.white12,
   ),
-  blockQuote: const BlockQuoteStyle(
+  blockQuote: BlockQuoteStyle(
     barColor: _workAccent,
     backgroundColor: Color(0x147FB8E6),
   ),
-  hr: const HrStyle(
+  hr: HrStyle(
     color: Colors.white24,
   ),
-  latex: const LatexStyle(
+  latex: LatexStyle(
     scrollBlockHorizontally: true,
   ),
 );
 
-Widget _workMarkdown(String text) {
+/// 浅色档样式表(R6):颜色槽位全部显式给全,不赌库按 ambient scheme 派生;
+/// 色值取 PLColors 浅色档(D7)。checkbox 槽不配(checkboxBuilder 自绘,见上),
+/// image/script 无颜色语义(script 继承正文),blockSpacing 无色。
+final GptMarkdownStyleSheet _workStyleSheetLight = GptMarkdownStyleSheet(
+  heading: HeadingStyle(
+    textStyle: TextStyle(
+      color: PLColors.light().textPrimary,
+      fontWeight: FontWeight.w600,
+    ),
+    dividerColor: PLColors.light().divider,
+    dividerThickness: 1.0,
+  ),
+  table: TableStyle(
+    borderColor: PLColors.light().divider,
+    borderWidth: 1.0,
+    borderRadius: Radius.circular(6),
+    cellPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    headerBackground: PLColors.light().tableHeaderBg,
+    headerTextStyle: TextStyle(
+      fontWeight: FontWeight.w600,
+      color: PLColors.light().textPrimary,
+    ),
+    rowStripeColor: PLColors.light().textPrimary.withValues(alpha: 0.06),
+  ),
+  codeBlock: CodeBlockStyle(
+    backgroundColor: PLColors.light().codeBg,
+    borderColor: PLColors.light().codeBorder,
+    textColor: PLColors.light().codeText,
+    // F3(B4-2·C1):同深色档——流式中未闭合代码块不高亮,消除每 50ms 全量
+    // rehighlight 的掉帧源;闭合后一次性高亮。
+    highlightWhileStreaming: false,
+  ),
+  // 行内代码:三色显式全给(同 codeBlock,视觉统一)。
+  inlineCode: InlineCodeStyle(
+    color: PLColors.light().codeText,
+    backgroundColor: PLColors.light().codeBg,
+    borderColor: PLColors.light().codeBorder,
+  ),
+  blockQuote: BlockQuoteStyle(
+    barColor: PLColors.light().accent,
+    backgroundColor: PLColors.light().accent.withValues(alpha: 0.08),
+  ),
+  hr: HrStyle(
+    color: PLColors.light().divider,
+  ),
+  link: LinkStyle(
+    color: PLColors.light().accent,
+    hoverColor: PLColors.light().danger,
+  ),
+  list: ListStyle(
+    bulletColor: PLColors.light().textSecondary,
+  ),
+  // alert 五类型按语义上色(浅色档显式);important 在 GitHub 风格里是紫色,
+  // 项目无紫 token,用 accent 顶位(报备)。
+  alert: AlertStyle(
+    note: AlertStyle(
+      color: PLColors.light().accent,
+      backgroundColor: PLColors.light().accent.withValues(alpha: 0.08),
+    ),
+    tip: AlertStyle(
+      color: PLColors.light().success,
+      backgroundColor: PLColors.light().success.withValues(alpha: 0.08),
+    ),
+    important: AlertStyle(
+      color: PLColors.light().accent,
+      backgroundColor: PLColors.light().accent.withValues(alpha: 0.08),
+    ),
+    warning: AlertStyle(
+      color: PLColors.light().warning,
+      backgroundColor: PLColors.light().warning.withValues(alpha: 0.10),
+    ),
+    caution: AlertStyle(
+      color: PLColors.light().danger,
+      backgroundColor: PLColors.light().danger.withValues(alpha: 0.08),
+    ),
+  ),
+  highlight: HighlightStyle(
+    backgroundColor: PLColors.light().gold.withValues(alpha: 0.22),
+    color: PLColors.light().textPrimary,
+  ),
+  sourceTag: SourceTagStyle(
+    backgroundColor: PLColors.light().codeBg,
+    textStyle: TextStyle(color: PLColors.light().textSecondary),
+  ),
+  latex: LatexStyle(
+    scrollBlockHorizontally: true,
+    textStyle: TextStyle(color: PLColors.light().textPrimary),
+  ),
+);
+
+/// 按亮度取样式表(双 final 表 + 选择,brief-2 契约 3)。
+GptMarkdownStyleSheet _workStyleSheet(Brightness b) =>
+    b == Brightness.dark ? _workStyleSheetDark : _workStyleSheetLight;
+
+Widget _workMarkdown(BuildContext context, String text) {
   return Material(
     type: MaterialType.transparency,
     child: GptMarkdown(
       text,
       useDollarSignsForLatex: true, // $...$/$$...$$ 默认关,模型最常用这套语法
-      styleSheet: _workMarkdownStyleSheet,
+      styleSheet: _workStyleSheet(Theme.of(context).brightness),
       inlineLatexBuilder: (details) => details.asWidgetSpan(
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
@@ -100,15 +212,742 @@ Widget _workMarkdown(String text) {
       ),
       checkboxBuilder: _workCheckboxRow,
       radioOptionBuilder: _workRadioRow,
-      style: const TextStyle(fontSize: 15, height: 1.45, color: Colors.white),
+      style: TextStyle(
+        fontSize: 15,
+        height: 1.45,
+        color: Theme.of(context).brightness == Brightness.dark
+            ? Colors.white
+            : PLColors.light().textPrimary,
+      ),
     ),
   );
 }
 
 /// Golden 测试用:与气泡内完全相同的渲染配置(_workMarkdown 的测试出口)。
-Widget workMarkdownForTest(String text) => _workMarkdown(text);
+/// 双档由 brightness 参数显式指定(测试环境不走 MaterialApp 主题)。
+Widget workMarkdownForTest(String text, Brightness brightness) {
+  final b = brightness;
+  return Material(
+    type: MaterialType.transparency,
+    child: GptMarkdown(
+      text,
+      useDollarSignsForLatex: true,
+      styleSheet: _workStyleSheet(b),
+      inlineLatexBuilder: (details) => details.asWidgetSpan(
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.hardEdge,
+          child: details.defaultWidget(),
+        ),
+      ),
+      checkboxBuilder: _workCheckboxRow,
+      radioOptionBuilder: _workRadioRow,
+      style: TextStyle(
+        fontSize: 15,
+        height: 1.45,
+        color: b == Brightness.dark ? Colors.white : PLColors.light().textPrimary,
+      ),
+    ),
+  );
+}
+
+// ── R1-R4 视口交互·可测纯函数与共享常量(work_interaction_test 消费)────────────
+// 与 widget 解耦的判定/布局/映射逻辑抽在这里,方便单测;widget 层只做接线。
+
+/// R2/C3:共享贴底判定阈值。reverse 语义 pixels≈0 = 视觉底部(最新端)。
+/// R1 补偿窗口、R2 模式、R3 短对话隐藏共用同一个 epsilon(C3)。
+const double kWorkBottomEpsilon = 2.0;
+
+/// F6(a):最旧端 'history-end' 行('已到最早记录')的固定估算高度。该行是
+/// itemCount 尾槽(无 _MeasuredRow 高度缓存),参与 estimateJumpPixels 时用
+/// 常数估计:11px 字号单行 + EdgeInsets.symmetric(vertical:10) 两倍 padding
+/// ≈ 15 + 20 + 行高 leading ≈ 48px(实测级近似,只用于跳转估计,不影响布局)。
+const double kWorkHistoryEndRowEst = 48.0;
+
+/// R2/D2(C14):底部模式退出判定——用户拖动(dragDetails != null)或用户滚动
+/// 方向非 idle(UserScrollNotification.direction)即退出,无位移阈值。
+/// 禁 pixels 阈值:R3 拖动 jumpTo 无 dragDetails 不得污染;键盘零耦合——
+/// 代码无键盘写视口实现(F11 改写:旧"键盘 clamp"实现三轮前已删),键盘
+/// 挤压视口由 SDK 按 metrics 自动修正 pixels,不产生用户意图信号。SDK 无
+/// dragDelta 字段(C14 裁决),不存在。
+bool workShouldExitBottomMode(ScrollNotification n) {
+  if (n is ScrollUpdateNotification && n.dragDetails != null) return true;
+  return n is UserScrollNotification && n.direction != ScrollDirection.idle;
+}
+
+/// F1/B1:底部模式恢复判定——与 workShouldExitBottomMode 对称的入边(贴底
+/// 即"视觉底部 = 底部模式")。两条恢复分支:(a) 拖动中贴底(ScrollUpdate 且
+/// dragDetails != null,手指未松已到底);(b) 滚动结束停在底(ScrollEnd,
+/// 覆盖惯性滚动收敛/程序滚动结束,含 R1 交接帧负 dH 把 pixels 拉进 epsilon
+/// 与键盘 metrics 修正贴底(F11:代码无键盘写视口实现,SDK 自动修正)
+/// ——语义上视口停在视觉底即底部模式)。联防(勘察
+/// bugfix2-vis 1.3 已核):R3 定位条拖动不产生 ListView 的 ScrollNotification;
+/// jumpTo/animateTo 无 dragDetails、跳中间不经过贴底;R3 跳底时
+/// _railJumpToTick 本就置 true(恢复幂等);loadOlder 判定在 maxScrollExtent
+/// 端(最旧端,pixels 大端)与本判定(最新端,pixels<=epsilon)条件互斥。
+bool workShouldRestoreBottomMode(ScrollNotification n, double pixels) {
+  if (pixels > kWorkBottomEpsilon) return false;
+  if (n is ScrollUpdateNotification && n.dragDetails != null) return true;
+  return n is ScrollEndNotification;
+}
+
+/// R3:均匀刻度布局(用户拍板:显示均匀,魅族字母条式——每回合等高,不按
+/// 内容高度加权)。railH 为定位条可用高,每颗 t_i = railH / n;均匀分布下
+/// 总高恒等于 railH,无压缩分支。密度保护:每颗低于 4px(不可点)时从最旧端
+/// 截断,保最新端(流式行/最新消息)可达。
+List<double> layoutRailTicks(List<double> rawHeights, double railH) {
+  final n = rawHeights.length;
+  if (n == 0 || railH <= 0) return const <double>[];
+  const minTick = 4.0;
+  final maxCount = (railH / minTick).floor();
+  if (maxCount >= 1 && maxCount < n) {
+    // 物理极限截断:几何按截断后数目均匀铺满 railH;调用方对 keys 同步
+    // 丢弃最旧端(保最新端可达)。
+    return List<double>.filled(maxCount, railH / maxCount);
+  }
+  return List<double>.filled(n, railH / n);
+}
+
+/// R3:定位条拖动 y(0 = 视觉顶 = 最旧端)→ 命中的刻度 index(0 = 最旧刻度)。
+int railTickIndexAtY(List<double> ticks, double y) {
+  if (ticks.isEmpty) return -1;
+  var acc = 0.0;
+  for (var i = 0; i < ticks.length; i++) {
+    acc += ticks[i];
+    if (y < acc - 1e-6) return i;
+  }
+  return ticks.length - 1;
+}
+
+// ── R3 定位条贴边侧(左/右可配置)· 几何纯函数 ───────────────────────────────
+// 定位条此前是三处物理右侧硬编码(命中层 right / _RailPainter 右对齐刻度 /
+// 气泡 right)。侧别抽成纯函数 + 偏好(core/api.dart 的 LensStore.workRailSide),
+// 几何全部由「侧 + 系统手势带」推导;方向语义仍是物理 left/right(不用
+// PositionedDirectional:用户选的是屏幕左/右,RTL 下不得左右互换)。
+
+/// 右侧命中带宽度(44dp,与旧 right:20 的 20..64 带宽一致,零回归)。
+const double kWorkRailHitWidth = 44;
+
+/// 左侧命中带宽度:36dp(复核修正,verdict rail correction 3)。44dp 会完整压在
+/// 正文起始列上(列表 horizontal padding 10 + 气泡 padding 14,助手气泡左缘
+/// ≈10),从文字上开始竖滑被定位条认领的概率明显高于右侧(右侧多数压在中国
+/// 用户气泡右对齐后的空白)。收窄到 36dp 并内缩到 32dp 后,列表左缘
+/// [10, 32) 仍是纯滚动区(不越界抢竖直滑动)。
+const double kWorkRailLeftHitWidth = 36;
+
+/// 左侧最小内缩:32dp 起步(verdict rail correction 2——不能把 24 当成"已避让"。
+/// Android 的 MediaQuery.systemGestureInsets 在部分机型/系统版本可能为 0,24dp
+/// 直接落在系统返回手势带内)。真机实测大于该值时按 max(32, insets.left + 8)
+/// 继续内移。真机验收项:正文左缘区域(列表左缘 → 命中带左缘)竖直滑动必须
+/// 滚动列表,不得被定位条认领。
+const double kWorkRailMinInset = 32;
+
+/// 系统手势带与命中带之间保留的缝(MediaQuery.systemGestureInsets.left + 本值)。
+/// Flutter 无 SystemGestureExclusionRects API(SDK 3.47 检索无匹配),只能内缩避让。
+const double kWorkRailGestureGap = 8;
+
+/// 气泡与命中带外缘的间距(右 72 = 20 + 44 + 8;左 76 = 32 + 36 + 8,与旧左值同)。
+const double kWorkRailBubbleGap = 8;
+
+/// 侧别偏好 → 是否贴左(未知值按默认左;LensStore.workRailSide 已做白名单,
+/// 这里再兜一次便于纯函数单测)。
+bool workRailOnLeft(String side) => side != LensStore.workRailSideRight;
+
+/// 命中带宽度按侧别取值:左侧收窄到 36(少压正文起始列),右侧维持旧 44。
+double workRailHitWidthFor(bool onLeft) => onLeft ? kWorkRailLeftHitWidth : kWorkRailHitWidth;
+
+/// 命中带距贴边侧的内缩:右侧维持旧值 20(零回归);左侧避让系统手势带
+/// max(32, systemGestureInsets.left + 8)。
+double workRailInsetFor({required bool onLeft, required EdgeInsets systemGestureInsets}) {
+  if (!onLeft) return 20.0;
+  return math.max(kWorkRailMinInset, systemGestureInsets.left + kWorkRailGestureGap);
+}
+
+/// 气泡锚点(距贴边侧):命中带外缘 + 8。右 20+44+8=72(旧值逐字节相同);
+/// 左 32+36+8=76。
+double workRailBubbleAnchorFor(double railInset, {double hitWidth = kWorkRailHitWidth}) =>
+    railInset + hitWidth + kWorkRailBubbleGap;
+
+/// 气泡最大宽:240 上限,且不得越过列表区(单边 Positioned 的子约束宽无界,
+/// 只靠 maxWidth 自限时窄屏会被 Stack 的 Clip.hardEdge 硬裁)。下限 80 防负宽。
+double workRailBubbleMaxWidth(double listWidth, double anchor) =>
+    math.max(80.0, math.min(240.0, listWidth - anchor - 12));
+
+/// 该行是否是 `/compact` 压缩标记行。双路判据:
+/// - host 的 `command/run` 带 `commandName`(正常路径);
+/// - 只有 `command/done`、run 已滑出分页窗口时,commandName 为空,靠
+///   work_store 为 compact 追加的「已压缩对话」文案兜底(见 command/done 分支)。
+/// 数值/文案任一命中即认——宁可多裁一颗刻度,也不要因判据缺口让定位条继续增长。
+bool workRailIsCompactionRow(WorkItem it) {
+  if (it.kind != 'command') return false;
+  if (it.commandName == 'compact') return true;
+  final text = it.commandText;
+  return text != null && text.contains('已压缩对话');
+}
+
+/// 定位条应覆盖的 items 起点下标:最后一个压缩标记行本身起算(含该行),
+/// 之前的历史不再生成刻度。找不到 compression 行时返回 0(全量照旧)。
+///
+/// 只影响刻度/气泡的可达范围,不影响正文本体:压缩前的回合仍留在 items 里
+/// 可自由滚动,只是不再占用定位条位置——这正是"避免随反复压缩无限增长"的
+/// 目的。跳转寻址走 tick 的 seq/key,与下标无关,因此裁剪不会破坏点击定位。
+int workRailCompactedStartIndex(List<WorkItem> items) {
+  for (var i = items.length - 1; i >= 0; i--) {
+    if (workRailIsCompactionRow(items[i])) return i;
+  }
+  return 0;
+}
+
+/// F3/B2a:刻度回合归组(方案 A 前向切分)——items(最旧→最新,work_store
+/// _refold 保序)按"用户动作行"切为回合,每回合一颗刻度 (高度和, 锚行 key,
+/// 锚行 seq)。规则:遇 kind=='user'||'command'(pending/optimistic 行同 kind,
+/// 天然覆盖)为回合起点;其后所有行(turnwrap/answer 裸行/loose tool/note/
+/// context)归当前回合直到下一个起点;连发多条用户动作行合并为同一回合
+/// (回合尚未收到任何非起点行 = "进行中",新起点并入而非新开);头部无起点
+/// 的遗留段(分页窗口最旧端,turn/start 已出窗的 loose/wrapper 行)自成首颗,
+/// 锚行取该段第一行(锚行必在 items 内,寻址天然命中)。流式行(__streaming__)
+/// 高度归最后一个回合;items 为空的纯流式首帧单独成颗(锚 key 保留
+/// '__streaming__',seq=-1,跳转/气泡特判路径与旧行为一致)。heightOf 由调用方
+/// 注入(逐行高度缓存 + 均值估计),流式行同样经它取值。
+///
+/// F7(B4-1)拍板:第三个分量 = 回合锚行 seq(WorkItem.seq,durable 行稳定,
+/// work_store 的 'kN' 连号 key 每次 _refold 从 0 重编、loadOlder 头部插入后
+/// 旧 key 会漂移命中另一行)。seq<0(pending/echo 合并行/头部遗留段段首行)
+/// 由调用方回退 key 寻址兜底。
+List<(double, String, int)> workRailTurnGroups(
+    List<WorkItem> items, String streaming, double Function(String key) heightOf) {
+  final groups = <(double, String, int)>[];
+  var sum = 0.0;
+  String? anchor; // 当前回合锚行 key(起点行;头部遗留段取段首行)
+  int anchorSeq = -1; // F7:当前回合锚行 seq(WorkItem.seq ?? -1)
+  var hasContent = false; // 当前回合是否已收非起点行(回复/工具/叙述)
+  void flush() {
+    // 局部快照判空:anchor 被 flush 闭包捕获写入,flow analysis 不提升
+    // (捕获可变变量),直接 groups.add((sum, anchor)) 会报 String? → String。
+    final a = anchor;
+    if (a != null) groups.add((sum, a, anchorSeq));
+    sum = 0.0;
+    anchor = null;
+    anchorSeq = -1;
+    hasContent = false;
+  }
+
+  for (final it in items) {
+    final h = heightOf(it.key);
+    final isStart = it.kind == 'user' || it.kind == 'command';
+    if (isStart && anchor != null && hasContent) {
+      flush(); // 有内容的回合遇新起点 → 封口开新回合
+    }
+    if (anchor == null) {
+      anchor = it.key; // 首颗锚行(含头部遗留段:锚取段首行)
+      anchorSeq = it.seq ?? -1; // F7:锚行 seq(pending/synthetic 行为 -1 → 调用方 key 兜底)
+    }
+    if (!isStart) hasContent = true;
+    sum += h;
+  }
+  flush();
+  if (streaming.isNotEmpty) {
+    final sh = heightOf('__streaming__');
+    if (groups.isNotEmpty) {
+      final last = groups.last;
+      groups[groups.length - 1] = (last.$1 + sh, last.$2, last.$3);
+    } else {
+      groups.add((sh, '__streaming__', -1)); // F7:纯流式特例无 seq,走 key 特判路径
+    }
+  }
+  return groups;
+}
+
+/// R3:气泡摘要截断——首行 + 开头约 80 字。
+String workRailClampSummary(String s) {
+  final first = s.split('\n').first.trim();
+  if (first.isEmpty) return '（空消息）';
+  return first.length <= 80 ? first : '${first.substring(0, 80)}…';
+}
+
+/// R3/D4:目标 WorkItem 的定位条摘要。turnGroup = 组内首条消息摘要(无消息
+/// 时退首个工具行/状态);工具行 = "工具调用:<工具名/首行>";其余 = 首行文本。
+String workRailSummaryFor(WorkItem it) {
+  if (it.kind == 'turnGroup') {
+    final g = it.group;
+    if (g == null) return '回合记录';
+    for (final n in g.notes) {
+      if (n.text.isNotEmpty) return workRailClampSummary(n.text);
+    }
+    // 答案提升(promote)后组内 notes 会被清空,正文已搬进 g.answer(组外顶层
+    // assistant 行)——不兜这一层,气泡摘要会退化成"工具调用:ask_user_question"。
+    for (final a in g.answer) {
+      if (a.text.isNotEmpty) return workRailClampSummary(a.text);
+    }
+    if (g.toolRows.isNotEmpty) return '工具调用：${g.toolRows.first.toolName ?? '(unnamed)'}';
+    return (g.open) ? '执行中…' : '已完成回合';
+  }
+  if (it.kind == 'tool') {
+    final name = it.toolName ?? '';
+    final line = name.isNotEmpty
+        ? name
+        : (it.text.isNotEmpty ? it.text : (it.resultText ?? '(unnamed)')).split('\n').first;
+    return '工具调用：$line';
+  }
+  if (it.kind == 'command') {
+    return workRailClampSummary(it.text.isNotEmpty ? it.text : (it.commandName ?? '/命令'));
+  }
+  return workRailClampSummary(it.text);
+}
+
+/// R3/D4:流式行刻度的摘要 = streamingText 首行。
+String workRailStreamingSummary(String streaming) => workRailClampSummary(streaming);
+
+/// R3/D5:跳转目标"顶对齐视口顶(16px 边距)"的 pixels 估计。builderHeights
+/// 为 builder 序(index 0 = offset 0 端 = 视觉底/最新)行高估计;reverse 语义
+/// 行的视觉顶 = 该行 offset 区间上端。返回值已被 clamp 进 [0, maxScrollExtent]。
+///
+/// F6(b) 修正依据:ListView padding 是 `EdgeInsets.symmetric(vertical: 8)`
+/// (work_screen.dart build 内),offset 0 端与最旧端各 8px——原实现 listPadding
+/// 只按 offset 0 端单侧计入,最旧端 padding 系统性漏算 8px,跳转目标恒偏小。
+double estimateJumpPixels({
+  required List<double> builderHeights,
+  required int targetBuilderIndex,
+  required double viewportExtent,
+  required double maxScrollExtent,
+  double listPadding = 8,
+  double topMargin = 16,
+  double farEndPadding = 8, // F6(b):最旧端(vertical:8)顶部端 padding
+}) {
+  if (builderHeights.isEmpty || viewportExtent <= 0) return 0;
+  final idx = targetBuilderIndex.clamp(0, builderHeights.length - 1);
+  var endOffset = listPadding;
+  for (var j = 0; j <= idx; j++) {
+    endOffset += builderHeights[j];
+  }
+  endOffset += farEndPadding; // F6(b):顶部端 padding 计入
+  final target = endOffset - viewportExtent + topMargin;
+  return target.clamp(0.0, math.max(0.0, maxScrollExtent));
+}
+
+/// F10(B4-4 拍板):折叠锚定补偿的目标 pixels——单分支"钉回点击行"。
+/// reverse 语义 dy = 被点击行顶缘相对视口顶的视觉距离,toggle 改变内容高度
+/// ΔH 后行顶缘移动 Δdy = dyAfter − dyBefore;把行钉回原位需
+/// pixels += (dyBefore − dyAfter)(展开 Δdy=−H → pixels+H,组与旧端钉回原
+/// 位、更新端视觉下移 H=推开;收起对称收回),与 R1 流式补偿同一公式族
+/// (fold 报告 §1.3 验算通过,方向没算反)。clamp 进 [0, maxScrollExtent]:
+/// 上界 = 收起时更新端内容不足以填满视口,点击行物理上钉不回,贴底是唯一
+/// 正确解(Flutter 默认行为同);下界 = 0(不能滚过最新端)。maxScrollExtent
+/// 防负与 estimateJumpPixels 同款。no-op 判定(|target−pixels|>0.5 才写)
+/// 与 G7(a) 阈值放弃判定(clamp 截断量 > 视口高时放弃 jumpTo,workAnchored-
+/// JumpAbandon,maxScrollExtent 是 dead reckoning 估计,fold2 §1.2)均由
+/// 调用方处理,本函数只算目标(签名与语义自 B4-4 起不变,㉖-㉙ 单测不回退)。
+double workAnchoredJumpTarget({
+  required double pixels,
+  required double dyBefore,
+  required double dyAfter,
+  required double maxScrollExtent,
+}) {
+  final target = pixels + (dyBefore - dyAfter);
+  return target.clamp(0.0, math.max(0.0, maxScrollExtent));
+}
+
+/// G7(a)(B5-4 拍板): 阈值放弃判定——clamp 截断量(|p2_target − p2_clamped|)
+/// 超过视口高时放弃 jumpTo。钉不回 = 物理不可能:maxScrollExtent 是 SliverList
+/// 的 dead reckoning 估计(fold2 §1.2),大截断意味着估计失真或补偿量虚增,
+/// 硬 jumpTo 会瞬移最旧端(SliverList 从 index 0 全量 walk 白屏 + loadOlder
+/// 误触头插历史,fold2 §1.4-§1.5)。小截断(≤ 视口)保留 F10 贴边语义(收起时
+/// 更新端内容不足以填满视口,贴底是唯一正确解)。判定抽纯函数供单测直测
+/// (G10 丙组);调用方 = _runAnchoredToggle 的 postFrame 补偿段。
+bool workAnchoredJumpAbandon({
+  required double p2Target,
+  required double p2Clamped,
+  required double viewportDimension,
+}) =>
+    (p2Target - p2Clamped).abs() > viewportDimension;
+
+/// fold2 §2.2: SelectableText 排版宽比可见宽少 3px(RenderEditable 的
+/// _caretMargin = _kCaretGap 1.0 + cursorWidth 2.0,editable.dart:25/2275-2285)。
+/// 预排宽度按 textWidth − 24 再减本值,跨行边界不再差一整行。
+const double kWorkSelectableTextCaretMargin = 3.0;
+
+/// G8/B5-3 修订(展开首帧残差修复):预补偿允许的 pixels 上界。
+/// 旧实现一律 clamp 到「toggle 前」的 maxScrollExtent——短会话(内容 ≤ 视口,
+/// max=0)展开向预补偿被整段截断成 no-op,首帧残差 = 整段 ΔH(数百 px)再靠
+/// postFrame 补,即"抖一下"。展开向改用内容高度估计推算新 max:
+/// estimatedContentHeight(展开前内容总高)+ hEst − 视口高 = 展开后可滚量,
+/// 与旧 max 取大(估计失真时旧 max 兜底)。收起向语义不变(maxScrollExtent
+/// 单调不增,仍以旧 max 为上界)。结果下界 0。
+double workAnchoredPreCompUpper({
+  required bool expanding,
+  required double maxScrollExtent,
+  required double hEst,
+  required double estimatedContentHeight,
+  required double viewportDimension,
+}) {
+  if (!expanding) return maxScrollExtent;
+  final contentAfter = estimatedContentHeight + hEst - viewportDimension;
+  return math.max(maxScrollExtent, math.max(0.0, contentAfter));
+}
+
+/// fold 单次写点判定:postFrame 校正与当前 pixels 的差超过死区才写,避免亚像素
+/// 二次写点造成的末帧微跳。G7(a) 阈值放弃与 F10 钉回公式本身不变。
+bool workAnchorNeedsCorrection({
+  required double p2,
+  required double pixels,
+  double deadZone = 1.0,
+}) =>
+    (p2 - pixels).abs() > deadZone;
+
+/// G8(B5-3): 折叠工具行折叠态高度缺省值(任务书拍板 ~30px;调用方优先吃
+/// _itemHeights 实测值,本常数只兜未物化行)。
+const double kWorkToolRowCollapsedEst = 30.0;
+
+/// G8(B5-3): TextPainter 预排辅助——按真实渲染同款 style/宽度/maxLines 排版
+/// 取高(预排与渲染走同一字体解析器,高度一致;测试环境 Ahem 同样自洽)。
+/// 空文本按 0 高返回(渲染 Text('') 高为 0,属精确值而非失败);宽度非法或
+/// 排版异常返回 null(调用方退化为现状一帧,postFrame 校正兜底)。顶层函数:
+/// 预排纯函数与 _ChatViewState._anchoredPreEstimate 共用。
+double? _workPaintTextHeight(
+  String text,
+  TextStyle style,
+  double maxWidth,
+  TextScaler textScaler, {
+  int? maxLines,
+}) {
+  if (maxWidth <= 0) return null;
+  if (text.isEmpty) return 0.0;
+  try {
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: maxLines,
+      textScaler: textScaler,
+    )..layout(minWidth: 0, maxWidth: maxWidth);
+    final h = tp.height;
+    tp.dispose();
+    return h;
+  } catch (_) {
+    return null; // G8: 预排失败退化为现状
+  }
+}
+
+/// G8(B5-3): _ToolRow 展开区高度预排(拍板:monospace 12px height 1.35 无
+/// maxLines 精确可预排)。结构与 _ToolRow build 展开分支的 Container
+/// (padding fromLTRB(12,4,12,10))逐项对齐:args 非空 = 11px 标签 + 12px
+/// monospace 预排;result 非空 = 6px 间隔 + 同款;textWidth = 行宽 − 24
+/// (水平 padding 12×2)。返回 null = 预排失败(宽度非法),调用方退化现状。
+/// fold 修订:labelStyle/bodyStyle 可传「真实生效样式」(DefaultTextStyle.merge
+/// 后,含 height 1.43 等),默认值保持旧 const → 既有单测期望不变。
+double? workToolRowExpandHeight({
+  required String? argsText,
+  required String? resultText,
+  required double textWidth,
+  required TextScaler textScaler,
+  TextStyle labelStyle = const TextStyle(fontSize: 11),
+  TextStyle bodyStyle = const TextStyle(fontSize: 12, fontFamily: 'monospace', height: 1.35),
+}) {
+  final label = labelStyle;
+  final mono = bodyStyle;
+  var h = 14.0; // 展开 Container padding 垂直 4+10
+  if (argsText != null && argsText.isNotEmpty) {
+    final labelH = _workPaintTextHeight('参数', label, textWidth, textScaler);
+    final bodyH = _workPaintTextHeight(argsText, mono, textWidth, textScaler);
+    if (labelH == null || bodyH == null) return null;
+    h += labelH + bodyH;
+  }
+  if (resultText != null && resultText.isNotEmpty) {
+    final labelH = _workPaintTextHeight('结果', label, textWidth, textScaler);
+    final bodyH = _workPaintTextHeight(resultText, mono, textWidth, textScaler);
+    if (labelH == null || bodyH == null) return null;
+    h += 6.0 + labelH + bodyH;
+  }
+  return h;
+}
+
+/// fold 修订: _ToolRow 折叠态高度精确值——旧实现组内工具行只吃
+/// _itemHeights(仅列表顶层 _MeasuredRow 上报,组内行从不被测量)→ 常数 30
+/// 系统性少算 ~4.6px/行。结构: margin vertical 1×2 + Padding vertical 7×2
+/// + max(icon 15, 名称行高, 状态行高)。名称/状态单行(maxLines:1),排版宽用
+/// 大值即可得单行高;任一预排失败返回 null(调用方退 kWorkToolRowCollapsedEst)。
+double? workToolRowCollapsedHeight({
+  required String toolName,
+  required String stateLabel,
+  required TextStyle nameStyle,
+  required TextStyle stateStyle,
+  required TextScaler textScaler,
+}) {
+  final nameH = _workPaintTextHeight(toolName, nameStyle, 10000.0, textScaler, maxLines: 1);
+  final stateH = _workPaintTextHeight(stateLabel, stateStyle, 10000.0, textScaler, maxLines: 1);
+  if (nameH == null || stateH == null) return null;
+  return 2.0 + 14.0 + math.max(15.0, math.max(nameH, stateH));
+}
+
+/// G8(B5-3): _TurnGroupRow 展开区高度预排(拍板:FileEditsCard 结构常数 +
+/// notes 12px height 1.4 maxLines:6 + toolRows 折叠态,全部可预排/常数)。
+/// 结构与 _TurnGroupRow build 展开分支逐项对齐:colWidth = 组宽 − border 1×2;
+/// toolRows 区 Padding(8,0,8,8) 恒在;notes 各占 Padding(12,2,12,2) 4px +
+/// 12px 预排(maxLines 6,溢出省略);toolRowHeight 回调由调用方提供(优先
+/// _itemHeights 实测,缺省 kWorkToolRowCollapsedEst,与拍板 ~30px 对齐);
+/// fileEdits 非空 = _FileEditsCard 结构展开(头行/文件行/二级按钮,单行高度
+/// 同款 TextPainter 预排)。返回 null = 预排失败。
+/// 需求3:思考小节纳入公式——reasoningTexts 各占 Padding(12,2,12,2) 4px +
+/// 12px 预排(同 notes);「思考 N 段」标签行 = Padding(12,6,12,2) 8px +
+/// 11px 单行预排(仅 reasoningTexts 非空);「工具调用 N 次」标签行同款
+/// (仅 toolRowCount>0)。labelStyle 默认值保持旧 const → 既有单测期望经
+/// 显式传参更新后仍可复算。
+double? workTurnGroupExpandHeight({
+  required List<String> noteTexts,
+  required int fileEditCount,
+  required int toolRowCount,
+  required double colWidth,
+  required TextScaler textScaler,
+  required double Function(int index) toolRowHeight,
+  List<String> reasoningTexts = const [],
+  // fold 修订:可选「真实生效样式」(调用方传入 DefaultTextStyle.merge 结果,
+  // 含 theme 的 height 1.43 等);默认值保持旧 const → 既有单测期望不变。
+  TextStyle noteStyle = const TextStyle(fontSize: 12, height: 1.4),
+  TextStyle labelStyle = const TextStyle(fontSize: 11),
+  TextStyle headerStyle = const TextStyle(fontSize: 12),
+  TextStyle fileRowStyle = const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+  TextStyle buttonStyle = const TextStyle(fontSize: 11),
+}) {
+  if (colWidth <= 0) return null;
+  try {
+    var h = 8.0; // toolRows 区 Padding fromLTRB(8,0,8,8) 恒在(无 tool 行也在)
+    // 需求3:思考小节(标签行 + 段)——置于 notes 之前,与 _TurnGroupRow 展开
+    // 分支顺序一致。
+    if (reasoningTexts.isNotEmpty) {
+      final lblH = _workPaintTextHeight('思考 ${reasoningTexts.length} 段', labelStyle, colWidth - 24, textScaler, maxLines: 1);
+      if (lblH == null) return null;
+      h += 6.0 + lblH + 2.0; // Padding fromLTRB(12,6,12,2) 垂直 6+2
+      for (final t in reasoningTexts) {
+        final bodyH = _workPaintTextHeight(t, noteStyle, colWidth - 24, textScaler, maxLines: 6);
+        if (bodyH == null) return null;
+        h += 4.0 + bodyH;
+      }
+    }
+    for (final t in noteTexts) {
+      final bodyH = _workPaintTextHeight(
+          t, noteStyle, colWidth - 24, textScaler, maxLines: 6); // 水平 padding 12×2
+      if (bodyH == null) return null;
+      h += 4.0 + bodyH;
+    }
+    // 需求3:「工具调用 N 次」小节标签(仅 toolRows 非空)。
+    if (toolRowCount > 0) {
+      final lblH = _workPaintTextHeight('工具调用 $toolRowCount 次', labelStyle, colWidth - 24, textScaler, maxLines: 1);
+      if (lblH == null) return null;
+      h += 6.0 + lblH + 2.0;
+    }
+    for (var i = 0; i < toolRowCount; i++) {
+      final th = toolRowHeight(i);
+      if (th < 0 || th.isNaN) return null;
+      h += th;
+    }
+    if (fileEditCount > 0) {
+      // _FileEditsCard(Container padding h10 v8 + border 1):头行 =
+      // max(icon 14, '已编辑 N 个文件' 12px 行高);SizedBox 4;min(4, count)
+      // 文件行(各 Padding vertical 2×2 + 12px monospace 单行);count>4 时
+      // 二级按钮(Padding top 4 + max(11px 行高, icon 14))。
+      final cardW = colWidth - 16; // 外层 Padding fromLTRB(8,0,8,4) 水平 8×2
+      if (cardW <= 0) return null;
+      // fold 修订:卡片内容宽 = cardW − 22(padding 10×2 + border 1×2),旧实现
+      // 用 cardW 系统性多算 22px,头行文案临界折行时预排少算一整行。
+      final innerW = cardW - 22;
+      if (innerW <= 0) return null;
+      final headH = _workPaintTextHeight('已编辑 $fileEditCount 个文件', headerStyle, innerW, textScaler);
+      if (headH == null) return null;
+      var card = 16.0 + math.max(14.0, headH) + 4.0;
+      final rowH = _workPaintTextHeight('M', fileRowStyle, innerW, textScaler, maxLines: 1);
+      if (rowH == null) return null;
+      final shown = fileEditCount < 4 ? fileEditCount : 4;
+      card += shown * (4.0 + rowH);
+      if (fileEditCount > 4) {
+        final btnH = _workPaintTextHeight('全部 $fileEditCount 个文件', buttonStyle, innerW, textScaler, maxLines: 1);
+        if (btnH == null) return null;
+        card += 4.0 + math.max(14.0, btnH);
+      }
+      card += 2.0; // border 1×2
+      h += card + 4.0; // 外层 Padding 下 4
+    }
+    return h;
+  } catch (_) {
+    return null; // G8: 预排失败退化为现状
+  }
+}
+
+/// G6(c)(B5-2·escalation 2 拍板【做】): 逐行高度缓存稳定键——治 E1(高度缓存
+/// 高频全清)。durable 行 `s<seq>`(WorkItem.seq 每会话单调,与 F7 寻址同源);
+/// turnwrap('turnwrap-t*')/command('cmd-*')/pending('pending-*') 在 work_store
+/// 本就稳定(或短命自洽)照用;'__streaming__' 特判键由 R1 补偿回调维护,不经
+/// 此处。旧 'kN' 连号键(nk() 每次 _refold 从 0 重编)必须彻底移除:换代不清表
+/// 后,同一 kN 键会先后落到两代不同行上("同 key 不同行"错位源)。seq<0 的
+/// live echo 行无稳定标识可派生,以换代代号 gen 作命名空间隔离(`e<gen>-<key>`):
+/// 同代内键唯一,换代即灭(_invalidateHeightsIfNeeded 清 'e' 前缀),跨代永不
+/// 串行。纯函数,单测直测(work_interaction_test G10 乙组)。
+String workRowHeightKey(WorkItem it, int gen) {
+  final k = it.key;
+  if (k.startsWith('turnwrap-') || k.startsWith('cmd-') || k.startsWith('pending-')) return k;
+  final seq = it.seq;
+  if (seq != null && seq >= 0) return 's$seq';
+  return 'e$gen-$k';
+}
+
+/// G6(b)(B5-2·escalation 3 拍板:剔除而非中位数): est 均值估计——剔除
+/// '__streaming__'(流式行可达数千 px)与 >3× 均值的离群行(折叠展开大行),
+/// 消除 E2(未物化行系统性高估 + 均值随缓存内容漂移)。两处消费点
+/// (_railRawKeys/_railJumpTargetFor)同源本函数。纯函数,单测直测。
+double workRailHeightsEstimate(Map<String, double> heights) {
+  var sum = 0.0;
+  var n = 0;
+  heights.forEach((key, h) {
+    if (h > 0 && key != '__streaming__') {
+      sum += h;
+      n++;
+    }
+  });
+  if (n == 0) return 80.0; // 全空回缺省(与旧实现一致)
+  final raw = sum / n;
+  var sum2 = 0.0;
+  var n2 = 0;
+  heights.forEach((key, h) {
+    if (h > 0 && key != '__streaming__' && h <= raw * 3) {
+      sum2 += h;
+      n2++;
+    }
+  });
+  if (n2 == 0) return raw; // 防御分支(正值全表数学上不可达全离群),退一次均值
+  return sum2 / n2;
+}
+
+/// R4:锚定开关签名——headContext 为折叠条头(视觉顶部)的 context,
+/// toggle 为展开/收起状态切换动作。_ChatViewState 提供实现,三件套消费。
+typedef WorkAnchoredToggle = void Function(BuildContext headContext, VoidCallback toggle);
+
+/// R1/R3:逐行高度采集包装。postFrame 量自己 RenderBox 高度并上报(只写
+/// 缓存,不触发 rebuild——测量循环需要单向)。高度缓存挂 _ChatViewState 单处
+/// (C4 基础上 G6(c) 改版:键为稳定高度键 workRowHeightKey,items.value 换代
+/// 不再全清,行重建时 didUpdateWidget 新上报覆盖,未重建行保留旧实测值;
+/// 会话切换/字号档仍全清)。G5:经 onContext 向 _rowContexts 注册表上报本行
+/// context(终验实测寻址),键与 itemKey 同为稳定高度键。
+class _MeasuredRow extends StatefulWidget {
+  const _MeasuredRow({
+    super.key,
+    required this.itemKey,
+    required this.onHeight,
+    required this.child,
+    this.onContext,
+  });
+  final String itemKey;
+  final void Function(String key, double height) onHeight;
+  // G5(B5-2·方案A 第 1 项): 行 context 注册回调——present=true 登记
+  // (_rowContexts[key]=context,同键覆盖),present=false 守卫注销(仅当登记
+  // 仍为注销行自己的 context:同帧"新一代同稳定键行先注册、旧行后
+  // dispose/didUpdateWidget"时不得误删活行登记)。initState/didUpdateWidget
+  // 上报,dispose 注销。收敛循环终验按稳定键(G6(c) workRowHeightKey)查
+  // _rowContexts 定位锚行 RenderBox 实测。
+  final void Function(String key, BuildContext context, bool present)? onContext;
+  final Widget child;
+
+  @override
+  State<_MeasuredRow> createState() => _MeasuredRowState();
+}
+
+class _MeasuredRowState extends State<_MeasuredRow> {
+  double _last = -1;
+
+  void _report() {
+    if (!mounted) return;
+    final ro = context.findRenderObject();
+    if (ro is RenderBox && ro.hasSize && ro.size.height != _last) {
+      _last = ro.size.height;
+      widget.onHeight(widget.itemKey, _last);
+    }
+  }
+
+  // G5: 登记/注销本行 context(dispose 期 context 仍可读:Element 在 unmount
+  // 完成前存活)。
+  void _present(bool present, {String? key}) {
+    widget.onContext?.call(key ?? widget.itemKey, context, present);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _present(true); // G5: context 上报注册
+    WidgetsBinding.instance.addPostFrameCallback((_) => _report());
+  }
+
+  @override
+  void didUpdateWidget(_MeasuredRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.itemKey != widget.itemKey) {
+      _last = -1;
+      // G5: 键变更(换代后同 ValueKey 槽位换行/echo 换代键)→ 守卫注销旧键
+      // + 登记新键。
+      _present(false, key: oldWidget.itemKey);
+      _present(true);
+    } else {
+      _present(true); // G5: 幂等重申(context 对象随 Element 存续不变)
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _report());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _report());
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+
+  @override
+  void dispose() {
+    _present(false); // G5: 守卫注销(仅当登记仍为本行 context)
+    super.dispose();
+  }
+}
+
+/// R3 定位条刻度绘制:每颗 t_i 段中线画一条水平短线(最旧在视觉顶,D5 拖动只
+/// 更新指示——高亮目标刻度,不滚动)。onLeft = 刻度线贴命中带左缘(默认左),
+/// 否则贴右缘(旧行为);刻度仍是横向短线,不做镜像(坐标系与命中层同源)。
+class _RailPainter extends CustomPainter {
+  _RailPainter({required this.ticks, required this.highlight, required this.base, required this.active, required this.onLeft});
+  final List<double> ticks;
+  final int highlight;
+  final Color base;
+  final Color active;
+  final bool onLeft;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    var y = 0.0;
+    for (var i = 0; i < ticks.length; i++) {
+      final t = ticks[i];
+      final mid = y + t / 2;
+      final hl = i == highlight;
+      final w = hl ? 14.0 : 7.0;
+      final p = Paint()
+        ..color = hl ? active : base
+        ..strokeWidth = hl ? 4.0 : 3.0
+        ..strokeCap = StrokeCap.round;
+      final x0 = onLeft ? 0.0 : size.width - w;
+      final x1 = onLeft ? w : size.width;
+      canvas.drawLine(Offset(x0, mid), Offset(x1, mid), p);
+      y += t;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RailPainter oldDelegate) =>
+      oldDelegate.highlight != highlight ||
+      !listEquals(oldDelegate.ticks, ticks) ||
+      oldDelegate.base != base ||
+      oldDelegate.active != active ||
+      oldDelegate.onLeft != onLeft;
+}
 
 Widget _workCheckboxRow(BuildContext context, bool checked, Widget content, CheckboxStyle style) {
+  // C9:保持纯自绘路径,绝不回默认 Checkbox(LookupBoundary 崩溃史);颜色按
+  // ambient 亮度取 token(深色档等价现值 _workAccent/white38)。
+  final accent = PLColors.of(context).accent;
+  final unchecked = PLColors.of(context).textTertiary;
   return Row(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -123,11 +962,11 @@ Widget _workCheckboxRow(BuildContext context, bool checked, Widget content, Chec
               width: 16,
               height: 16,
               decoration: BoxDecoration(
-                color: checked ? _workAccent.withValues(alpha: 0.30) : null,
-                border: Border.all(color: checked ? _workAccent : Colors.white38, width: 1.6),
+                color: checked ? accent.withValues(alpha: 0.30) : null,
+                border: Border.all(color: checked ? accent : unchecked, width: 1.6),
                 borderRadius: BorderRadius.circular(3),
               ),
-              child: checked ? const Icon(Icons.check, size: 13, color: _workAccent) : null,
+              child: checked ? Icon(Icons.check, size: 13, color: accent) : null,
             ),
           ),
         ),
@@ -138,6 +977,8 @@ Widget _workCheckboxRow(BuildContext context, bool checked, Widget content, Chec
 }
 
 Widget _workRadioRow(BuildContext context, bool selected, Widget content, CheckboxStyle style) {
+  final accent = PLColors.of(context).accent;
+  final unchecked = PLColors.of(context).textTertiary;
   return Row(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -153,10 +994,10 @@ Widget _workRadioRow(BuildContext context, bool selected, Widget content, Checkb
               height: 16,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: Border.all(color: selected ? _workAccent : Colors.white38, width: 1.6),
+                border: Border.all(color: selected ? accent : unchecked, width: 1.6),
               ),
               child: selected
-                  ? Padding(padding: const EdgeInsets.all(3), child: Container(decoration: const BoxDecoration(shape: BoxShape.circle, color: _workAccent)))
+                  ? Padding(padding: const EdgeInsets.all(3), child: Container(decoration: BoxDecoration(shape: BoxShape.circle, color: accent)))
                   : null,
             ),
           ),
@@ -167,11 +1008,36 @@ Widget _workRadioRow(BuildContext context, bool selected, Widget content, Checkb
   );
 }
 
-String _sniffMediaType(Uint8List b) =>
-    b.length > 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF ? 'image/jpeg' : 'image/png';
+/// Magic-byte format sniffing — same rule as `UploadQueue.sniffMediaType`,
+/// but unknown bytes return null so the caller refuses the attachment BEFORE
+/// enqueueing: the receiver validates the declared content-type against the
+/// real header, and the old always-image/png fallback doomed the send.
+String? _sniffMediaType(Uint8List b) {
+  if (b.length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return 'image/jpeg';
+  if (b.length >= 4 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+    return 'image/png';
+  }
+  return null;
+}
 
 /// Suggestion panel mode: `/` command directory or `@` mentions.
 enum _SuggestKind { command, mention }
+
+/// 1.2.1:composer 的「原子 token」——从 / 命令或 @ 引用弹层里选中的项不再作为
+/// 普通字符混进正文,而是前置在输入框最前的一整块 chip:光标永远进不去(它
+/// 不是文本),删除只能是整块(chip 上的 X)。
+///
+/// [payload] 是发送时拼回消息的原文(与桌面 owner codec 展开的纯文本一致:
+/// `/compact`、`@path`、`@"path with spaces"`、`@[label](dsh-session:…)`);
+/// [label] 只用于 chip 展示。
+enum _ComposerTokenKind { command, mention }
+
+class _ComposerToken {
+  const _ComposerToken({required this.kind, required this.label, required this.payload});
+  final _ComposerTokenKind kind;
+  final String label;
+  final String payload;
+}
 
 /// 「工作(Beta)」tab root. Hidden entirely until the settings switch is on;
 /// shows the session list first, and dives into the mirrored conversation on
@@ -258,18 +1124,23 @@ class _SessionListState extends State<_SessionList> {
   final Set<String> _creatingGroups = {};
   // in-flight archive requests per session id (tile shows a mini spinner)
   final Set<String> _archivingSessions = {};
+  // in-flight delete requests per group key (registry groups only — the
+  // header delete button shows a mini spinner while the host acks; same
+  // re-entry guard shape as _creatingGroups / _archivingSessions)
+  final Set<String> _deletingGroups = {};
+  // bulk-archive of the 'ungrouped' pseudo-group in flight (its header
+  // button archives ALL member sessions — the group has no workspace entity
+  // to delete, so its button means bulk-archive, not registry deletion)
+  bool _archivingUngrouped = false;
 
   WorkStore get work => widget.work;
 
-  /// Group key = working-directory basename (the desktop's workspace notion);
-  /// sessions without a cwd land in the trailing catch-all group. Basename
-  /// logic lives on the store (cwdBaseName) so the devices sheet's
-  /// "same project" tier reads the exact same grouping.
-  String _groupKey(WorkSessionRow r) {
-    final cwd = r.cwd;
-    if (cwd == null || cwd.isEmpty) return '其他';
-    return WorkStore.cwdBaseName(cwd) ?? '其他';
-  }
+  // Grouping moved off this widget: WorkStore.buildSessionGroups (pure,
+  // unit-testable) keys buckets by WorkStore.normPath(cwd / registry path)
+  // — contract A1 — and seeds 0-member buckets from the registry rows so
+  // they still render a header with "+". The devices sheet's "same project"
+  // tier keeps its basename notion (WorkStore.deviceTier) — a display-side
+  // heuristic, deliberately NOT the group key.
 
   /// "+" at the trailing edge of a workspace-group header: mint a blank
   /// session in that directory and drop straight into it (subscribedId flip
@@ -300,8 +1171,8 @@ class _SessionListState extends State<_SessionList> {
               }
             },
       icon: busy
-          ? const SizedBox(width: 11, height: 11, child: CircularProgressIndicator(strokeWidth: 1.6, color: Colors.white38))
-          : const Icon(Icons.add, size: 14, color: Colors.white38),
+          ? SizedBox(width: 11, height: 11, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textTertiary))
+          : Icon(Icons.add, size: 14, color: PLColors.of(context).textTertiary),
       visualDensity: VisualDensity.compact,
       constraints: const BoxConstraints(minWidth: 30, minHeight: 24),
       padding: const EdgeInsets.only(left: 6),
@@ -309,12 +1180,102 @@ class _SessionListState extends State<_SessionList> {
     );
   }
 
+  /// "删除" at the trailing edge of a registry workspace-group header (Row
+  /// tail order: 名称→成员数→箭头→删除→'+'). Rendered only when the wsId
+  /// reverse lookup landed a registry row — the 'ungrouped' pseudo-group
+  /// carries no workspaceId and gets the bulk-archive button instead
+  /// (_ungroupedArchiveButton below). The actual deletion needs a second
+  /// explicit action (confirm dialog in _deleteGroup) — nothing here fires
+  /// on its own (C3). Shape mirrors _groupPlusButton above.
+  Widget _groupDeleteButton(String key, String wsId, String title) {
+    final busy = _deletingGroups.contains(key);
+    return IconButton(
+      onPressed: busy ? null : () => _deleteGroup(key, wsId, title),
+      icon: busy
+          ? SizedBox(width: 11, height: 11, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textTertiary))
+          : Icon(Icons.delete_outline, size: 14, color: PLColors.of(context).textTertiary),
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 24),
+      padding: const EdgeInsets.only(left: 6),
+      tooltip: '删除工作区',
+    );
+  }
+
+  /// The 'ungrouped' pseudo-group's header button: archive ALL member
+  /// sessions (bare-cwd buckets have no workspace entity to delete — the
+  /// button means bulk-archive, not registry deletion). Same double explicit
+  /// action as _deleteGroup (C3): header button + confirm dialog, nothing
+  /// fires on its own. Running sessions are skipped (the host rejects
+  /// archiving them); archiving the open chat falls back to the list.
+  Widget _ungroupedArchiveButton(String key, List<WorkSessionRow> members) {
+    return IconButton(
+      onPressed: _archivingUngrouped ? null : () => _archiveUngrouped(key, members),
+      icon: _archivingUngrouped
+          ? SizedBox(width: 11, height: 11, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textTertiary))
+          : Icon(Icons.archive_outlined, size: 14, color: PLColors.of(context).textTertiary),
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 24),
+      padding: const EdgeInsets.only(left: 6),
+      tooltip: '归档全部会话',
+    );
+  }
+
+  /// Bulk-archive every (non-running) session of the ungrouped pseudo-group.
+  /// Leans on the host's per-archive session_list broadcast to refresh every
+  /// client; once all members are gone the group disappears on its own (a
+  /// 0-member ungrouped bucket is dropped by buildSessionGroups).
+  Future<void> _archiveUngrouped(String key, List<WorkSessionRow> members) async {
+    final targets = members.where((r) => !r.running).toList();
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('运行中的会话无法归档，请等待其结束'),
+        duration: Duration(seconds: 2),
+      ));
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('归档未分组会话?'),
+        content: Text('将归档「未分组」下的 ${targets.length} 个会话（运行中的会话会跳过）。会话不会丢失，可在历史页查看归档记录。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('归档')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _archivingUngrouped = true);
+    try {
+      var done = 0;
+      String? firstErr;
+      for (final r in targets) {
+        final err = await work.archiveSession(r.sessionId);
+        if (err == null) {
+          done += 1;
+          if (work.subscribedId.value == r.sessionId) {
+            work.leaveSession(); // archived the open chat → back to list
+          }
+        } else {
+          firstErr ??= err;
+        }
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(firstErr ?? '已归档 $done 个会话'),
+        duration: const Duration(seconds: 2),
+      ));
+    } finally {
+      if (mounted) setState(() => _archivingUngrouped = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFF15181D),
+      backgroundColor: PLColors.of(context).scaffoldBg,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF15181D),
+        backgroundColor: PLColors.of(context).scaffoldBg,
         title: const Text('工作'),
         actions: [
           ValueListenableBuilder<LensLinkState>(
@@ -328,150 +1289,187 @@ class _SessionListState extends State<_SessionList> {
       ),
       body: ValueListenableBuilder<List<WorkSessionRow>>(
         valueListenable: work.sessions,
-        builder: (context, rows, _) {
-          final q = _query.toLowerCase();
-          final filtered = q.isEmpty
-              ? rows
-              : rows.where((r) {
-                  final t = (r.title ?? '').toLowerCase();
-                  final c = (r.cwd ?? '').toLowerCase();
-                  return t.contains(q) || c.contains(q);
-                }).toList();
-          // fold into cwd groups (group order = newest member first)
-          final groups = <String, List<WorkSessionRow>>{};
-          final order = <String>[];
-          for (final r in filtered) {
-            final key = _groupKey(r);
-            if (!groups.containsKey(key)) {
-              groups[key] = [];
-              order.add(key);
+        builder: (context, rows, _) => ValueListenableBuilder<List<WorkWorkspaceRow>>(
+          // contract A1: 双监听——registry 行与 sessions 任一更新都重建分组
+          valueListenable: work.workspaces,
+          builder: (context, wsRows, _) {
+            final q = _query.toLowerCase();
+            final filtered = q.isEmpty
+                ? rows
+                : rows.where((r) {
+                    final t = (r.title ?? '').toLowerCase();
+                    final c = (r.cwd ?? '').toLowerCase();
+                    return t.contains(q) || c.contains(q);
+                  }).toList();
+            // contract A1 grouping (store-side pure fn): registry rows seed
+            // buckets first, session rows fold in by WorkStore.normPath(cwd);
+            // a 0-member registry bucket still renders (empty-group
+            // hardening, V1 P6). 0-member buckets only show while the search
+            // matches their title/path; member buckets always show.
+            final groups = WorkStore.buildSessionGroups(filtered, wsRows, query: q);
+            // 搜索非空 = 穿透折叠（B1 ①）：全部组展开，折叠 override 暂不生效
+            final punchThrough = _query.trim().isNotEmpty;
+            final children = <Widget>[];
+            for (final g in groups) {
+              final expanded = punchThrough || work.isSessionListGroupExpanded(g.key, anyRunning: g.members.any((r) => r.running));
+              // '+'可达性 = 代表 path 非空（registry 行 → 恒有'+'，含 0 成员组）
+              final hasCwd = g.repPath != null && g.repPath!.isNotEmpty;
+              // registry 行反查（contract A1）：normPath 撞键时 buildSession-
+              // Groups 的 drafts[key] 后写覆盖——这里同样不 break，取最后一个
+              // 匹配，两侧口径一致。未分组伪组查不到行 → null → 归档按钮
+              // （删除只对有 workspaceId 的 registry 组开放）。
+              String? wsId;
+              for (final w in wsRows) {
+                if (WorkStore.normPath(w.path) == g.key) wsId = w.workspaceId;
+              }
+              children.add(Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                child: InkWell(
+                  // 组头整行折叠开关（B1 ②）；'+'IconButton 自带 hit test，
+                  // 命中它时 tap 不会落到这里（折叠期保留'+'可达）
+                  onTap: () {
+                    // 穿透期也写 override（意图保留，清搜索后生效，B1 ⑥）
+                    work.setGroupExpanded(g.key, !expanded);
+                    setState(() {});
+                  },
+                  child: Row(
+                    children: [
+                      Icon(Icons.folder_outlined, size: 13, color: PLColors.of(context).textTertiary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          g.key == WorkStore.ungroupedGroupKey ? '未分组' : g.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary),
+                        ),
+                      ),
+                      // 折叠期也保留成员数（B1 ③ Row 尾顺序：名称→成员数→箭头→删除/归档→'+'）
+                      Text('${g.members.length}', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled)),
+                      // 折叠三件套（照 _TurnGroupRow）：箭头 150ms 旋转
+                      AnimatedRotation(
+                        turns: expanded ? 0.5 : 0,
+                        duration: const Duration(milliseconds: 150),
+                        child: Icon(Icons.keyboard_arrow_down, size: 18, color: PLColors.of(context).textTertiary),
+                      ),
+                      if (wsId != null)
+                        _groupDeleteButton(g.key, wsId, g.title)
+                      else if (g.key == WorkStore.ungroupedGroupKey && g.members.isNotEmpty)
+                        _ungroupedArchiveButton(g.key, g.members),
+                      if (hasCwd) _groupPlusButton(g.key, g.repPath!),
+                    ],
+                  ),
+                ),
+              ));
+              if (expanded) {
+                for (final r in g.members) {
+                  // 未分组成员 tile 带 cwd basename 副标题——合并后靠它区分
+                  // 会话来自哪个目录（desktop 未分组分区的信息量对齐）
+                  children.add(_sessionTile(r, showCwd: g.key == WorkStore.ungroupedGroupKey));
+                }
+              }
             }
-            groups[key]!.add(r);
-          }
-          order.sort((a, b) => groups[b]!.first.updatedAt.compareTo(groups[a]!.first.updatedAt));
-          final children = <Widget>[];
-          for (final key in order) {
-            final members = groups[key]!;
-            final hasCwd = key != '其他' && (members.first.cwd?.isNotEmpty ?? false);
-            children.add(Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-              child: Row(
+            return RefreshIndicator(
+              onRefresh: () => work.refreshSessions(),
+              child: ListView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                padding: const EdgeInsets.only(bottom: 12),
                 children: [
-                  const Icon(Icons.folder_outlined, size: 13, color: Colors.white30),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(key == '其他' ? '其他会话' : key, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: Colors.white30)),
-                  ),
-                  Text('${members.length}', style: const TextStyle(fontSize: 11, color: Colors.white24)),
-                  if (hasCwd)
-                    _groupPlusButton(key, members.first.cwd!),
-                ],
-              ),
-            ));
-            for (final r in members) {
-              children.add(_sessionTile(r, showCwd: key == '其他'));
-            }
-          }
-          return RefreshIndicator(
-            onRefresh: () => work.refreshSessions(),
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.only(bottom: 12),
-              children: [
-                // 4003 = the PC side's beta switch is off: a generic "未连接"
-                // chip tells the user nothing actionable, so surface the real
-                // cause (phone on / PC off) instead
-                ValueListenableBuilder<bool>(
-                  valueListenable: work.hostRefused,
-                  builder: (context, refused, _) => refused
-                      ? Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            decoration: BoxDecoration(color: const Color(0x26E57373), borderRadius: BorderRadius.circular(12)),
-                            child: Row(
-                              children: [
-                                const Icon(Icons.power_settings_new, size: 16, color: Color(0xFFE57373)),
-                                const SizedBox(width: 8),
-                                const Expanded(
-                                  child: Text(
-                                    '电脑端未开启「工作(Beta)」——请在电脑端 dsh 设置里打开',
-                                    style: TextStyle(fontSize: 12, color: Colors.white70),
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: () => work.kick(),
-                                  style: TextButton.styleFrom(minimumSize: const Size(44, 30), padding: const EdgeInsets.symmetric(horizontal: 8)),
-                                  child: const Text('重试', style: TextStyle(fontSize: 12, color: Colors.white70)),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                  child: TextField(
-                    onChanged: (v) => setState(() => _query = v.trim()),
-                    style: const TextStyle(fontSize: 14),
-                    decoration: InputDecoration(
-                      hintText: '搜索会话或工作目录…',
-                      prefixIcon: const Icon(Icons.search, size: 20, color: Colors.white38),
-                      isDense: true,
-                      filled: true,
-                      fillColor: const Color(0xFF1E2228),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                    ),
-                  ),
-                ),
-                if (children.isEmpty)
+                  // 4003 = the PC side's beta switch is off: a generic "未连接"
+                  // chip tells the user nothing actionable, so surface the real
+                  // cause (phone on / PC off) instead
                   ValueListenableBuilder<bool>(
-                    valueListenable: work.loadingSessions,
-                    builder: (context, loading, _) => ValueListenableBuilder<String?>(
-                      valueListenable: work.sessionListError,
-                      builder: (context, err, _) {
-                        if (loading && rows.isEmpty) {
-                          return const Padding(
-                            padding: EdgeInsets.only(top: 80),
-                            child: WorkLoadingIndicator(label: '正在载入工作区列表…'),
-                          );
-                        }
-                        if (err != null && rows.isEmpty) {
-                          return Padding(
-                            padding: const EdgeInsets.only(top: 60, left: 24, right: 24),
-                            child: Center(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
+                    valueListenable: work.hostRefused,
+                    builder: (context, refused, _) => refused
+                        ? Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                              decoration: BoxDecoration(color: PLColors.of(context).danger.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(12)),
+                              child: Row(
                                 children: [
-                                  const Icon(Icons.cloud_off, size: 40, color: Colors.white38),
-                                  const SizedBox(height: 12),
-                                  Text(err, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white54, fontSize: 13)),
-                                  const SizedBox(height: 16),
-                                  OutlinedButton.icon(
-                                    icon: const Icon(Icons.refresh, size: 16),
-                                    label: const Text('重试'),
-                                    onPressed: () => work.refreshSessions(),
+                                  Icon(Icons.power_settings_new, size: 16, color: PLColors.of(context).danger),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      '电脑端未开启「工作(Beta)」——请在电脑端 dsh 设置里打开',
+                                      style: TextStyle(fontSize: 12, color: PLColors.of(context).textSecondary),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    onPressed: () => work.kick(),
+                                    style: TextButton.styleFrom(minimumSize: const Size(44, 30), padding: const EdgeInsets.symmetric(horizontal: 8)),
+                                    child: Text('重试', style: TextStyle(fontSize: 12, color: PLColors.of(context).textSecondary)),
                                   ),
                                 ],
                               ),
                             ),
-                          );
-                        }
-                        return Padding(
-                          padding: const EdgeInsets.only(top: 80),
-                          child: Center(child: Text(rows.isEmpty ? '暂无会话' : '无匹配会话', style: const TextStyle(color: Colors.white38))),
-                        );
-                      },
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                    child: TextField(
+                      onChanged: (v) => setState(() => _query = v.trim()),
+                      style: const TextStyle(fontSize: 14),
+                      decoration: InputDecoration(
+                        hintText: '搜索会话或工作目录…',
+                        prefixIcon: Icon(Icons.search, size: 20, color: PLColors.of(context).textTertiary),
+                        isDense: true,
+                        filled: true,
+                        fillColor: PLColors.of(context).containerBg,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                      ),
                     ),
-                  )
-                else
-                  ...children,
-              ],
-            ),
-          );
-        },
+                  ),
+                  if (children.isEmpty)
+                    ValueListenableBuilder<bool>(
+                      valueListenable: work.loadingSessions,
+                      builder: (context, loading, _) => ValueListenableBuilder<String?>(
+                        valueListenable: work.sessionListError,
+                        builder: (context, err, _) {
+                          if (loading && rows.isEmpty) {
+                            return const Padding(
+                              padding: EdgeInsets.only(top: 80),
+                              child: WorkLoadingIndicator(label: '正在载入工作区列表…'),
+                            );
+                          }
+                          if (err != null && rows.isEmpty) {
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 60, left: 24, right: 24),
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.cloud_off, size: 40, color: PLColors.of(context).textTertiary),
+                                    const SizedBox(height: 12),
+                                    Text(err, textAlign: TextAlign.center, style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13)),
+                                    const SizedBox(height: 16),
+                                    OutlinedButton.icon(
+                                      icon: const Icon(Icons.refresh, size: 16),
+                                      label: const Text('重试'),
+                                      onPressed: () => work.refreshSessions(),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 80),
+                            child: Center(child: Text(rows.isEmpty ? '暂无会话' : '无匹配会话', style: TextStyle(color: PLColors.of(context).textTertiary))),
+                          );
+                        },
+                      ),
+                    )
+                  else
+                    ...children,
+                ],
+              ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -487,15 +1485,15 @@ class _SessionListState extends State<_SessionList> {
       title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15)),
       subtitle: Padding(
         padding: const EdgeInsets.only(top: 3),
-        child: Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: Colors.white38)),
+        child: Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary)),
       ),
       trailing: r.running
-          ? const SizedBox(width: 10, height: 10, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF4CAF50)))
+          ? SizedBox(width: 10, height: 10, child: CircularProgressIndicator(strokeWidth: 2, color: PLColors.of(context).success))
           : archiving
-              ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: Colors.white30))
+              ? SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textTertiary))
               : IconButton(
                   onPressed: () => _archiveSession(r),
-                  icon: const Icon(Icons.archive_outlined, size: 16, color: Colors.white30),
+                  icon: Icon(Icons.archive_outlined, size: 16, color: PLColors.of(context).textTertiary),
                   visualDensity: VisualDensity.compact,
                   constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                   tooltip: '归档会话',
@@ -507,7 +1505,25 @@ class _SessionListState extends State<_SessionList> {
   /// Desktop context-menu parity: archive the session (running sessions are
   /// rejected by the host — the reason shows in a SnackBar). Archiving the
   /// session currently open → fall back to the list.
+  /// R5(裁决 6/D6):先弹确认再置 busy——对齐 _archiveUngrouped(:379→391)与
+  /// _deleteGroup(:677→689)的"先弹窗后 busy"顺序;文案对齐批量归档先例,
+  /// 归档目标是当前打开会话时补"归档后将退回会话列表"(对应 leaveSession 行为);
+  /// 确认按钮走中性 FilledButton(现有 5 处先例全中性,不引入危险红)。
   Future<void> _archiveSession(WorkSessionRow r) async {
+    final archivingOpenChat = work.subscribedId.value == r.sessionId;
+    final title = (r.title != null && r.title!.isNotEmpty) ? r.title! : (r.blank ? '(新会话)' : '(未命名会话)');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('归档会话?'),
+        content: Text('将归档「$title」。会话不会丢失，可在历史页查看归档记录。${archivingOpenChat ? '归档后将退回会话列表。' : ''}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('归档')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
     setState(() => _archivingSessions.add(r.sessionId));
     try {
       final err = await work.archiveSession(r.sessionId);
@@ -523,47 +1539,68 @@ class _SessionListState extends State<_SessionList> {
       if (mounted) setState(() => _archivingSessions.remove(r.sessionId));
     }
   }
+
+  /// Desktop context-menu parity: remove a workspace from the registry.
+  /// Double explicit action (header button + confirm dialog) — no code path
+  /// can fire the deletion without the user tapping both (C3). Success leans
+  /// on the host's session_list broadcast to refresh every client (C2);
+  /// sessions degrade to cwd buckets keyed by the same normPath, so the fold
+  /// memory (lens.workGroupExpand) is deliberately left untouched — a
+  /// leftover override is either still consistent with the degraded bucket
+  /// or an unreferenced no-op (R4 §4.6, dead-key).
+  Future<void> _deleteGroup(String key, String wsId, String title) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除工作区?'),
+        content: Text('将把"$title"从工作区列表中移除。电脑上的文件夹与会话记录会保留，这些会话将按其所在文件夹继续显示。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('删除')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _deletingGroups.add(key));
+    try {
+      final err = await work.deleteWorkspace(wsId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(err ?? '工作区已删除'),
+        duration: const Duration(seconds: 2),
+      ));
+    } finally {
+      if (mounted) setState(() => _deletingGroups.remove(key));
+    }
+  }
 }
 
 Widget linkChip(LensLinkState st) {
-  final (label, color) = switch (st) {
-    LensLinkState.connected => ('已连接', const Color(0xFF4CAF50)),
-    LensLinkState.connecting => ('连接中', Colors.orange),
-    LensLinkState.disconnected => ('未连接', Colors.white24),
-  };
-  return Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-    decoration: BoxDecoration(color: color.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(20)),
-    child: Text(label, style: TextStyle(fontSize: 12, color: color)),
-  );
+  return Builder(builder: (context) {
+    // R6:档位取色——connected/connecting 浅色档换 token 深色变体保证白底
+    // 可读(深色档 success=81C784/warning=FFB74D,与原 4CAF50/orange 同族近
+    // 似);disconnected 用 textDisabled 弱化(深色档等价 white24)。
+    final c = PLColors.of(context);
+    final (label, color) = switch (st) {
+      LensLinkState.connected => ('已连接', c.success),
+      LensLinkState.connecting => ('连接中', c.warning),
+      LensLinkState.disconnected => ('未连接', c.textDisabled),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(color: color.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(20)),
+      child: Text(label, style: TextStyle(fontSize: 12, color: color)),
+    );
+  });
 }
 
-/// 通用加载指示器: 转圈; 超过 5s 时自动追加"当前网络较差，加载缓慢"
-class WorkLoadingIndicator extends StatefulWidget {
+/// 通用加载指示器(需求6 受控化): 纯展示组件——主文案 label 与慢提示
+/// slowHint 均由调用方按加载阶段/进度/速率传入,组件不再自计时 5 秒报
+/// 「当前网络较差」(旧固定文案在 USB 直连/本机快照场景是误导)。
+class WorkLoadingIndicator extends StatelessWidget {
   final String label;
-  const WorkLoadingIndicator({super.key, this.label = '加载中…'});
-
-  @override
-  State<WorkLoadingIndicator> createState() => _WorkLoadingIndicatorState();
-}
-
-class _WorkLoadingIndicatorState extends State<WorkLoadingIndicator> {
-  bool _slow = false;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer(const Duration(seconds: 5), () {
-      if (mounted) setState(() => _slow = true);
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
+  final String? slowHint;
+  const WorkLoadingIndicator({super.key, this.label = '加载中…', this.slowHint});
 
   @override
   Widget build(BuildContext context) {
@@ -579,15 +1616,37 @@ class _WorkLoadingIndicatorState extends State<WorkLoadingIndicator> {
               child: CircularProgressIndicator(strokeWidth: 2.5),
             ),
             const SizedBox(height: 14),
-            Text(widget.label, style: const TextStyle(fontSize: 14, color: Colors.white70)),
-            if (_slow) ...[
+            Text(label, style: TextStyle(fontSize: 14, color: PLColors.of(context).textSecondary)),
+            if (slowHint != null) ...[
               const SizedBox(height: 8),
-              const Text('当前网络较差，加载缓慢', style: TextStyle(fontSize: 12, color: Color(0xFFFFB74D))),
+              Text(slowHint!, style: TextStyle(fontSize: 12, color: PLColors.of(context).warning)),
             ],
           ],
         ),
       ),
     );
+  }
+}
+
+/// 需求6:按加载阶段生成主文案(分级)——
+/// - readingHost(收到 session_snapshot_begin): 「电脑端正在读取会话…」
+/// - applyingDelta(缓存灌入后等增量): 「正在进行增量更新…」
+/// - downloadingFull: 有总量 → N/M;无总量有事件 → 已收到 N 条;否则默认。
+String workSnapshotLoadingLabel(WorkSnapshotPhase phase, WorkSnapshotProgress progress) {
+  switch (phase) {
+    case WorkSnapshotPhase.readingHost:
+      return '电脑端正在读取会话，请稍候…';
+    case WorkSnapshotPhase.applyingDelta:
+      return '正在进行增量更新…';
+    case WorkSnapshotPhase.downloadingFull:
+      final r = progress.receivedEvents;
+      final t = progress.totalEvents;
+      if (r > 0 && t != null && t > 0) return '正在加载会话…（$r/$t 条）';
+      if (r > 0) return '会话较大，正在加载…（已收到 $r 条）';
+      return '正在载入工作区对话…';
+    case WorkSnapshotPhase.idle:
+    case WorkSnapshotPhase.done:
+      return '正在载入工作区对话…';
   }
 }
 
@@ -608,9 +1667,21 @@ class _ChatViewState extends State<_ChatView> {
   final _scroll = ScrollController();
   final _focus = FocusNode();
 
-  // ── composer attachments (images riding the next send) ──────────────────
+  // ── composer attachments (images + files riding the next send) ───────────
   final List<WorkSendAttachment> _attachments = [];
   static const int _maxAttachments = 4;
+  /// 1.2.0:任意文件草稿。与图片分开两条额度——图片走 dsh 的图片准入
+  /// (每张 ≤1.2MB/长边 1600 的压缩),文件按原字节直传、由 host 的
+  /// fileUploads 服务流式落盘,两者的限制不是一回事。
+  final List<WorkSendFile> _draftFiles = [];
+  static const int _maxFiles = 4;
+  static const int _maxFileBytes = 32 * 1024 * 1024;
+
+  // ── composer token chips(1.2.1:选中的 / 命令与 @ 引用)──────────────────
+  /// 独立于 [_controller] 的原子块:正文 TextField 里永远只有普通文本,chip
+  /// 固定显示在输入框最前、光标进不去、只能整块删。顺序即发送顺序——命令
+  /// 被强制放在第 0 位(命令必须是消息开头,dsh 的 `/` 语义)。
+  final List<_ComposerToken> _tokens = [];
 
   // ── suggestion panel state (/ command directory, @ mentions) ────────────
   _SuggestKind? _suggestKind;
@@ -622,23 +1693,1250 @@ class _ChatViewState extends State<_ChatView> {
   Timer? _mentionDebounce;
   int _mentionSeq = 0;
 
+  // ── R2 底部模式状态机(C3/D2 + F1/B1 恢复边)──────────────────────────────
+  // 单 bool 挂 State(生命周期与触发源全在 widget 层);进会话默认 true(新
+  // State 天然满足)。转移全集——置 true:① _onScrollNotification 贴底恢复
+  // 分支(workShouldRestoreBottomMode:[a]拖动中贴底 dragDetails!=null /
+  // [b]ScrollEnd 停底,pixels<=epsilon,"贴底 = 底部模式"的字面入边,F1 新增);
+  // ② _enterBottomMode(回底按钮);③ _send(发送强制回底);④ didUpdateWidget
+  // (sessionId 变化,fork 直跳兜底);⑤ _railJumpToTick(px1<=epsilon,跳转
+  // 目标为视觉底/流式行——"跳到视觉底 = 回底"语义自洽,原第六转移点已并入
+  // 全集)。置 false:仅 _exitBottomMode(全代码唯一出口),由
+  // workShouldExitBottomMode 触发(拖动 dragDetails!=null 或用户滚动方向非
+// idle,无位移阈值)。键盘零耦合(不接 viewInsets/observer,代码无键盘写
+// 视口实现——F11 改写:旧"键盘 clamp"实现三轮前已删,integration-A V16):
+// 键盘挤压视口由 SDK 按 metrics 自动修正 pixels,贴底结果经恢复分支①进入,
+// 属正确语义。
+  bool _bottomMode = true;
+
+  // ── R1 流式补偿 + R3 高度缓存(C4)────────────────────────────────────────
+  // 流式行寻址用 GlobalKey(流式行恒 builder index 0,非 WorkItem 行不适用
+  // ValueKey 契约;R1 补偿需要在 postFrame 现测高度,ValueKey 无法寻址)。
+  final GlobalKey _streamingRowKey = GlobalKey();
+  double? _streamingHeightBefore; // 上一帧流式行高(补偿回调每帧滚动更新)
+  // F2(B4-2·A2):流式行滚出 cacheExtent 被 ListView 回收的标志——回收期间
+  // 保留最后已知高度基线不写 null(旧实现写 null 导致滚回时 dH=+整行高、
+  // 视口单帧猛跳整屏),再物化首帧重建基线并放弃该次补偿。
+  bool _streamingRecycled = false;
+  // 逐行高度缓存挂 State 单处(C4)。G6(c)(B5-2·escalation 2 拍板):键改稳定键
+  // (workRowHeightKey:durable 's<seq>' / turnwrap-cmd-pending 原样 / echo
+  // 'e<gen>-*'),items.value 换代【不再全清】——稳定键持久累积(Telegram 式
+  // 高度缓存,治 E1:旧"实例键全清"使缓存常态只剩视口 ~10 行,r_head 动辄
+  // 数百 px 且每次跳转不同);会话切换/字号档变化仍全清('s<seq>' 跨会话重号、
+  // 字号档整表高度失真)。('__streaming__' 由 R1 补偿回调写入,原样保留。)
+  final Map<String, double> _itemHeights = {};
+  Object? _heightsOwner;
+  double _heightsScale = -1;
+  String _heightsSid = '';
+  int _heightsGen = 0; // G6(c):换代代号(echo 高度键命名空间)
+
+  // G5(B5-2·方案A 第 1 项): 回合锚行 context 注册表(键 = G6(c) 稳定高度键)。
+  // ValueKey 行无法直接寻址(设计报告 §5.1 改动点 1),_MeasuredRow 经 onContext
+  // 上报登记;终验收敛循环按稳定键查表取 RenderBox 实测。读侧 _rowContextFor
+  // 校验 mounted 自愈(防注销竞态残留);行滚出 cacheExtent 被 ListView 回收
+  // 时 dispose 注销,登记只含视口±cacheExtent 内的行——查无 = 未物化。
+  final Map<String, BuildContext> _rowContexts = {};
+
+  // ── R3 定位条状态(D4 回合粒度 + F2/B2c 显隐 + F3/B2b 即时气泡)─────────────
+  bool _railCanScroll = false; // 短对话/不可滚隐藏(ScrollMetricsNotification 驱动)
+  bool _railVisible = false; // F2:可见条显隐(纯手势驱动:拖动认领浮出,松手延迟隐藏)
+  bool _railDragging = false; // 拖动中(抑制 loadOlder,C5)
+  double? _railDragY;
+  int _railTargetTick = -1;
+  bool _railBubbleShown = false;
+  String _railBubbleText = '';
+  Timer? _railHideTimer; // F2:可见条延迟隐藏(dragStart 必 cancel)
+  // 列表区可用高(rail 的 LayoutBuilder 每帧写入)。_railOnDragStart 用它 +
+  // 当前 items/streaming 重算刻度——条隐藏期间 items 换代后旧映射会过期。
+  double _railLastHeight = 0;
+  List<double> _railTicks = const [];
+  // F7(B4-1)拍板:_railTickKeys 语义切换——改存"回合锚行 seq"(durable 行
+  // 稳定;work_store 'kN' 连号 key 每次 _refold 从 0 重编,loadOlder 头部插入
+  // 后旧 key 会漂移命中另一行);seq<0(pending/echo 合并行/头部遗留段段首行
+  // /纯流式特例)回退 _railTickAnchorKeys 的 key 寻址兜底。
+  List<int> _railTickKeys = const [];
+  List<String> _railTickAnchorKeys = const []; // F7:seq<0 时回退用的锚行 key(与 keys 同序同步截断)
+  int _jumpSeq = 0; // 连续跳转防串(新跳转作废旧校正;G6(a):抓定位条亦作废)
+  // F4(B4-1):跳转动画在飞标志——_railJumpToTick 入口置 true、finally 复位
+  // (所有路径含提前 return)。让路:流式补偿/锚定补偿遇它直接 return(不
+  // 打断动画);抑制:loadOlder 判定跳转期间不补历史。作废路径(_send/
+  // didUpdateWidget/回底)不动它,只 ++_jumpSeq 让跳转协程自行退出。
+  bool _jumpActive = false;
+  // G7(c)(B5-4): 同帧多点防护——折叠补偿在途标志。_runAnchoredToggle 入口置
+  // (toggle 前),postFrame 补偿回调开头清(未注册补偿的提前 return 路径同步
+  // 清)。pending 期间新点击只 toggle 不注册补偿:第一次点击的 postFrame 用
+  // S0→S2 全量 dyBefore−dyAfter 一次补齐,防 fold2 §1.3 路径 B 的叠加虚增
+  // (虚增量 = Σ前面各组 H,是 clamp 满滚甩底的第二触发源)。
+  bool _anchoredPending = false;
+  // G8(B5-3): 展开区高度缓存(key = 折叠行稳定键:turnwrap 组用 group.key、
+  // tool 行用 workRowHeightKey 稳定键、FileEditsCard 二级用组 key + '/files',
+  // 与 _itemHeights/_rowContexts 的稳定键精神同源)。展开 postFrame 校正时写
+  // 实测 H_real;收起向预排直接命中(第二次起零 TextPainter 成本)。
+  final Map<String, double> _expandHeightCache = {};
+  // fold: 展开缓存的内容指纹——缓存值只对「生成它的内容」有效。同键跨
+  // notes/toolRows/宽度/字号变化后若仍命中,预跳量会错得比估算更大(展开
+  // 向吃缓存后尤其致命);指纹不符按未命中处理(重新估算/预排)。
+  final Map<String, Object> _expandHeightSig = {};
+
+  // ── stream:流式跟随/冻结(用户翻看时视口零写入)────────────────────────────
+  // _following 是「几何」开关(是否跟随流式增量),_bottomMode 退回只管回底
+  // 按钮显隐。退出跟随(拖动/抓定位条/跳中间刻度/折叠补偿离底)时把当前 live
+  // 文本抓成快照,流式行以快照形式继续显示;冻结期 postFrame 补偿一律不写
+  // 视口,50ms flush 只重建流式行内部(整列表不再 20Hz 重建)。
+  // 快照必须挂 State:流式行持 GlobalKey 且滚出 cacheExtent 会被回收(F2),
+  // 放行内再物化首帧会渲染 live 文本 → 整行高跳变。
+  final ValueNotifier<bool> _following = ValueNotifier(true);
+  bool _streamingActive = false; // 正文缓冲空↔非空翻转(整列表重建的唯一流式触发源)
+  String _frozenStreamText = '';
+  // 需求3:思维链冻结快照已随白块(_ReasoningSection)拔除——冻结分支不再
+  // 渲染思维链,折叠头/展开区才是思考流的唯一出口。
+  // G7(c)+stream: 本帧折叠锚定已写过视口——同帧流式补偿让路(双 postFrame 竞争)。
+  bool _anchoredWroteThisFrame = false;
+  // stream 观测:外层 items ValueListenableBuilder 的 build 次数(50ms flush
+  // 不得触发整列表重建的回归断言)。
+  int _listBuilds = 0;
+
+  // ── fold 观测:预跳/校正写点计数与 TextPainter 估算调用计数 ──────────────
+  int _anchorWriteCount = 0;
+  int _estimateCalls = 0;
+
   @override
   void initState() {
     super.initState();
     _controller.addListener(_onTextChanged);
+    // 需求3:思维链翻转监听——白块拔除后流式行不再感知思维链;翻转 setState
+    // 服务的对象是折叠头(open 组)的「思考中」提示刷新。增量 delta 不再行内
+    // 自监听(白块已删),只在翻转帧重建一次整列表。
+    widget.work.streamingReasoning.addListener(_onReasoningChanged);
+    // stream P1:正文也改行内增量渲染,整列表不再随 50ms flush 重建;逐 tick 的
+    // 帧后测量/跟随补偿改由本监听器注册(时机与旧内层 VLB builder 等价:
+    // notify → 本帧 build/layout → postFrame 测高)。
+    widget.work.streamingText.addListener(_onStreamingChanged);
+    _streamingActive = widget.work.streamingText.value.isNotEmpty;
+  }
+
+  /// 需求3:只在思维链缓冲空↔非空翻转时重建整列表——触发折叠头(open 组)
+  /// 「思考中」提示的出现/消失;非翻转的增量变化静默(思考流不再推动任何
+  /// 流式行渲染)。
+  bool _reasoningActive = false;
+
+  void _onReasoningChanged() {
+    final active = widget.work.streamingReasoning.value.isNotEmpty;
+    if (active != _reasoningActive && mounted) {
+      _reasoningActive = active;
+      setState(() {});
+    }
+  }
+
+  /// stream:正文缓冲监听——两个职责。
+  /// (1) 逐 tick 注册 postFrame:流式行高度采集(_itemHeights['__streaming__'],
+  ///     定位条刻度/跳转估计用)+ 跟随补偿。旧实现靠内层
+  ///     ValueListenableBuilder(streamingText) 每 flush 重建整个 ListView 来
+  ///     注册本回调,那是 20Hz 全列表(含可见 markdown)重排的根因。
+  /// (2) 空↔非空翻转:total 公式的行存在性变化(纯正文首帧行出现 / start
+  ///     清空帧行消失),必须整列表重建一次——与 _onReasoningChanged 对称。
+  void _onStreamingChanged() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _compensateStreamingAfterFrame());
+    final active = widget.work.streamingText.value.isNotEmpty;
+    if (active == _streamingActive) return;
+    _streamingActive = active;
+    // stream(复核修正):live 正文清空 = end/tail 交接——快照【无条件】作废,
+    // 冻结态同样清(施工规格 steps stream 3 的字面语义;verdict 明确「本批只
+    // 冻结流式进行中的增量」)。冻结期保留快照会让流式行与 durable 最终答案
+    // 行同文本常驻(重复渲染),且 _railRawKeys/_railJumpTargetFor 会继续把
+    // 已结束的冻结行计入高度(刻度/跳转估计偏大)。行随 end 消失、交接瞬间的
+    // 位移是已知限制(P9:需 store 提供跨 refold 稳定行 uid,不在本批)。
+    if (!active) {
+      _frozenStreamText = '';
+    }
+    if (mounted) setState(() {});
+  }
+
+  /// stream:当前应渲染的流式正文——跟随态读 live,冻结态读快照。
+  String get _visibleStreamingText =>
+      _following.value ? widget.work.streamingText.value : _frozenStreamText;
+
+  /// stream:跟随开关。false = 冻结(抓当前 live 文本做快照,视口零写入);
+  /// true = 解冻(清快照,live 由行内 VLB 继续增量渲染)。解冻只允许
+  /// 由显式动作驱动(回底按钮动画到位/拖动停底 ScrollEnd/发送/跳底/切会话),
+  /// 不在 pixels 跨过 epsilon 的瞬间自动翻转——否则用户拖到底的最后几像素
+  /// 会被 +H 顶一下。
+  ///
+  /// mounted 守卫:_exitBottomMode 会被 _onScrollNotification 在滚动通知里
+  /// 调用(通知可能在 State dispose 之后才到达,如布局期 animation 收尾),
+  /// dispose 已 `_following.dispose()`,此处不挡就是 "used after dispose"。
+  void _setFollowing(bool v) {
+    if (!mounted) return;
+    if (v == _following.value) return;
+    if (v) {
+      _frozenStreamText = '';
+    } else {
+      _frozenStreamText = widget.work.streamingText.value;
+    }
+    _following.value = v;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(_ChatView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // G2: store 实例替换时把翻转监听挪到新 notifier
+    if (!identical(oldWidget.work, widget.work)) {
+      oldWidget.work.streamingReasoning.removeListener(_onReasoningChanged);
+      widget.work.streamingReasoning.addListener(_onReasoningChanged);
+      _reasoningActive = widget.work.streamingReasoning.value.isNotEmpty;
+      oldWidget.work.streamingText.removeListener(_onStreamingChanged);
+      widget.work.streamingText.addListener(_onStreamingChanged);
+      _streamingActive = widget.work.streamingText.value.isNotEmpty;
+    }
+    // R2/C3 fork 直跳兜底(:1584 subscribe(child) 复用本 State,_ChatView 无
+    // key):sessionId 变化时把"进会话默认底部"做成显式动作——置回底部模式并
+    // jumpTo(0),不依赖 Flutter 复用行为(重挂 offset 未真机验证,scout-scroll E3)。
+    if (oldWidget.sessionId != widget.sessionId) {
+      _bottomMode = true;
+      // stream:新会话回到跟随态,旧会话的冻结快照作废。本帧正在重建
+      // (didUpdateWidget 内不 setState),直写字段即可。
+      _frozenStreamText = '';
+      _following.value = true;
+      _railCanScroll = false;
+      _railVisible = false; // F2:会话切换同步复位可见条
+      _railDragging = false;
+      _railDragY = null;
+      _railBubbleShown = false;
+      _railHideTimer?.cancel(); // F2:延迟隐藏 Timer 同步清理(防跨会话迟到回调)
+      _railHideTimer = null;
+      // F2(B4-2·A2):流式补偿基线随会话切换一并清零——旧会话流式行高度残留
+      // 会污染新会话首次补偿的 dH(勘察 jitter §2.5 变体)。
+      _streamingHeightBefore = null;
+      _streamingRecycled = false;
+      // F4(B4-1):作废在飞跳转(用户切换会话 = 最后意图优先,跳转协程下一轮
+      // 守卫 seq 不匹配即退出),再 jumpTo(0) 直跳新会话底部。
+      ++_jumpSeq;
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+    }
   }
 
   @override
   void dispose() {
     _controller.removeListener(_onTextChanged);
+    // G2: 翻转监听随 State 生命周期摘除
+    widget.work.streamingReasoning.removeListener(_onReasoningChanged);
+    widget.work.streamingText.removeListener(_onStreamingChanged); // stream:逐 tick 补偿注册源
+    _following.dispose(); // stream:跟随开关随 State 释放
     _controller.dispose();
     _scroll.dispose();
     _focus.dispose();
     _mentionDebounce?.cancel();
+    _railHideTimer?.cancel(); // F2
     // a capture armed for THIS chat is void once we leave it (the viewfinder
     // banner disappears with the handshake)
     pendingWorkCapture.value = null;
     super.dispose();
+  }
+
+  // ── R1/R2/R3/R4 视口交互方法 ─────────────────────────────────────────────
+
+  /// R2/C3:共享贴底判定(R1 补偿/R2 模式复用本方法;R3 因使用
+  /// notification.metrics/局部 pos 直接走常量 kWorkBottomEpsilon,口径同源)。
+  /// loading 期 ListView 不在树上 → hasClients false。
+  bool isAtBottom() => _scroll.hasClients && _scroll.position.pixels <= kWorkBottomEpsilon;
+
+  void _exitBottomMode() {
+    if (!_bottomMode && !_following.value) return;
+    _bottomMode = false;
+    // stream:_bottomMode 只管回底按钮显隐,_following 才是几何开关——退出
+    // 底部模式 = 用户翻看意图,流式行必须在同一动作里冻结(否则 50ms flush
+    // 继续把内容顶走)。全代码置 false 的唯一出口仍是本方法。
+    _setFollowing(false); // 内部 setState(状态确有变化时)
+    if (mounted) setState(() {}); // _bottomMode 的按钮显隐(幂等)
+  }
+
+  /// R2/C3:回底按钮路径——animateTo(0) + 置回底部模式。
+  Future<void> _enterBottomMode() async {
+    _bottomMode = true;
+    if (mounted) setState(() {});
+    if (isAtBottom()) {
+      // 已在底:直接恢复跟随(冻结期攒下的 live 文本立刻透出)
+      _setFollowing(true);
+      return;
+    }
+    // F4(B4-1):作废在飞跳转(用户点回底 = 最后意图优先;回底 animateTo(0)
+    // 方向与跳转动画相反,不作废会互相拉扯),跳转协程下一轮守卫即退出。
+    ++_jumpSeq;
+    await _scroll.animateTo(0, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
+    // stream:动画到位且仍在底部模式才解冻——一按就解冻会让冻结期攒下的
+    // 大段 live 文本在手指下瞬间把视口顶走;动画被用户打断(拖动 → 退出
+    // 底部模式)时不得恢复跟随。
+    if (!mounted || !_scroll.hasClients) return;
+    if (_bottomMode && _scroll.position.pixels <= kWorkBottomEpsilon) {
+      _setFollowing(true);
+    }
+  }
+
+  /// R2/C3:用户滚动通知分流(R2 退出判定 + F1 贴底恢复 + loadOlder 抑制)。
+  bool _onScrollNotification(ScrollNotification n) {
+    // stream(复核修正):State 已释放(通知迟到/布局期活动收尾)时不再触碰
+    // 状态机——_following 已 dispose,后续写 notifier 会抛 used-after-dispose。
+    if (!mounted) return false;
+    // D2:dragDetails != null 或 UserScrollNotification.direction 判定即退出,
+    // 无位移阈值;R3 拖动 jumpTo(无 dragDetails)与键盘 metrics 修正(F11:
+    // 代码无键盘写视口实现,键盘挤压由 SDK 自动修正 pixels)天然不触发。
+    if (_bottomMode && workShouldExitBottomMode(n)) {
+      _exitBottomMode();
+    }
+    // F1/B1:贴底自动恢复(与退出判定对称的入边)——[a]拖动中贴底手指未松、
+    // [b]惯性/程序滚动结束停在底,均把"视口在视觉底"还原为底部模式。联防
+    // (勘察 bugfix2-vis 1.3 已核):R3 定位条拖动不产生 ListView 的
+    // ScrollNotification;jumpTo/animateTo 无 dragDetails 且跳中间不经过贴底;
+    // R1 交接帧负 dH 拉进 epsilon / 键盘 metrics 修正贴底(F11:代码无键盘
+    // 写视口实现,SDK 自动 clamp)属正确语义;loadOlder 判定
+    // (最旧端 maxScrollExtent 端)与本分支(最新端)条件互斥。
+    if (!_bottomMode &&
+        _scroll.hasClients &&
+        workShouldRestoreBottomMode(n, _scroll.position.pixels)) {
+      _bottomMode = true;
+      // stream:贴底恢复 = 恢复跟随(ScrollEnd/拖动停底是显式动作,安全)
+      _setFollowing(true);
+      if (mounted) setState(() {});
+    }
+    // C5:R3 定位条拖动期间抑制 loadOlder(<80px 判定)——拖动 jumpTo 把
+    // pixels 拉向 maxScrollExtent 端会误触 loadOlder。
+    // F4(B4-1):跳转动画期间同样抑制(!_jumpActive)——jumpTo/animateTo 的
+    // didEndScroll 也发 ScrollEndNotification,跳旧端途中误触 loadOlder 会让
+    // items 换实例+头部插入,高度缓存全清、锚行漂移,跳转落点崩坏。
+    if (n is ScrollEndNotification &&
+        !_railDragging &&
+        !_jumpActive &&
+        _scroll.hasClients &&
+        _scroll.position.maxScrollExtent - _scroll.position.pixels < 80) {
+      widget.work.loadOlder();
+    }
+    return false;
+  }
+
+  /// R3/D5:短对话隐藏(maxScrollExtent <= epsilon;C13 裁决口径:SDK 的
+  /// maxScrollExtent 本身已是 max(0, 内容高−视口高))。metrics 通知(内容/
+  /// 视口尺寸变化)驱动显隐,不进 R2 模式判定(禁 pixels 阈值)。
+  bool _onRailMetrics(ScrollMetricsNotification n) {
+    final can = n.metrics.maxScrollExtent > kWorkBottomEpsilon;
+    if (can != _railCanScroll && mounted) {
+      setState(() => _railCanScroll = can);
+    }
+    return false;
+  }
+
+  /// R1(C5/D1 + B4-2 修复):流式 flush 增量补偿——【唯一正当用途 = 底部模式
+  /// 下的视觉跟随】。帧前值 _streamingHeightBefore 由上一轮补偿回调滚动写入;
+  /// postFrame 现测 after。reverse 轴推演:流式行(builder index 0,视觉底)
+  /// 增高 dH → 视口内旧内容上移 dH → pixels += dH 拉回。
+  ///
+  /// F1(B4-2·A1 拍板)入口判定链(依序,替代旧"几何窗口"单一判定——旧窗口
+  /// = 流式行总高+250 随流式增长持续扩大,用户翻看历史期间 pixels 常态落在
+  /// 窗口内,每 50ms flush 被拉一次,与手势/回底/跳转互搏):
+  ///   (1) _jumpActive:跳转动画期间让路(F4 联防);
+  ///   (2) !_following:用户已表达翻看意图(冻结态)一律不写视口(核心语义
+  ///       ——无论滚多近都不补偿;stream 批起 _bottomMode 只管回底按钮
+  ///       显隐,几何开关是 _following);
+  ///   (3) isAtBottom:贴底 reverse 天然跟随,免代码;
+  ///   (4) 原几何窗口(pixels<=流式行高+250)保留作二级保险——只放行
+  ///       _bottomMode==true 且轻微浮游的状态(键盘挤压 viewport 等,
+  ///       escalation jitter-1 拍板:浮游态保留补偿)。
+  ///
+  /// F2(B4-2·A2 拍板)回收基线三分支:流式行滚出 cacheExtent(默认 250,SDK
+  /// viewport.dart:289)被 ListView 回收、GlobalKey 失效时 after==null——旧
+  /// 实现写 null 基线,滚回后首个 flush 的 dH=+整行高,视口单帧猛跳整屏
+  /// ("偶发剧烈难复现"的主力机理,勘察 jitter §2.4):
+  ///   (b) after==null 且流式仍在进行 → 置 _streamingRecycled,【不动
+  ///       before】,不补偿(行不在视口内无可见变化);
+  ///   (c) after!=null 且 _streamingRecycled → 清标志、重建基线 before=after,
+  ///       本帧 dH=0 放弃该次补偿(下一帧起恢复正常增量);
+  ///   (a) after==null 且流式已结束(streamingText 空)→ 交接负 dH 分支
+  ///       (H→0,_refreshTail 400ms 交接,B5)保持原语义;但回收态下基线已
+  ///       过期,负 dH 属虚假补偿,一并丢弃并清基线。
+  ///   (d) after!=null 正常 → before=after 走补偿判定链。
+  ///
+  /// G4(B5-1·M4)防御守卫:(a) 之外新加一条——after==null 且 agentRunning
+  /// ==true(start 清空帧的结构性消失:end 交接时 agentRunning 已先置 false,
+  /// 据此区分;G3 语义拆开后正文保留,只有纯思维链 step 才会落到这里)→ 清
+  /// 基线直接 return,放弃该帧 dH,等重现帧重建基线。防浮游态吃到 ±整行高
+  /// 的 dH 猛跳(与 F2(c) 重建基线的修复精神对齐)。
+  /// 流式行首次出现(0→H)与交接帧对称,同由 (d)/(a) 公式覆盖。键盘零耦合
+  /// (不接 viewInsets/observer,F11:代码无键盘写视口实现):键盘挤压视口的
+  /// SDK metrics 自动修正不经 streamingText 变化、无 dragDetails,不进本
+  /// 函数也不污染 R2 判定。
+  void _compensateStreamingAfterFrame() {
+    if (!mounted || !_scroll.hasClients) return;
+    final ctx = _streamingRowKey.currentContext;
+    double? after;
+    if (ctx != null) {
+      final ro = ctx.findRenderObject();
+      if (ro is RenderBox && ro.hasSize) after = ro.size.height;
+    }
+    if (after != null) {
+      _itemHeights['__streaming__'] = after; // R3 刻度/跳转共用(R1 顺手采集)
+    } else {
+      _itemHeights.remove('__streaming__');
+    }
+    // 需求3:流式行存在只看正文——白块拔除后思维链不再驱动任何行渲染
+    // (思考流出口在折叠头/展开区);纯思维链 step 正文空时行整体缺席,
+    // after==null 由下方 G4 守卫(agentRunning)兜住,不再计入 streamingActive。
+    final streamingActive = widget.work.streamingText.value.isNotEmpty;
+    if (after != null && _streamingRecycled) {
+      // F2(c):回收后首次再物化——重建基线,本帧放弃补偿(避免旧基线参与
+      // dH 注入整行高;下一帧起恢复正常增量补偿)。
+      _streamingRecycled = false;
+      _streamingHeightBefore = after;
+      return;
+    }
+    if (after == null && streamingActive) {
+      // F2(b):流式仍在进行但行已滚出 cacheExtent 被回收——保留最后已知
+      // 基线【不写 null】(旧实现写 null,滚回时 dH=+整行高),置回收标志。
+      _streamingRecycled = true;
+      return;
+    }
+    if (after == null && _streamingRecycled) {
+      // F2(a) 回收态特例:行已回收且流式结束——基线是回收前旧值,交接负
+      // dH 属虚假补偿,丢弃并清基线(下次流式从 0→H 正常重建)。
+      _streamingRecycled = false;
+      _streamingHeightBefore = null;
+      return;
+    }
+    // G4(B5-1·M4):start 清空帧的结构性消失守卫——agentRunning 在 start 置
+    // true、end 置 false,after==null 且 agentRunning==true 即"行整行
+    // unmount 而 end 交接未发生"(纯思维链 step 正文也空时仍会发生)。放弃
+    // 该帧 dH 并清基线,等重现帧重建基线;防浮游态吃到 -整行高 的 dH 猛跳。
+    // end 交接(agentRunning=false)维持现行负 dH 语义,不走本守卫。
+    if (after == null && widget.work.agentRunning.value == true) {
+      _streamingHeightBefore = null;
+      return;
+    }
+    final before = _streamingHeightBefore;
+    _streamingHeightBefore = after;
+    // G7(c)+stream 同帧竞争:折叠锚定的 postFrame 本帧已(或即将)写视口时,
+    // 流式补偿让路——同帧两次 jumpTo 会把锚定结果二次挪走。双条件缺一不可:
+    // _anchoredPending 覆盖"锚定回调还没跑"(注册顺序先于本回调),
+    // _anchoredWroteThisFrame 覆盖"锚定回调已写过但仍在同一帧"。
+    // 命中即清帧标志(标志只对产生它的那一帧有效)。
+    if (_anchoredPending || _anchoredWroteThisFrame) {
+      _anchoredWroteThisFrame = false;
+      return;
+    }
+    // stream P2:冻结(用户翻看)期间一律不写视口——替代旧 !_bottomMode 判定。
+    // _bottomMode 现在只管回底按钮显隐;_following=false 才是几何冻结(拖动/
+    // 抓定位条/跳中间刻度/折叠补偿离底都会置它)。
+    if (!_following.value) return;
+    // dH 以 0 为基线:两帧都不在 → 0(no-op);首次出现(before null, 0→H)与
+    // 交接帧消失(after null, H→0 负向, B5 显式分支)统一由同一公式覆盖。
+    final dH = (after ?? 0) - (before ?? 0);
+    if (dH == 0) return;
+    final pos = _scroll.position;
+    // F1 状态窗口判定链(拍板,依序;替代旧几何窗口单一判定):
+    if (_jumpActive) return; // (1) F4 联防:跳转动画期间让路,绝不打断 animateTo
+    if (isAtBottom()) return; // (3) 贴底免代码(C3 共享判定;reverse 天然跟随)
+    // (4) 原几何窗口作二级保险:仅放行"跟随态下的轻微浮游态"(键盘挤压
+    // 等,escalation jitter-1 拍板保留补偿);异常浮游态不补偿。
+    final window = math.max(before ?? 0, after ?? 0) + 250.0;
+    if (pos.pixels > window) return;
+    final target = (pos.pixels + dH).clamp(0.0, pos.maxScrollExtent);
+    if ((target - pos.pixels).abs() > 0.5) pos.jumpTo(target);
+  }
+
+  /// R3/C4 + G6(c)(B5-2·escalation 2 拍板):高度缓存失效检查(builder 内调用)。
+  /// items.value 换新实例(每条 durable 事件/每次折叠点击/400ms 交接都会发生)
+  /// 【不再全清】:稳定键(`s<seq>`/turnwrap/cmd/pending)全表保留,行重建时
+  /// _MeasuredRow 上报覆盖(行高变化场景),未重建的行保留旧实测高度;只清
+  /// 短命 echo 键('e' 前缀,其 kN 源每次换代重编,旧代条目永不再命中)并递增
+  /// 换代代号。会话切换/字号档变化仍全清。
+  void _invalidateHeightsIfNeeded(List<WorkItem> items, double scale) {
+    final sid = widget.work.subscribedId.value ?? '';
+    final ownerChanged = !identical(_heightsOwner, items);
+    final envChanged = _heightsScale != scale || _heightsSid != sid;
+    _heightsOwner = items;
+    _heightsScale = scale;
+    _heightsSid = sid;
+    if (envChanged) {
+      _itemHeights.clear(); // G6(c):字号档/会话切换仍全清
+      // fold:展开缓存同样随环境失效——'t1'/'s<seq>' 这类键跨会话重号、字号档
+      // 改变整表高度失真;不清会把旧实测 H 当本会话真值,预跳量直接错。
+      _expandHeightCache.clear();
+      _expandHeightSig.clear();
+    } else if (ownerChanged) {
+      _heightsGen++; // G6(c):换代代号(echo 键命名空间)
+      _itemHeights.removeWhere((k, _) => k.startsWith('e')); // G6(c):echo 键随代灭
+      // fold:owner 换代(turn/end 重折)不清展开缓存——同组 key 跨 refold 稳定,
+      // 保留才有"第二次展开零 TextPainter"(由指纹保证内容变化时不误用)。
+    }
+  }
+
+  /// _MeasuredRow 上报落缓存(只写 Map,不触发 rebuild——测量单向)。
+  void _onRowHeight(String key, double h) {
+    _itemHeights[key] = h;
+  }
+
+  /// G6(c):当前代稳定高度键(workRowHeightKey 的 State 侧绑定,echo 键带换代代号)。
+  String _rowHeightKey(WorkItem it) => workRowHeightKey(it, _heightsGen);
+
+  /// G5:_MeasuredRow onContext 落注册表(present=false 走守卫注销——仅当登记
+  /// 仍为注销行自己的 context,防同帧新一代同键行先登记被旧行误删)。
+  void _onRowContext(String key, BuildContext context, bool present) {
+    if (present) {
+      _rowContexts[key] = context;
+    } else if (identical(_rowContexts[key], context)) {
+      _rowContexts.remove(key);
+    }
+  }
+
+  /// G5:按稳定键读注册表(带 mounted 校验自愈,防注销竞态/泄漏残留)。
+  BuildContext? _rowContextFor(String key) {
+    final ctx = _rowContexts[key];
+    if (ctx == null) return null;
+    if (!ctx.mounted) {
+      _rowContexts.remove(key);
+      return null;
+    }
+    return ctx;
+  }
+
+  /// G10(B5-2 乙组)/终审观测钩子:私有 State 类无法被测试静态引用,单测经
+  /// dynamic 调用直读内部态。
+  @visibleForTesting
+  Map<String, double> debugHeightsForTest() => Map.unmodifiable(_itemHeights);
+
+  /// G6(a) 终审观测钩子:跳转作废计数(_jumpSeq)。
+  @visibleForTesting
+  int debugJumpSeqForTest() => _jumpSeq;
+
+  /// G8(B5-3 丙组)终审观测钩子:展开高度缓存直读(预补偿收敛/缓存写入断言,
+  /// G10 丙组用;同 debugHeightsForTest 先例——私有 State 类经 dynamic 直读)。
+  @visibleForTesting
+  Map<String, double> debugExpandCacheForTest() => Map.unmodifiable(_expandHeightCache);
+
+  /// 测试钩子:只清「展开高度实测缓存」,不动 _turnExpand/_open——精确复现
+  /// live 组流式 rebuild 让展开点击的 postFrame 失配、缓存没写进来的点击时刻
+  /// (字号档变化那种清法会连带重建工具行 State,_open 丢失,复现不出来)。
+  void debugClearExpandCacheForTest() {
+    _expandHeightCache.clear();
+    _expandHeightSig.clear();
+  }
+
+  /// stream 观测钩子:外层 items ValueListenableBuilder 的 build 次数——50ms
+  /// flush 不得触发整列表重建(增量只在流式行内部)。
+  @visibleForTesting
+  int debugListBuildsForTest() => _listBuilds;
+
+  /// stream 观测钩子:当前是否跟随(几何冻结开关)。
+  @visibleForTesting
+  bool debugFollowingForTest() => _following.value;
+
+  /// 命令目录观测钩子:面板当前持有的完整列表(1.2.0 回归用,不受面板视口
+  /// 只懒构建前几条的影响)。
+  @visibleForTesting
+  List<WorkCommandInfo>? debugCommandListForTest() => _commandList;
+
+  /// 文件草稿注入钩子:系统文件选择器在 widget 测试里没有可点路径,用它
+  /// 直接造一份草稿,好把「草稿条 → files[] 发送帧」这一段锁进回归。
+  @visibleForTesting
+  void debugAddDraftFileForTest(Uint8List bytes, String name) {
+    setState(() => _draftFiles.add(WorkSendFile(bytes: bytes, name: name)));
+  }
+
+  /// fold 观测钩子:预跳 + postFrame 校正的视口写点总数(一次 tap 应 ≤2)。
+  @visibleForTesting
+  int debugAnchorWriteCountForTest() => _anchorWriteCount;
+
+  /// fold 观测钩子:实际走 TextPainter 估算的次数(第二次展开应 0)。
+  @visibleForTesting
+  int debugEstimateCallsForTest() => _estimateCalls;
+
+  /// R3/D4 + F3/B2a:刻度原始高度与锚行序列(最旧→最新;回合粒度每回合一颗
+  /// ——user/command 行为起点,turnwrap/answer 裸行/loose 工具行归当前回合,
+  /// 连发用户动作行合并,流式行高度归最后一回合;归组规则见
+  /// workRailTurnGroups)。F7(B4-1)拍板:返回三组同序序列——(高度, 锚行
+  /// seq, 锚行 key);seq 是稳定寻址键(durable 行不被 _refold 重编),key 作
+  /// seq<0 时的寻址兜底(纯流式首帧特例锚 '__streaming__')。高度缺失用已知
+  /// 均值估计(无已知用 80;G6(b):均值剔 '__streaming__' 与 >3× 离群行)。
+  (List<double>, List<int>, List<String>) _railRawKeys(List<WorkItem> items, String streaming) {
+    final est = workRailHeightsEstimate(_itemHeights); // G6(b):剔流式行与离群
+    // G6(c):行高查找走稳定高度键('__streaming__' 特判键同步保留);锚行 key
+    // 寻址分量维持 it.key(F7 语义,与高度键解耦)。
+    final heightsByRowKey = <String, double>{
+      for (final it in items) it.key: _itemHeights[_rowHeightKey(it)] ?? est,
+    };
+    // 压缩前历史不进定位条(默认开):从最后一个 /compact 标记行起算。
+    // heightsByRowKey 仍按全量 items 建表——纯 key 查表,裁剪不影响命中;
+    // 流式行归最后一回合,天然落在裁剪后的末尾,不受起点影响。
+    final railStart = widget.store.workRailSkipCompacted ? workRailCompactedStartIndex(items) : 0;
+    final railItems = railStart > 0 ? items.sublist(railStart) : items;
+    final groups = workRailTurnGroups(railItems, streaming, (key) {
+      if (key == '__streaming__') return _itemHeights['__streaming__'] ?? est; // G6(c) 特判键同步
+      return heightsByRowKey[key] ?? est;
+    });
+    return (
+      groups.map((g) => g.$1).toList(),
+      groups.map((g) => g.$3).toList(),
+      groups.map((g) => g.$2).toList(),
+    );
+  }
+
+  /// builder 序高度估计(index 0 = offset 0 端 = 视觉底/最新,含流式行)。
+  /// F6(a):hasMoreHistory==false 时 builder 序最旧端还有一行 'history-end'
+  /// 提示行('已到最早记录',itemCount 尾槽,无 _MeasuredRow 缓存行)——固定
+  /// 估算常数 48px(11px 字号 + vertical:10×2 padding),计入后跳最旧端刻度
+  /// 的估计与真实 maxScrollExtent 端点对齐(消除 ~50px 系统性偏小,收敛循环
+  /// 才有 clamp(max) 稳定不动点)。
+  List<double> _builderHeights(List<WorkItem> items, String streaming, double est,
+      {bool includeHistoryEnd = false}) {
+    final h = <double>[];
+    if (streaming.isNotEmpty) h.add(_itemHeights['__streaming__'] ?? est);
+    for (var k = items.length - 1; k >= 0; k--) {
+      h.add(_itemHeights[_rowHeightKey(items[k])] ?? est); // G6(c):稳定键查表
+    }
+    if (includeHistoryEnd) h.add(kWorkHistoryEndRowEst); // F6(a):最旧端 'history-end' 行
+    return h;
+  }
+
+  /// R3/D5:跳转到刻度 index 对应行——顶对齐视口顶(16px 边距)。
+  /// F5(B4-1)拍板:两跳改收敛循环——第一跳 animateTo(280ms,估计初值)后,
+  /// postFrame 收敛循环(上限 3 轮);每轮守卫 mounted/seq/hasClients。
+  /// G5(B5-2·方案A 第 2 项)拍板,判据升级为两阶段定位(业界 scroll_to_index /
+  /// super_sliver_list 同构):每轮先查锚行是否物化(_rowContexts 注册表 /
+  /// _streamingRowKey → RenderBox.hasSize 且顶缘 dy ∈ [−50, viewport+50]
+  /// 带内)——物化则 RenderObject 实测钉位(彻底绕开前缀估计:r_head 结构性
+  /// 不可观测,估计链"自洽收敛"≠视觉到位),|dy−16|<=0.5 收敛退出,否则
+  /// jumpTo 一帧内到位 + 再等一帧复测一次(终验二轮,防 markdown 增高再漂),
+  /// 两轮封顶后不再回估计链;未物化维持估计链 animateTo(140ms)。终验只发生
+  /// 在 animateTo await 完成后的同一轮内(无在飞动画可被打断)。
+  /// 实测对象语义:锚行顶缘 = 该行盒顶缘(turnwrap 锚 = 整组盒顶缘,与 R4
+  /// 钉回一致);锚行高过视口维持顶对齐(escalation 4 拍板,真机验收后定)。
+  /// 修正方向按 R4 钉回同族几何(reverse 轴 pixels+Δ ⇒ 顶缘 dy+Δ,fold
+  /// §1.3 验算通过):拍板文本"jumpTo(pixels+delta)"的 delta=dy−16 是误差量,
+  /// 修正取其相反数(pixels+(16−dy)),终值 = 锚行顶缘 16px(拍板验收判据
+  /// 16px±0.5);clamp 两端后,跳底(px1<=epsilon)与最旧端物理不可达的修正
+  /// 被 clamp 吸收为 no-op,不会把用户从语义落点拽走。
+  /// indexWhere 找不到锚行 → 安静退出(不跳、无提示)。目标贴底(最新端/流式
+  /// 行)视为回底(C3 转移:置回底部模式)。F4(B4-1):入口置 _jumpActive(流
+  /// 式补偿让路、loadOlder 抑制),所有路径(含提前 return)经 finally 复位;
+  /// 再次发起的新跳转/发送/回底/切会话/抓定位条(G6(a))用 _jumpSeq 作废旧循环。
+  Future<void> _railJumpToTick(int tickIndex) async {
+    if (!mounted || !_scroll.hasClients) return;
+    if (tickIndex < 0 || tickIndex >= _railTickKeys.length) return;
+    _jumpActive = true; // F4:跳转在飞
+    try {
+      final pos = _scroll.position;
+      final seq = ++_jumpSeq; // 连续跳转/并发写点作废旧收敛循环
+      final px1 = _railJumpTargetFor(tickIndex, pos);
+      if (px1 == null) return; // F5:锚行不在 items → 安静退出(不跳、无提示)
+      final landBottom = px1 <= kWorkBottomEpsilon;
+      _bottomMode = landBottom; // 跳到视觉底 = 回底(C3 定标外第 6 转移点,已报备)
+      // stream:跳底恢复跟随;跳中间刻度 = 浏览意图,冻结流式行(同一时刻
+      // 快照 live 文本,落点估计与所见一致)。
+      _setFollowing(landBottom);
+      if (mounted) setState(() {});
+      await pos.animateTo(px1, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
+      // F5:postFrame 收敛循环(上限 3 轮)。每轮先等一帧(目标行物化 +
+      // _MeasuredRow 帧后高度上报落缓存),再进入 G5 判据(物化→实测终验)或
+      // 现估计链(F7:重新寻址/重估,items 换代后按 seq 寻址仍命中原锚行)。
+      for (var round = 0; round < 3; round++) {
+        if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
+        await _waitNextFrame();
+        if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
+        // G5(B5-2·方案A 第 2 项):锚行物化带内 → 实测终验(见函数 doc)。
+        final dy = _railMeasureAnchorDy(tickIndex, pos);
+        if (dy != null) {
+          final delta = dy - 16.0; // 顶缘误差(>0 = 锚行偏低)
+          if (delta.abs() <= 0.5) return; // G5:终验收敛
+          pos.jumpTo((pos.pixels - delta).clamp(0.0, pos.maxScrollExtent)); // G5:一帧内到位
+          // G5:终验二轮——再等一帧复测一次,防 markdown 增高再漂。
+          await _waitNextFrame();
+          if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
+          final dy2 = _railMeasureAnchorDy(tickIndex, pos);
+          if (dy2 != null && (dy2 - 16.0).abs() > 0.5) {
+            pos.jumpTo((pos.pixels - (dy2 - 16.0)).clamp(0.0, pos.maxScrollExtent));
+          }
+          return; // G5:终验完成(两轮封顶),不再回估计链
+        }
+        // 未物化(或带外)→ 维持现估计链(F5)。
+        final target = _railJumpTargetFor(tickIndex, pos);
+        if (target == null) return; // 锚行被换代移出 items → 安静退出
+        if ((target - pos.pixels).abs() <= 1.5) return; // 收敛到位
+        await pos.animateTo(target, duration: const Duration(milliseconds: 140), curve: Curves.easeOut);
+      }
+    } finally {
+      _jumpActive = false; // F4:所有路径(含提前 return)复位
+    }
+  }
+
+  /// F5:等待下一帧结束(收敛循环每轮重估前,给目标行物化与 _MeasuredRow 的
+  /// postFrame 高度上报留一帧时间)。
+  Future<void> _waitNextFrame() {
+    final c = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!c.isCompleted) c.complete();
+    });
+    return c.future;
+  }
+
+  /// G5(B5-2·方案A 第 2 项): 锚行物化实测——返回锚行盒顶缘相对视口盒顶缘的
+  /// 视觉 dy;未物化/context 失效/未 layout/顶缘在带 [−50, viewport+50] 外
+  /// (拍板的"物化"判据:滚出视口一带的行交回估计链)返回 null。
+  /// 寻址与 _railJumpTargetFor 同源(seq 稳定键优先,key 兜底);流式锚
+  /// ('__streaming__')走既有 _streamingRowKey GlobalKey 通道,WorkItem 锚按
+  /// G6(c) 稳定键查 _rowContexts 注册表(_MeasuredRow onContext 登记)。
+  double? _railMeasureAnchorDy(int tickIndex, ScrollPosition pos) {
+    if (tickIndex < 0 || tickIndex >= _railTickAnchorKeys.length) return null;
+    final anchorKey = _railTickAnchorKeys[tickIndex];
+    BuildContext? ctx;
+    if (anchorKey == '__streaming__') {
+      ctx = _streamingRowKey.currentContext; // G5: 流式锚既有 GlobalKey 通道
+    } else {
+      final items = widget.work.items.value;
+      final anchorSeq = tickIndex < _railTickKeys.length ? _railTickKeys[tickIndex] : -1;
+      var k = -1;
+      if (anchorSeq >= 0) {
+        k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
+      }
+      if (k < 0) {
+        k = items.indexWhere((it) => it.key == anchorKey); // F7: seq<0/失配 → key 兜底
+      }
+      if (k < 0) return null;
+      ctx = _rowContextFor(_rowHeightKey(items[k])); // G5+G6(c): 稳定键查注册表
+    }
+    if (ctx == null || !ctx.mounted) return null; // G5: 未物化/已失效 → 估计链
+    final ro = ctx.findRenderObject();
+    if (ro is! RenderBox || !ro.hasSize) return null;
+    final vp = RenderAbstractViewport.maybeOf(ro);
+    // RenderBox 与 RenderAbstractViewport 是兄弟分支,`vp is RenderBox` 不构成
+    // 流提升(同 _runAnchoredToggle 写法),需先 as 收窄再判空。
+    final vpBox = vp is RenderBox ? vp as RenderBox : null;
+    if (vpBox == null || !vpBox.hasSize) return null;
+    final dy = ro.localToGlobal(Offset.zero).dy - vpBox.localToGlobal(Offset.zero).dy;
+    if (dy < -50 || dy > pos.viewportDimension + 50) return null; // G5: 物化带(拍板)
+    return dy;
+  }
+
+  /// F5+F7:刻度 → 目标 pixels 估计(顶对齐 16px 边距;F6 的 includeHistoryEnd
+  /// 与双侧 padding 修正在此生效)。返回 null = 锚行不在 items 内(F5 安静
+  /// 退出)。每次调用都走完整寻址+估计链(不缓存任何中间量)。
+  double? _railJumpTargetFor(int tickIndex, ScrollPosition pos) {
+    final items = widget.work.items.value;
+    // stream:冻结态用快照——刻度/跳转估计与用户所见一致(冻结期间 live 已
+    // 增长的部分不在视口里,按 live 估会把落点算偏)。
+    final streaming = _visibleStreamingText;
+    final est = workRailHeightsEstimate(_itemHeights); // G6(b):剔流式行与 >3× 离群行
+    // F7(B4-1):锚行寻址——seq>=0(durable 稳定键)优先按 seq 匹配;seq<0
+    // (pending/echo 合并行/头部遗留段段首行/纯流式特例)或 seq 失配(items
+    // 换代后该 seq 已不在窗内)回退 key 寻址兜底;两路都找不到 → null。
+    final anchorSeq = tickIndex < _railTickKeys.length ? _railTickKeys[tickIndex] : -1;
+    final anchorKey = tickIndex < _railTickAnchorKeys.length ? _railTickAnchorKeys[tickIndex] : '';
+    final isStreamingTarget = anchorKey == '__streaming__';
+    var k = -1;
+    if (!isStreamingTarget) {
+      if (anchorSeq >= 0) {
+        k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
+      }
+      if (k < 0) {
+        k = items.indexWhere((it) => it.key == anchorKey);
+      }
+      if (k < 0) return null;
+    }
+    final streamingFirst = streaming.isNotEmpty ? 1 : 0;
+    final targetBuilder = isStreamingTarget ? 0 : streamingFirst + (items.length - 1 - k);
+    return estimateJumpPixels(
+      builderHeights: _builderHeights(
+        items,
+        streaming,
+        est,
+        // F6(a):hasMoreHistory==false 时最旧端 'history-end' 行计入估计
+        includeHistoryEnd: items.isNotEmpty && !widget.work.hasMoreHistory,
+      ),
+      targetBuilderIndex: targetBuilder,
+      viewportExtent: pos.viewportDimension,
+      maxScrollExtent: pos.maxScrollExtent,
+    );
+  }
+
+  /// R3/D5 + F3/B2a:拖动停顿(800ms)后的摘要气泡文案——回合级:优先锚
+  /// user/command 行文本首行(workRailClampSummary 约 80 字截断);锚行无文本
+  /// 退本回合 wrapper 摘要(workRailSummaryFor 的 turnGroup 分支,到下一个
+  /// 起点 user/command 行为止,不跨回合);锚行是头部遗留段 turnGroup / 兜底
+  /// 均走 workRailSummaryFor 自身分支(含 command 的 commandName 兜底)。流式
+  /// 行(纯流式首帧特例锚)= streamingText 首行。F7:寻址与 _railJumpTargetFor
+  /// 同源(seq 稳定键优先,key 兜底),保证气泡显示的回合与松手跳转落点一致。
+  String _railBubbleTextFor(int tickIndex) {
+    if (tickIndex < 0 || tickIndex >= _railTickKeys.length) return '';
+    final anchorKey = tickIndex < _railTickAnchorKeys.length ? _railTickAnchorKeys[tickIndex] : '';
+    if (anchorKey == '__streaming__') return workRailStreamingSummary(_visibleStreamingText);
+    final items = widget.work.items.value;
+    final anchorSeq = _railTickKeys[tickIndex]; // F7:同源 seq 寻址
+    var k = -1;
+    if (anchorSeq >= 0) {
+      k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
+    }
+    if (k < 0) {
+      k = items.indexWhere((it) => it.key == anchorKey); // seq<0/失配 → key 兜底
+    }
+    if (k < 0) return '';
+    final anchor = items[k];
+    if ((anchor.kind == 'user' || anchor.kind == 'command') && anchor.text.isNotEmpty) {
+      return workRailClampSummary(anchor.text);
+    }
+    if (anchor.kind == 'turnGroup') return workRailSummaryFor(anchor);
+    for (var i = k + 1; i < items.length; i++) {
+      final it = items[i];
+      if (it.kind == 'user' || it.kind == 'command') break; // 越过本回合边界
+      if (it.kind == 'turnGroup') return workRailSummaryFor(it);
+    }
+    return workRailSummaryFor(anchor);
+  }
+
+  void _railHideBubble() {
+    _railBubbleShown = false;
+  }
+
+  /// F2/B2c:可见条延迟隐藏(440ms:覆盖 _railJumpToTick 两跳 animateTo 的
+  /// 指示期 280+140=420ms(work_screen.dart:1500/:1509)+20ms 余量,避免
+  /// "松手 → 条瞬间消失 → 第二跳余段无指示"断档)。dragStart/tapDown 必须
+  /// cancel 旧 Timer(防"按住时被上轮 Timer 隐藏"竞态)。
+  void _railScheduleHide() {
+    _railHideTimer?.cancel();
+    _railHideTimer = Timer(const Duration(milliseconds: 440), () {
+      _railHideTimer = null;
+      if (!mounted) return;
+      setState(() => _railVisible = false);
+    });
+  }
+
+  // R3/B2c 手势(常驻透明命中层,behavior translucent 且只注册竖直 drag——
+  // 轻点时 arena 里无 tap recognizer,tap 穿透给底下的按钮/列表控件,修复
+  // "点贴边侧展开按钮被隐形条截走跳转";只有滑动超过 slop 才被命中层认领=
+  // 激活定位条:条浮出+气泡立即出现,松手跳转后延迟隐藏。显隐纯手势驱动;
+  // 命中层贴哪一侧由偏好决定(默认左,见 workRailOnLeft)。
+
+  void _railOnDragStart(DragStartDetails d) {
+    // stream:抓定位条 = 显式浏览意图——同一动作退出跟随(冻结流式行),
+    // 否则拖动期间 50ms flush 仍在补偿视口,与手指互搏。
+    _exitBottomMode();
+    _railHideTimer?.cancel(); // F2:同帧浮出 + 作废上轮隐藏 Timer
+    ++_jumpSeq; // G6(a)(B5-2): 用户抓住定位条 = 取消跳转意图——在飞收敛循环下一轮守卫即退出,不再抢回视口(design §2.6a)
+    // 条隐藏期间 items/streaming 可能已换代,旧 _railTicks 会过期(命中层
+    // 常驻,手势映射必须新鲜:B2c 关键陷阱)。这里用「上一帧列表区高度 +
+    // 当前 items/_visibleStreamingText」重算,写入规则与 build 内 2864-2876
+    // 同款(均匀刻度物理极限截断时保最新端,seq/key 两组同序截断)。
+    final (raw, seqs, anchorKeys) = _railRawKeys(widget.work.items.value, _visibleStreamingText);
+    final ticks = layoutRailTicks(raw, _railLastHeight);
+    _railTicks = ticks;
+    if (seqs.length > ticks.length) {
+      _railTickKeys = seqs.sublist(seqs.length - ticks.length);
+      _railTickAnchorKeys = anchorKeys.sublist(anchorKeys.length - ticks.length);
+    } else {
+      _railTickKeys = seqs;
+      _railTickAnchorKeys = anchorKeys;
+    }
+    _railDragging = true;
+    _railDragY = d.localPosition.dy;
+    _railTargetTick = railTickIndexAtY(_railTicks, d.localPosition.dy);
+    _railVisible = true; // slop 认领后与指示同帧浮出(开始滑动才出现)
+    // F3/B2b:气泡立即出现(用户拍板:不要延时)——认领瞬间即出,随拖动跟随。
+    _railBubbleShown = true;
+    _railBubbleText = _railBubbleTextFor(_railTargetTick);
+    if (mounted) setState(() {});
+  }
+
+  void _railOnDragUpdate(DragUpdateDetails d) {
+    if (!_railDragging) return;
+    _railDragY = d.localPosition.dy;
+    _railTargetTick = railTickIndexAtY(_railTicks, _railDragY!);
+    // 气泡 tooltip 跟随:更新目标刻度与文本(已经显示中,无计时逻辑)。
+    _railBubbleText = _railBubbleTextFor(_railTargetTick);
+    if (mounted) setState(() {});
+  }
+
+  void _railOnDragEnd(DragEndDetails d) {
+    _railDragging = false;
+    _railDragY = null;
+    _railHideBubble();
+    if (mounted) setState(() {});
+    _railScheduleHide(); // F2:延迟隐藏,覆盖两跳 animateTo 指示期
+    _railJumpToTick(_railTargetTick); // 松手才跳(D5)
+  }
+
+  void _railOnDragCancel() {
+    // 认领后被系统抢走(来电/切后台)的收尾:_railVisible 已浮出,必须调度
+    // 隐藏防残留。
+    _railDragging = false;
+    _railDragY = null;
+    _railHideBubble();
+    if (mounted) setState(() {});
+    _railScheduleHide();
+  }
+
+  /// R4(brief-1 R4.2/C6):通用锚点补偿——点击前测被点击行相对视口顶的视觉
+  /// dy,toggle 后 postFrame 复测,把被点击行钉回原视口位置(其余内容在下方
+  /// 推开/收回)。headContext 就是被点击行自身(_ToolRow/_TurnGroupRow 组头/
+  /// _FileEditsCard 按钮各传各的 context,fold 报告 §2.3 已核);测量不跨帧
+  /// 持 RenderObject 实例(帧后重新 findRenderObject,context 失效则放弃)。
+  ///
+  /// F10(B4-4 拍板):旧实现三分支(视口内钉回/最小露出/贴顶)收敛为单分支
+  /// "钉回点击行"。用户预期 = "点击行固定、下方推开/收回";dyBefore/dyAfter
+  /// 实测差天然等于内容变化量,无需预知 ΔH;reverse delta 公式勘测已验算
+  /// 通过(fold §1.3,方向没算反)。目标 pixels 计算抽纯函数
+  /// workAnchoredJumpTarget(单测消费)。
+  ///
+  /// 一帧闪烁口径(G8/B5-3 拍板,替代旧"默认位置先上屏一帧再修正"):toggle()
+  /// 前做预补偿——预排/缓存展开区高度 H_est,先 jumpTo(pixels ± H_est) 再
+  /// toggle(),F+1 帧即"钉回后"画面(残差 = H_est−H_real);postFrame 公式
+  /// 数学自动收敛 p2 = pixels0 + H_real(fold2 §2.2 验算,预补偿与否终值
+  /// 恒等),故 postFrame 校正逻辑零改动。H_est 来源:缓存(上次展开实测,
+  /// 收起向直接命中)优先,未命中 TextPainter 预排(_anchoredPreEstimate,
+  /// 预排失败退化为现状一帧)。
+  ///
+  /// 收起 clamp 触底口径(G7(a)/B5-4 拍板,替代旧"贴底是唯一正确解"的无条件
+  /// 贴边):clamp 截断量 ≤ 视口高时保留 F10 贴边语义;截断量 > 视口高 =
+  /// maxScrollExtent 估计失真或补偿量虚增,物理上钉不回——放弃 jumpTo 保留
+  /// 默认行为,优于瞬移最旧端(SliverList index 0 起全量 walk 白屏 +
+  /// loadOlder 误触,fold2 §1.4-§1.5)。判定抽纯函数 workAnchoredJumpAbandon。
+  ///
+  /// 甩底防护三件(G7/B5-4):(a) 上述阈值放弃;(b) 预补偿与补偿两处 jumpTo
+  /// 均围 _jumpActive——jumpTo 同步发 didEndScroll,围栏期间 loadOlder 判定
+  /// (!_jumpActive 护栏)自动生效,甩底不再误触 loadOlder 头插历史;(c) 同帧
+  /// 多点防护 _anchoredPending——pending 期间新点击只 toggle 不补偿,第一次
+  /// 点击的 postFrame 以 S0→S2 全量差一次补齐,防路径 B 叠加虚增。
+  void _runAnchoredToggle(BuildContext headContext, VoidCallback toggle) {
+    // G7(c): 同帧多点防护——pending 期间新点击只 toggle 不补偿。
+    if (_anchoredPending) {
+      toggle();
+      return;
+    }
+    // stream+G7(c): 新的一次锚定动作开启新帧窗口——上一帧的"已写"标志作废。
+    _anchoredWroteThisFrame = false;
+    final pos = _scroll.hasClients ? _scroll.position : null;
+    double? dyBefore;
+    double? headWidth;
+    if (pos != null && headContext.mounted) {
+      final headBox = headContext.findRenderObject();
+      final vp = headBox == null ? null : RenderAbstractViewport.maybeOf(headBox);
+      // RenderBox 与 RenderAbstractViewport 是 RenderObject 下的兄弟分支，`vp is RenderBox`
+      // 不构成流提升（目标类型不是当前类型的子类型），需先 as 收窄再判空。
+      final vpBox = vp is RenderBox ? vp as RenderBox : null;
+      if (headBox is RenderBox && headBox.hasSize && vpBox != null && vpBox.hasSize) {
+        dyBefore = headBox.localToGlobal(Offset.zero).dy - vpBox.localToGlobal(Offset.zero).dy;
+        headWidth = headBox.size.width; // G8: 预排宽度来源(行盒宽)
+      }
+    }
+    // G8: 预补偿——toggle 前把视口先滚到"钉回后"位(F+1 帧即正确画面)。缓存
+    // 命中(上次展开实测)优先,未命中 TextPainter 预排;方向:展开 +H_est /
+    // 收起 −H_est(reverse 几何,pixels+Δ ⇒ 顶缘 dy+Δ)。rail 跳转在飞让路
+    // (F4 联防同款,不打断 animateTo)。
+    final pre = (pos != null && dyBefore != null && !_jumpActive)
+        ? _anchoredPreEstimate(headContext, headWidth)
+        : null;
+    final pixels0 = pos?.pixels ?? 0.0; // G8: 缓存写入基准(postFrame 读,恒等式 p2Target−pixels0 = 实测 ΔH)
+    if (pre != null && pos != null) {
+      // fold:展开向预补偿的上界需要「展开前内容总高」——短会话(maxScrollExtent
+      // ==0)旧实现一律 clamp 到旧 max,预补偿整段作废,首帧残差 = 整段 ΔH。
+      // 内容总高 = builder 序全部行高估计和 + ListView padding(vertical 8×2)。
+      final contentEst = _builderHeights(
+            widget.work.items.value,
+            _visibleStreamingText,
+            workRailHeightsEstimate(_itemHeights),
+            includeHistoryEnd: widget.work.items.value.isNotEmpty && !widget.work.hasMoreHistory,
+          ).fold<double>(0.0, (a, b) => a + b) +
+          16.0;
+      final target = pre.$1 ? pos.pixels + pre.$2 : pos.pixels - pre.$2;
+      // fold(复核修正,verdict fold correction 1):先显式算「展开后可滚量」估计
+      // newMaxEst = 内容估计 + ΔH − 视口。newMaxEst == 0 = 展开后仍不足视口,
+      // 任何正 pixels 都会被下一帧 applyContentDimensions 拉回(一帧白区 +
+      // 回弹),此时直接跳过预跳、不写视口——短会话高估(未物化行按均值 80)
+      // 也不会再制造越界帧。
+      final newMaxEst = pre.$1
+          ? math.max(0.0, contentEst + pre.$2 - pos.viewportDimension)
+          : pos.maxScrollExtent;
+      final skipPreJump = pre.$1 && newMaxEst <= 0.5;
+      final upper = workAnchoredPreCompUpper(
+        expanding: pre.$1,
+        maxScrollExtent: pos.maxScrollExtent,
+        hEst: pre.$2,
+        estimatedContentHeight: contentEst,
+        viewportDimension: pos.viewportDimension,
+      );
+      final clamped = target.clamp(0.0, math.max(0.0, upper)).toDouble();
+      // G8: 预补偿自身的 clamp 截断量超视口 → 放弃预补偿(与 G7(a) 同判据),
+      // toggle 后 postFrame 校正兜底。
+      if (!skipPreJump && (target - clamped).abs() <= pos.viewportDimension) {
+        // G7(b): 预补偿 jumpTo 同围 _jumpActive——didEndScroll 的 loadOlder
+        // 判定(!_jumpActive 护栏)自动生效。
+        _jumpActive = true;
+        try {
+          pos.jumpTo(clamped);
+          _anchorWriteCount++; // fold 观测:预跳写点
+          // fold:预跳越过「展开前」的 max(短会话/旧端展开放开上界的代价)时,
+          // jumpTo 会顺手起一个"回到旧 max"的 ballistic——下一帧布局把 max
+          // 抬高后它仍会把 pixels 拖回旧值(视觉回弹),并在结束时多发一次
+          // ScrollEnd(贴旧端时命中 loadOlder 判定)。goIdle 终止该 activity,
+          // pixels 原地保留,新 max 生效后即为目标位。
+          if (clamped > pos.maxScrollExtent + 0.5) {
+            final delegate = pos is ScrollActivityDelegate ? pos as ScrollActivityDelegate : null;
+            delegate?.goIdle();
+          }
+        } finally {
+          _jumpActive = false;
+        }
+      }
+    }
+    _anchoredPending = true; // G7(c): 补偿在途(postFrame 开头清;无补偿路径立即清)
+    toggle();
+    if (pos == null || dyBefore == null) {
+      _anchoredPending = false; // G7(c): 未注册 postFrame,立即清防标志卡死
+      return;
+    }
+    final dyBeforePx = dyBefore; // 可变捕获变量的提升不进闭包，快照成 final 再用
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _anchoredPending = false; // G7(c): 补偿回调开头清(任何 return 之前)
+      // F4(B4-1)联防(fold 报告 escalation 2):跳转动画在飞时锚定补偿让路
+      // ——它的 jumpTo 会拦腰打断 animateTo(用户看到"先顿一下"),概率窗口
+      // 极小但代价确定,直接放弃本次补偿。
+      if (_jumpActive) return;
+      if (!mounted || !_scroll.hasClients || !headContext.mounted) return;
+      final headBox2 = headContext.findRenderObject();
+      final vp2 = headBox2 == null ? null : RenderAbstractViewport.maybeOf(headBox2);
+      final vpBox2 = vp2 is RenderBox ? vp2 as RenderBox : null; // 兄弟分支 is 不提升，同上
+      if (headBox2 is! RenderBox || !headBox2.hasSize || vpBox2 == null || !vpBox2.hasSize) return;
+      final dyAfter = headBox2.localToGlobal(Offset.zero).dy - vpBox2.localToGlobal(Offset.zero).dy;
+      // F10(B4-4):单分支钉回——p2 = pixels + (dyBefore − dyAfter),被点击
+      // 行钉回原视口位置,其余内容在下方推开/收回;clamp 上界 = 收起时更新端
+      // 内容不足以填满视口,物理上钉不回(贴底是唯一正确解),下界 = 0。
+      final p2Target = pos.pixels + (dyBeforePx - dyAfter); // G7(a): 未 clamp 理想钉回位(缓存写入基准)
+      final p2 = workAnchoredJumpTarget(
+        pixels: pos.pixels,
+        dyBefore: dyBeforePx,
+        dyAfter: dyAfter,
+        maxScrollExtent: pos.maxScrollExtent,
+      );
+      // G8: 实测 ΔH 写展开缓存(恒等式 p2Target − pixels0 = 本次 toggle 真实
+      // 高度变化;预补偿平移同时进 dyAfter 与 pixels,不影响该恒等式。收起为
+      // 负值,取绝对值统一存"展开增量")。第二次展开/收起预排零 TextPainter。
+      // 指纹同步落盘:缓存只对生成它的内容(notes/toolRows/文件/宽度/字号)有效。
+      final cacheKey = pre?.$3;
+      final cacheSig = pre?.$4;
+      if (cacheKey != null && cacheSig != null) {
+        final dh = p2Target - pixels0;
+        if (dh.abs() > 0.5) {
+          _expandHeightCache[cacheKey] = dh.abs();
+          _expandHeightSig[cacheKey] = cacheSig;
+        }
+      }
+      // G7(a)(B5-4): 阈值放弃——clamp 截断量超视口高 = maxScrollExtent 估计
+      // 失真或补偿量虚增,物理上钉不回;放弃 jumpTo 保留默认行为,优于瞬移
+      // 最旧端白屏 + loadOlder 误触(fold2 §1.5)。放弃时 pixels 未动,无底部
+      // 模式同步(下方 F10 段语义不变)。
+      if (workAnchoredJumpAbandon(p2Target: p2Target, p2Clamped: p2, viewportDimension: pos.viewportDimension)) {
+        return;
+      }
+      // fold:1.0px 死区——亚像素差二次写点会在末帧产生可感微跳;判定抽纯函数
+      // workAnchorNeedsCorrection(单测直测)。
+      if (workAnchorNeedsCorrection(p2: p2, pixels: pos.pixels)) {
+        // G7(b): 折叠补偿 jumpTo 围 _jumpActive——jumpTo 同步发 didEndScroll,
+        // 围栏期间 loadOlder 判定(!_jumpActive 护栏)自动生效,甩底不再误触
+        // loadOlder 头插历史(用户只是展开折叠行,没有滚动意图)。
+        _jumpActive = true;
+        try {
+          pos.jumpTo(p2);
+          _anchorWriteCount++; // fold 观测:校正写点
+          // stream:写点标记——同帧后续的流式补偿让路(双 postFrame 竞争)。
+          _anchoredWroteThisFrame = true;
+          // 帧作用域:微任务在 postFrame 队列之后、下一帧之前跑,标志不会滞留
+          // 到后续帧误吞流式补偿(不同帧就不存在同帧竞争)。
+          scheduleMicrotask(() {
+            _anchoredWroteThisFrame = false;
+          });
+        } finally {
+          _jumpActive = false;
+        }
+      }
+      // F10:贴底时点折叠,补偿会离底(pixels 进 epsilon 之上),同步退出底部
+      // 模式让回底按钮出现——jumpTo 无 dragDetails 不触发退出判定(R2 禁
+      // pixels 阈值判退出),必须显式同步;先例 = _railJumpToTick 跳底置回
+      // (C3 定标外转移点,已报备)。stream:走 _exitBottomMode() 同一动作冻结
+      // 流式行(离底 = 浏览意图,不允许 50ms flush 再把锚定结果顶走)。
+      if (mounted && _bottomMode && pos.pixels > kWorkBottomEpsilon) {
+        _exitBottomMode();
+      }
+    });
+  }
+
+  /// G8(B5-3): 预排/取缓——返回 (expanding, H_est, cacheKey, 内容指纹) 或
+  /// null(退化现状一帧,postFrame 校正兜底)。识别三类折叠行(同库私有类型
+  /// 直读):_TurnGroupRow(组头,headContext = 组 element)、_ToolRow
+  /// (StatefulElement.state 读 _open)、_FileEditsCard(按钮 Builder context
+  /// 经 findAncestorStateOfType 找卡片 State)。方向 = toggle 前状态取反。
+  ///
+  /// fold 修订(展开首帧抖动根因):旧实现只让「收起向」吃缓存,展开向每次
+  /// 都重新估算,首帧残差 = |H_est − H_real| 直接上屏,postFrame 再补 → 一帧
+  /// 错位+一帧回弹。现在两个方向都先试缓存,但缓存必须同时命中「内容指纹」
+  /// (notes 文本 / 组内工具行高度键 / 文件列表 / 宽度 / 字号缩放)——内容
+  /// 变了就按未命中处理,重新估算(宁可估算也不拿过期实测值预跳)。
+  /// **但估算只服务展开向**:收起向(toggle 前已 expanded)缓存缺失/指纹不符
+  /// 一律返回 null 放弃预补偿——估算公式描述的是展开增量,把它用在收起点上
+  /// 等于把「收起」误判成「展开」,预跳 pixels+H 越界后会被折叠收缩的新
+  /// maxScrollExtent clamp 到最旧端(会话最上头)。
+  ///
+  /// 估算用「真实生效样式」:TextPainter 预排传入 DefaultTextStyle.merge 后
+  /// 的 style(含 theme 的 height 1.43 等),与真实 Text 同源,消掉历史
+  /// ~3-5px/行的系统性少算。任何异常捕获返回 null(拍板:预排失败退化为现状)。
+  (bool, double, String, Object)? _anchoredPreEstimate(BuildContext headContext, double? headWidth) {
+    try {
+      final w = headContext.widget;
+      final scaler = MediaQuery.maybeTextScalerOf(headContext) ?? TextScaler.noScaling;
+      // fold:真实生效样式(base = 该行的 DefaultTextStyle,Material 的
+      // bodyMedium 带 height 1.43;TextStyle.merge 保留 base.height)。
+      final base = DefaultTextStyle.of(headContext).style;
+      TextStyle eff(TextStyle s) => base.merge(s);
+      final wRound = (headWidth ?? 0).round();
+      if (w is _TurnGroupRow) {
+        final key = w.group.key;
+        // 指纹:任何影响展开区高度的内容变化都会换 sig(见 doc)。复核修正:
+        // 组内 tool 行从不被 _MeasuredRow 上报(_itemHeights 恒缺 → 旧指纹恒
+        // '-1'),工具名/状态(运行中→完成/出错)变化不进指纹,收起向会拿旧
+        // 实测 H 预跳 → 补上 toolName + 状态标记。
+        final sig = Object.hash(
+          wRound,
+          scaler.scale(11.0),
+          scaler.scale(12.0),
+          scaler.scale(24.0),
+          // 需求3:思考段进指纹——reasoningRows 变化(落段/清空)不换 sig 会
+          // 让收起向拿到旧实测 H 预跳,破坏折叠锚定补偿。
+          w.group.reasoningRows.map((r) => r.text).join('\u0000'),
+          w.group.notes.map((n) => n.text).join('\u0000'),
+          w.group.toolRows.map((t) {
+            final k = _rowHeightKey(t);
+            final state = t.toolOk == null ? 'r' : (t.toolOk == true ? 'ok' : 'err');
+            return '$k:${_itemHeights[k] ?? -1}:${t.toolName ?? ''}:$state';
+          }).join('|'),
+          w.group.fileEdits.map((f) => '${f.path}\u0001${f.display}').join('|'),
+        );
+        final cached = _expandHeightCache[key];
+        final expanded = w.work.isGroupExpanded(w.group);
+        if (cached != null && cached > 0 && _expandHeightSig[key] == sig) {
+          // 缓存命中:方向仍按 toggle 前状态(展开/收起共用同一实测 H)。
+          return (!expanded, cached, key, sig);
+        }
+        if (expanded) {
+          // 收起向:cached==null(本次展开从未成功实测——live 组流式 rebuild
+          // 常让 postFrame 的 headContext 失配,缓存写不进来)或指纹不符
+          // (展开期间内容变了)都不可信,一律放弃预补偿,交给 postFrame 校正。
+          // 绝不能落到下面的估算分支:那里方向是「展开向」的,而实际在收起,
+          // 预跳 pixels+H 会越过当前 max;下一帧折叠把 max 收缩,越界 pixels
+          // 被 clamp 到新 max = 瞬移会话最上头(本 bug 的根因)。
+          return null;
+        }
+        if (headWidth == null || headWidth <= 0) return null;
+        _estimateCalls++; // fold 观测:实际走 TextPainter 估算
+        final h = workTurnGroupExpandHeight(
+          noteTexts: [for (final n in w.group.notes) n.text],
+          reasoningTexts: [for (final r in w.group.reasoningRows) r.text], // 需求3:思考小节进预排
+          fileEditCount: w.group.fileEdits.length,
+          toolRowCount: w.group.toolRows.length,
+          colWidth: headWidth - 2, // 组容器 border 1×2
+          textScaler: scaler,
+          // fold:组内工具行不再吃常数 30——_itemHeights 只由列表顶层
+          // _MeasuredRow 上报,组内行从不被测量;这里按真实样式预排折叠态高。
+          toolRowHeight: (i) {
+            final t = w.group.toolRows[i];
+            final measured = _itemHeights[_rowHeightKey(t)];
+            if (measured != null) return measured; // G6(c) 稳定键实测优先
+            return workToolRowCollapsedHeight(
+                  toolName: t.toolName ?? '',
+                  stateLabel: t.toolOk == null
+                      ? '运行中'
+                      : t.toolOk == true
+                          ? '完成'
+                          : '出错',
+                  nameStyle: eff(const TextStyle(fontSize: 13, fontFamily: 'monospace')),
+                  stateStyle: eff(const TextStyle(fontSize: 11)),
+                  textScaler: scaler,
+                ) ??
+                kWorkToolRowCollapsedEst;
+          },
+          noteStyle: eff(const TextStyle(fontSize: 12, height: 1.4)),
+          labelStyle: eff(const TextStyle(fontSize: 11)), // 需求3:小节标签行样式
+          headerStyle: eff(const TextStyle(fontSize: 12)),
+          fileRowStyle: eff(const TextStyle(fontSize: 12, fontFamily: 'monospace')),
+          buttonStyle: eff(const TextStyle(fontSize: 11)),
+        );
+        if (h == null || h <= 0) return null;
+        return (true, h, key, sig);
+      }
+      if (w is _ToolRow) {
+        if (headContext is! StatefulElement) return null;
+        final st = headContext.state as _ToolRowState;
+        final key = _rowHeightKey(w.item);
+        final sig = Object.hash(
+          wRound,
+          scaler.scale(12.0),
+          scaler.scale(11.0),
+          w.item.argsText ?? '',
+          w.item.resultText ?? '',
+        );
+        final cached = _expandHeightCache[key];
+        if (cached != null && cached > 0 && _expandHeightSig[key] == sig) {
+          return (!st._open, cached, key, sig);
+        }
+        if (st._open) return null; // 收起向:cached 缺失/指纹不符一律放弃(估算分支方向是展开向)
+        if (headWidth == null || headWidth <= 0) return null;
+        _estimateCalls++; // fold 观测
+        final h = workToolRowExpandHeight(
+          argsText: w.item.argsText,
+          resultText: w.item.resultText,
+          // fold:SelectableText 排版宽 = 可见宽 − 24 − caret 3(RenderEditable)。
+          textWidth: headWidth - 24 - kWorkSelectableTextCaretMargin,
+          textScaler: scaler,
+          labelStyle: eff(const TextStyle(fontSize: 11)),
+          bodyStyle: eff(const TextStyle(fontSize: 12, fontFamily: 'monospace', height: 1.35)),
+        );
+        if (h == null || h <= 0) return null;
+        return (true, h, key, sig);
+      }
+      // _FileEditsCard 二级展开:headContext 是按钮 Builder 的 context(其
+      // widget 是 Builder 而非卡片 widget,w is _FileEditsCard 不命中)——经
+      // findAncestorStateOfType 定位卡片 State(祖先链向上第一个命中,不跨组;
+      // _ToolRow/_TurnGroupRow 的 context 祖先链不含 _FileEditsCardState,
+      // 无误命中),故检测置于 widget is 判定之外。
+      //
+      // fold(复核修正):这里刻意【不做预补偿】。锚是卡片底部的二级按钮,而
+      // `_allOpen` 只改「按钮之前」的文件行数——reverse 列表里卡片底缘挂在
+      // 固定 offset 上,卡高 +42 是向上长,按钮自身屏幕位置不变(实测
+      // dyBefore==dyAfter,prePx 预跳多少就被 postFrame 拉回多少)。旧实现按
+      // 「卡高变化」估 extra×(rowH+4) 先推按钮一拍再拉回 = 一帧 42px 抖动。
+      // 二级展开的位移对「内容在上方」的行是正常增长,不需要钉住按钮。
+      if (headContext.findAncestorStateOfType<_FileEditsCardState>() != null) {
+        return null; // postFrame 仍会实测 dyBefore/dyAfter(≈0)兜底
+      }
+      return null;
+    } catch (_) {
+      return null; // G8: 预排失败(异常/类型不符)退化为现状
+    }
+  }
+
+  /// R2 回底按钮(C3:animateTo(0) + 置回底部模式)。新增 UI 用 PLColors
+  /// 深色档等价现值(C10/契约 1),禁硬编码色。
+  Widget _scrollToBottomButton(BuildContext context) {
+    final c = PLColors.of(context);
+    return Tooltip(
+      message: '回到底部',
+      child: Material(
+        color: c.containerBg,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide(color: c.divider)),
+        child: InkWell(
+          customBorder: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          onTap: _enterBottomMode,
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Icon(Icons.arrow_downward, size: 20, color: c.textSecondary),
+          ),
+        ),
+      ),
+    );
   }
 
   void _leaveSession() {
@@ -672,6 +2970,12 @@ class _ChatViewState extends State<_ChatView> {
     }
     final token = text.substring(start, pos);
     if (token.startsWith('/') && start == 0) {
+      // 1.2.1:命令 chip 已在前时不再弹面板——命令唯一且必须留在消息最前,
+      // 换命令先点掉旧 chip(再输 / 即可重新选)。
+      if (_tokens.any((t) => t.kind == _ComposerTokenKind.command)) {
+        _hideSuggest();
+        return;
+      }
       _showSuggest(_SuggestKind.command, token.substring(1), start);
     } else if (token.startsWith('@')) {
       var q = token.substring(1);
@@ -687,7 +2991,12 @@ class _ChatViewState extends State<_ChatView> {
     _suggestKind = kind;
     _suggestQuery = query;
     _triggerStart = triggerStart;
-    if (!changed) return;
+    if (!changed) {
+      // 1.2.0:同一个 query 重新打开时,若上次拿回的是空/失败结果(冷会话刚
+      // 激活的窗口、旧 host 超时),必须重试——不能把一次失败永久复用。
+      if (kind == _SuggestKind.mention && _mentions == null) _runMentionQuery(query);
+      return;
+    }
     if (mounted) setState(() {});
     if (kind == _SuggestKind.command) {
       _loadCommandList();
@@ -704,13 +3013,40 @@ class _ChatViewState extends State<_ChatView> {
     if (mounted) setState(() {});
   }
 
+  /// 1.2.0:每次打开命令面板都向 host 重取目录(WorkStore 60s 缓存,成本近似
+  /// 零)。旧实现的 `if (_commandList != null) return` 会把一次残缺结果钉死到
+  /// 会话结束——实测冷会话 / fork 出来的会话里 /compact 会整个消失;host 侧
+  /// 另外加了 commands/change 广播,这里再兜一层内置命令合并。
   Future<void> _loadCommandList() async {
-    if (_commandList != null) return; // WorkStore's cache handles freshness
     final list = await widget.work.loadCommands();
-    if (mounted && _suggestKind == _SuggestKind.command) {
-      setState(() => _commandList = list);
-    }
+    if (!mounted || _suggestKind != _SuggestKind.command) return;
+    setState(() => _commandList = _mergeBuiltinCommands(list ?? _commandList ?? const <WorkCommandInfo>[]));
   }
+
+  /// host 列表优先;缺的内置命令补上,按名字排序(与 host 的合并规则一致)。
+  /// 六个一等公民命令必须永远可发现,哪怕对面是旧 host 或一次异常返回。
+  static List<WorkCommandInfo> _mergeBuiltinCommands(List<WorkCommandInfo> host) {
+    final out = List<WorkCommandInfo>.from(host);
+    final seen = {for (final c in host) c.name.toLowerCase()};
+    for (final builtin in _builtinCommands) {
+      if (!seen.contains(builtin.name)) {
+        out.add(builtin);
+        seen.add(builtin.name);
+      }
+    }
+    out.sort((a, b) => a.name.compareTo(b.name));
+    return out;
+  }
+
+  /// 与 host 的 BUILTIN_COMMAND_TOKENS 同步(dsh-commands 的一等公民)。
+  static final List<WorkCommandInfo> _builtinCommands = [
+    WorkCommandInfo(name: 'compact', aliases: const ['compact', '压缩']),
+    WorkCommandInfo(name: 'export', aliases: const ['export', '导出']),
+    WorkCommandInfo(name: 'feedback', aliases: const ['feedback', '反馈']),
+    WorkCommandInfo(name: 'goal', aliases: const ['goal', '目标']),
+    WorkCommandInfo(name: 'permission', aliases: const ['permission', '权限']),
+    WorkCommandInfo(name: 'plan', aliases: const ['plan', '计划']),
+  ];
 
   void _runMentionQuery(String query) {
     _mentionDebounce?.cancel();
@@ -745,8 +3081,29 @@ class _ChatViewState extends State<_ChatView> {
     );
   }
 
+  /// 1.2.1:删掉正文里触发弹层的那段 token(`/com` / `@pa`),由 chip 接管
+  /// 展示。区间定义与 [_replaceTrigger] 一致(只删到光标),光标贴回起点。
+  void _removeTriggerText() {
+    final text = _controller.text;
+    final sel = _controller.selection;
+    var pos = sel.isValid && sel.isCollapsed ? sel.baseOffset : text.length;
+    if (pos > text.length) pos = text.length;
+    var start = _triggerStart;
+    if (start < 0) start = 0;
+    if (start > pos) start = pos;
+    _controller.value = _controller.value.copyWith(
+      text: text.replaceRange(start, pos, ''),
+      selection: TextSelection.collapsed(offset: start),
+    );
+  }
+
+  /// 命令选中 → 唯一命令 chip 插到最前(旧命令被替换);正文保留作为参数。
   void _applyCommandPick(WorkCommandInfo cmd) {
-    _replaceTrigger('/${cmd.name}', trailingSpace: true);
+    _removeTriggerText();
+    setState(() {
+      _tokens.removeWhere((t) => t.kind == _ComposerTokenKind.command);
+      _tokens.insert(0, _ComposerToken(kind: _ComposerTokenKind.command, label: '/${cmd.name}', payload: '/${cmd.name}'));
+    });
     _hideSuggest();
     _focus.requestFocus();
   }
@@ -756,27 +3113,38 @@ class _ChatViewState extends State<_ChatView> {
     final insert = f.isDirectory
         ? (quoted ? '@"${f.path}/"' : '@${f.path}/')
         : (quoted ? '@"${f.path}"' : '@${f.path}');
-    _replaceTrigger(insert, trailingSpace: !f.isDirectory);
     if (f.isDirectory) {
+      // 目录只是补全中间态:继续用正文文本下钻(变 chip 后就没法接着输)
+      _replaceTrigger(insert, trailingSpace: false);
       _onTextChanged(); // panel stays up with the drilled query
-    } else {
-      _hideSuggest();
-      _focus.requestFocus();
+      return;
     }
+    _removeTriggerText();
+    setState(() {
+      _tokens.add(_ComposerToken(kind: _ComposerTokenKind.mention, label: insert, payload: insert));
+    });
+    _hideSuggest();
+    _focus.requestFocus();
   }
 
   void _applySessionPick(WorkMentionSession s) {
-    _replaceTrigger(s.mention, trailingSpace: true);
+    _removeTriggerText();
+    setState(() {
+      // label 只做展示(会话标题);payload 必须用 host 的 canonical mention
+      _tokens.add(_ComposerToken(kind: _ComposerTokenKind.mention, label: '@${s.label}', payload: s.mention));
+    });
     _hideSuggest();
     _focus.requestFocus();
   }
 
   // ── attachments ───────────────────────────────────────────────────────────
 
+  /// 「+」菜单第一层：添加文件 / 添加图片。图片再进第二层（相册 / 取景），
+  /// 这样输入框左下角只留一个入口，而两类附件的来源不会混在一张列表里。
   Future<void> _pickAttachmentSource() async {
+    // R6:去掉硬编码深底——弹层底色走 ambient Theme 双档。
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1E2228),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
       builder: (sheetCtx) => SafeArea(
         child: Column(
@@ -784,18 +3152,59 @@ class _ChatViewState extends State<_ChatView> {
           children: [
             const SizedBox(height: 8),
             ListTile(
-              leading: const Icon(Icons.photo_library_outlined, color: Color(0xFFFFB74D)),
+              leading: Icon(Icons.image_outlined, color: PLColors.of(sheetCtx).warning),
+              title: const Text('添加图片'),
+              subtitle: Text(
+                '相册选图或取景拍一张,最多 $_maxAttachments 张',
+                style: TextStyle(fontSize: 11, color: PLColors.of(sheetCtx).textTertiary),
+              ),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                _pickImageSource();
+              },
+            ),
+            ListTile(
+              leading: Icon(Icons.attach_file, color: PLColors.of(sheetCtx).warning),
+              title: const Text('添加文件'),
+              subtitle: Text(
+                '任意文件直接传给电脑上的会话,最多 $_maxFiles 个',
+                style: TextStyle(fontSize: 11, color: PLColors.of(sheetCtx).textTertiary),
+              ),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                _pickFiles();
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 「+ → 添加图片」第二层：来源选择（相册 / 取景拍一张）。
+  Future<void> _pickImageSource() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            ListTile(
+              leading: Icon(Icons.photo_library_outlined, color: PLColors.of(sheetCtx).warning),
               title: const Text('从相册选图'),
-              subtitle: const Text('最多 $_maxAttachments 张,自动压缩', style: TextStyle(fontSize: 11, color: Colors.white38)),
+              subtitle: Text('最多 $_maxAttachments 张,自动压缩', style: TextStyle(fontSize: 11, color: PLColors.of(sheetCtx).textTertiary)),
               onTap: () {
                 Navigator.pop(sheetCtx);
                 _pickFromGallery();
               },
             ),
             ListTile(
-              leading: const Icon(Icons.photo_camera_outlined, color: Color(0xFFFFB74D)),
+              leading: Icon(Icons.photo_camera_outlined, color: PLColors.of(sheetCtx).warning),
               title: const Text('取景拍一张'),
-              subtitle: const Text('切到取景页拍摄,拍完自动回来', style: TextStyle(fontSize: 11, color: Colors.white38)),
+              subtitle: Text('切到取景页拍摄,拍完自动回来', style: TextStyle(fontSize: 11, color: PLColors.of(sheetCtx).textTertiary)),
               onTap: () {
                 Navigator.pop(sheetCtx);
                 _armViewfinderCapture();
@@ -806,6 +3215,53 @@ class _ChatViewState extends State<_ChatView> {
         ),
       ),
     );
+  }
+
+  /// 1.2.0:任意文件选择。字节原样上送，由 host 的 fileUploads 服务落成
+  /// durable 附件——手机端不留副本（它不是这个文件的归属者）。
+  ///
+  /// 走自家 MethodChannel 的 SAF 选择器，不引入 file_picker：本工程是
+  /// AGP 9 + `android.builtInKotlin=false`，任何版本的 file_picker 都会因为
+  /// 编不出自己的 Kotlin 源码而让构建失败（见 core/file_pick.dart 的说明）。
+  Future<void> _pickFiles() async {
+    final remaining = _maxFiles - _draftFiles.length;
+    if (remaining <= 0) {
+      _toast('最多 $_maxFiles 个文件');
+      return;
+    }
+    List<PickedLocalFile> picked;
+    try {
+      picked = await pickFilesNative();
+    } on MissingPluginException {
+      _toast('当前版本不支持选择文件');
+      return;
+    } on PlatformException catch (e) {
+      if (e.code == 'BUSY') {
+        _toast('文件选择器已打开');
+      } else {
+        _toast('文件选择失败: ${e.message ?? e.code}');
+      }
+      return;
+    } catch (e) {
+      _toast('文件选择器打开失败: $e');
+      return;
+    }
+    if (picked.isEmpty) return;
+    var added = 0;
+    for (final f in picked) {
+      if (!mounted) return;
+      if (added >= remaining) {
+        _toast('最多 $_maxFiles 个文件');
+        break;
+      }
+      if (f.length > _maxFileBytes) {
+        _toast('${f.name}: 超过 ${_maxFileBytes ~/ (1024 * 1024)}MB 上限');
+        continue;
+      }
+      setState(() => _draftFiles.add(WorkSendFile(bytes: f.bytes, name: f.name)));
+      added++;
+    }
+    if (added > 0) HapticFeedback.selectionClick();
   }
 
   Future<void> _pickFromGallery() async {
@@ -821,7 +3277,12 @@ class _ChatViewState extends State<_ChatView> {
       var bytes = await f.readAsBytes();
       bytes = await compute(_fitWorkImage, _WorkImgArgs(bytes));
       if (!mounted) return;
-      setState(() => _attachments.add(WorkSendAttachment(bytes: bytes, name: f.name, mediaType: _sniffMediaType(bytes))));
+      final mediaType = _sniffMediaType(bytes);
+      if (mediaType == null) {
+        _toast('${f.name}: 仅支持 JPEG/PNG 图片');
+        continue;
+      }
+      setState(() => _attachments.add(WorkSendAttachment(bytes: bytes, name: f.name, mediaType: mediaType)));
     }
   }
 
@@ -850,7 +3311,12 @@ class _ChatViewState extends State<_ChatView> {
       } catch (_) {}
       return;
     }
-    setState(() => _attachments.add(WorkSendAttachment(bytes: fitted, name: name, mediaType: _sniffMediaType(fitted))));
+    final mediaType = _sniffMediaType(fitted);
+    if (mediaType == null) {
+      _toast('仅支持 JPEG/PNG 图片');
+      return;
+    }
+    setState(() => _attachments.add(WorkSendAttachment(bytes: fitted, name: name, mediaType: mediaType)));
     HapticFeedback.selectionClick();
     homeTab.value = workTabIndex; // bounce back to this tab
   }
@@ -863,21 +3329,44 @@ class _ChatViewState extends State<_ChatView> {
   // ── send ──────────────────────────────────────────────────────────────────
 
   Future<void> _send() async {
-    final text = _controller.text.trim();
+    final body = _controller.text.trim();
     final hasImages = _attachments.isNotEmpty;
-    if (text.isEmpty && !hasImages) return;
-    if (text.startsWith('/') && hasImages) {
-      _toast('命令消息不能附带图片');
+    final hasFiles = _draftFiles.isNotEmpty;
+    // 1.2.1:chips 是消息的固定前缀(命令永远第 0 位),正文跟在后面。
+    // 空判/命令+附件互斥都必须把 chip 计入,否则「只选命令直接发」会被挡。
+    final payload = <String>[
+      ..._tokens.map((t) => t.payload),
+      if (body.isNotEmpty) body,
+    ].join(' ');
+    if (payload.isEmpty && !hasImages && !hasFiles) return;
+    final isCommand = _tokens.any((t) => t.kind == _ComposerTokenKind.command) || payload.startsWith('/');
+    if (isCommand && (hasImages || hasFiles)) {
+      _toast('命令消息不能附带附件');
       return;
     }
     final images = List<WorkSendAttachment>.from(_attachments);
+    final files = List<WorkSendFile>.from(_draftFiles);
     _controller.clear();
     _attachments.clear();
+    _draftFiles.clear();
+    _tokens.clear();
     _hideSuggest();
+    // R2/C3:发送强制回底——置回底部模式 + jumpTo(0)(reverse 列表 offset 0 =
+    // 视觉底部,乐观行当帧进 offset 0 端)。验收口径"视口贴底且键盘保持弹出"
+    // (不收键盘,TextField newline);发送失败保留乐观行时仍按需求字面强制回底。
+    // jumpTo 发出的通知无 dragDetails,不会误触 R2 退出判定。
+    // F4(B4-1):作废在飞跳转(发送 = 最后意图优先,其 jumpTo(0) 会拦腰打断
+    // 跳转动画,必须同步作废 seq 让跳转协程退出,避免第二跳从被拉走的
+    // pixels 重新起飞)。
+    _bottomMode = true;
+    // stream:发送 = 跟随态(冻结快照作废,新回合的流式增量继续跟随)
+    _setFollowing(true);
+    ++_jumpSeq;
+    if (_scroll.hasClients) _scroll.jumpTo(0);
     setState(() {});
-    // on failure the optimistic row keeps text+images and offers 重发 —
+    // on failure the optimistic row keeps text+images+files and offers 重发 —
     // restoring the draft as well would duplicate it
-    final err = await widget.work.send(text, images: images);
+    final err = await widget.work.send(payload, images: images, files: files);
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err), duration: const Duration(seconds: 2)));
     }
@@ -891,9 +3380,9 @@ class _ChatViewState extends State<_ChatView> {
         if (!didPop) _leaveSession();
       },
       child: Scaffold(
-        backgroundColor: const Color(0xFF15181D),
+        backgroundColor: PLColors.of(context).scaffoldBg,
         appBar: AppBar(
-          backgroundColor: const Color(0xFF15181D),
+          backgroundColor: PLColors.of(context).scaffoldBg,
           leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: _leaveSession),
           title: _Title(work: widget.work),
           actions: [
@@ -914,9 +3403,9 @@ class _ChatViewState extends State<_ChatView> {
               },
             ),
             IconButton(
-              tooltip: '模型',
+              tooltip: '会话设置',
               icon: const Icon(Icons.tune),
-              onPressed: () => showModelSheet(context, widget.work),
+              onPressed: () => showSessionEntrySheet(context, widget.work),
             ),
             IconButton(
               tooltip: '文件',
@@ -931,87 +3420,348 @@ class _ChatViewState extends State<_ChatView> {
               Expanded(
                 child: ValueListenableBuilder<List<WorkItem>>(
                   valueListenable: widget.work.items,
-                  builder: (context, items, _) => ValueListenableBuilder<String>(
-                    valueListenable: widget.work.streamingText,
-                    builder: (context, streaming, _) {
-                      final total = items.length + (streaming.isNotEmpty ? 1 : 0);
+                  // stream P1:内层不再监听 streamingText——旧实现每次 50ms
+                  // flush 重建整个 ListView.builder 子树(可见 markdown 行全部
+                  // 重排),是"剧烈抖动"的放大器。正文增量交给 _StreamingRow
+                  // 行内 VLB;行存在性(空↔非空)翻转由 _onStreamingChanged
+                  // setState 触发一次整列表重建。Builder 只保留原嵌套层级。
+                  builder: (context, items, _) => Builder(builder: (context) {
+                    _listBuilds++; // stream 观测:整列表 build 次数
+                    // stream:跟随态读 live,冻结态读快照(见 _visibleStreamingText)
+                    final streaming = _visibleStreamingText;
+                    // R3/C4:高度缓存失效检查(会话切换/字号档/实例换新)
+                    _invalidateHeightsIfNeeded(items, widget.store.workFontSizeScale);
+                    // 需求3:流式行出现条件只看正文——白块(_ReasoningSection)
+                    // 已整条拔除,纯思维链 step 由折叠头「思考中」提示承载,
+                    // 流式行不再因 reasoning 出现/消失。
+                    // stream:冻结态用快照判存在性(不许用 live——浏览态新流开始
+                    // 会渲染空行;end 交接清空 live 时冻结行必须继续存在)。
+                    final total = items.length +
+                        ((_following.value
+                                ? streaming.isNotEmpty
+                                : _frozenStreamText.isNotEmpty)
+                            ? 1
+                            : 0);
                       if (total == 0) {
                         return ValueListenableBuilder<bool>(
                           valueListenable: widget.work.loadingSnapshot,
                           builder: (context, loading, _) => ValueListenableBuilder<String?>(
                             valueListenable: widget.work.snapshotError,
-                            builder: (context, err, _) {
-                              if (loading) {
-                                return const WorkLoadingIndicator(label: '正在载入工作区对话…');
-                              }
-                              if (err != null) {
-                                return Center(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(Icons.cloud_off, size: 40, color: Colors.white38),
-                                        const SizedBox(height: 12),
-                                        Text(err, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white54, fontSize: 13)),
-                                        const SizedBox(height: 16),
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            OutlinedButton.icon(
-                                              icon: const Icon(Icons.refresh, size: 16),
-                                              label: const Text('重新加载'),
-                                              onPressed: () => widget.work.subscribe(widget.sessionId),
+                            builder: (context, err, _) => ValueListenableBuilder<WorkSnapshotPhase>(
+                              valueListenable: widget.work.snapshotPhase,
+                              builder: (context, phase, _) => ValueListenableBuilder<WorkSnapshotProgress>(
+                                valueListenable: widget.work.snapshotProgress,
+                                builder: (context, progress, _) => ValueListenableBuilder<String?>(
+                                  valueListenable: widget.work.snapshotSlowHint,
+                                  builder: (context, slowHint, _) {
+                                    // 需求6:加载中的判定不再只看 loading——full 首帧
+                                    // 已撤 loading 转圈改走进度文案,begin 帧(readingHost)
+                                    // 与增量阶段同样要显示加载区。
+                                    final showLoading = err == null &&
+                                        (loading ||
+                                            phase == WorkSnapshotPhase.readingHost ||
+                                            phase == WorkSnapshotPhase.downloadingFull ||
+                                            phase == WorkSnapshotPhase.applyingDelta);
+                                    if (showLoading) {
+                                      // 超 20 秒兜底文案 → 附加「重试/返回列表」按钮
+                                      final stuck = slowHint == kWorkSnapshotSlowFinalHint;
+                                      return Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          WorkLoadingIndicator(
+                                            label: workSnapshotLoadingLabel(phase, progress),
+                                            slowHint: slowHint,
+                                          ),
+                                          if (stuck) ...[
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                OutlinedButton.icon(
+                                                  icon: const Icon(Icons.refresh, size: 16),
+                                                  label: const Text('重新加载'),
+                                                  onPressed: () => widget.work.resyncSession(),
+                                                ),
+                                                const SizedBox(width: 12),
+                                                TextButton(
+                                                  onPressed: _leaveSession,
+                                                  child: const Text('返回列表'),
+                                                ),
+                                              ],
                                             ),
-                                            const SizedBox(width: 12),
-                                            TextButton(
-                                              onPressed: _leaveSession,
-                                              child: const Text('返回列表'),
-                                            ),
+                                            const SizedBox(height: 12),
                                           ],
+                                        ],
+                                      );
+                                    }
+                                    if (err != null) {
+                                      return Center(
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(Icons.cloud_off, size: 40, color: PLColors.of(context).textTertiary),
+                                              const SizedBox(height: 12),
+                                              Text(err, textAlign: TextAlign.center, style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13)),
+                                              const SizedBox(height: 16),
+                                              Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  OutlinedButton.icon(
+                                                    icon: const Icon(Icons.refresh, size: 16),
+                                                    label: const Text('重新加载'),
+                                                    onPressed: () => widget.work.resyncSession(),
+                                                  ),
+                                                  const SizedBox(width: 12),
+                                                  TextButton(
+                                                    onPressed: _leaveSession,
+                                                    child: const Text('返回列表'),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                      ],
-                                    ),
-                                  ),
-                                );
-                              }
-                              return const Center(child: Text('暂无对话消息，在下方输入开始', style: TextStyle(color: Colors.white24, fontSize: 13)));
-                            },
+                                      );
+                                    }
+                                    return Center(child: Text('暂无对话消息，在下方输入开始', style: TextStyle(color: PLColors.of(context).textDisabled, fontSize: 13)));
+                                  },
+                                ),
+                              ),
+                            ),
                           ),
                         );
                       }
-                      return NotificationListener<ScrollNotification>(
-                        onNotification: (n) {
-                          // reversed list: "top" (older history) is maxExtent
-                          if (n is ScrollEndNotification && _scroll.hasClients && _scroll.position.maxScrollExtent - _scroll.position.pixels < 80) {
-                            widget.work.loadOlder();
-                          }
-                          return false;
-                        },
-                        child: ListView.builder(
-                          reverse: true, // newest at offset 0 — keyboard adds ZERO drift
-                          controller: _scroll,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          // one extra slot at the OLDEST end when no older history
-                          // remains (snapshot end, or the 2000-row cap tripped —
-                          // loadOlder flips hasMoreHistory there)
-                          itemCount: total + (items.isNotEmpty && !widget.work.hasMoreHistory ? 1 : 0),
-                          itemBuilder: (context, i) {
-                            final flipped = total - 1 - i;
-                            if (flipped < 0) {
-                              return const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 10),
-                                child: Center(child: Text('已到最早记录', style: TextStyle(fontSize: 11, color: Colors.white24))),
-                              );
-                            }
-                            if (flipped >= items.length) return _StreamingRow(text: streaming);
-                            return _ItemRow(item: items[flipped], work: widget.work);
-                          },
-                        ),
+                      // R2/R3 共用列表区 Stack(全新挂层,integration-A V10;
+                      // 一律走列表区 Stack 不用 MaterialApp 级 Overlay)。
+                      // R1 补偿挂点:items 换代/setState 重建时在帧后做一次流式
+                      // 行高度差补偿;50ms flush 的逐 tick 注册已移到
+                      // _onStreamingChanged 监听器(不再靠重建整列表触发)。
+                      WidgetsBinding.instance.addPostFrameCallback((_) => _compensateStreamingAfterFrame());
+                      // R3/D4 刻度序列(build 时重算;写 State 字段供手势回调取用,
+                      // 不触发 rebuild)。F7:三组同序(高度/锚行 seq/锚行 key)。
+                      // stream:冻结态用快照(与用户所见一致)。
+                      final (railRawHeights, railSeqs, railAnchorKeys) = _railRawKeys(items, streaming);
+                      // R3 定位条贴边侧(默认左,设置页可选右):命中层内缩/带宽/
+                      // 刻度绘制方向/气泡锚点全部由这一个侧别 + 系统手势带推导,
+                      // 四处几何同源(见 workRailOnLeft/InsetFor/HitWidthFor/
+                      // BubbleAnchorFor)。左侧带宽 36 + 内缩 32:正文左缘
+                      // [列表左缘, 命中带左缘) 仍是纯滚动区。
+                      final railOnLeft = workRailOnLeft(widget.store.workRailSide);
+                      final railInset = workRailInsetFor(
+                        onLeft: railOnLeft,
+                        systemGestureInsets: MediaQuery.systemGestureInsetsOf(context),
                       );
-                    },
-                  ),
-                ),
+                      final railHitWidth = workRailHitWidthFor(railOnLeft);
+                      final bubbleAnchor = workRailBubbleAnchorFor(railInset, hitWidth: railHitWidth);
+                      // F9(B4-3):列表区 Stack 外包 LayoutBuilder 取列表区可用
+                      // 高——气泡防裁切的 top 上限需要它(见气泡块 F9 注释)。
+                      return LayoutBuilder(builder: (context, listCons) => Stack(
+                        children: [
+                          NotificationListener<ScrollMetricsNotification>(
+                            onNotification: _onRailMetrics,
+                            child: NotificationListener<ScrollNotification>(
+                              onNotification: _onScrollNotification,
+                              child: ListView.builder(
+                                reverse: true, // newest at offset 0 — keyboard adds ZERO drift
+                                controller: _scroll,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                // one extra slot at the OLDEST end when no older history
+                                // remains (snapshot end, or the 2000-row cap tripped —
+                                // loadOlder flips hasMoreHistory there)
+                                itemCount: total + (items.isNotEmpty && !widget.work.hasMoreHistory ? 1 : 0),
+                                itemBuilder: (context, i) {
+                                  final flipped = total - 1 - i;
+                                  if (flipped < 0) {
+                                    return Padding(
+                                      key: const ValueKey('history-end'),
+                                      padding: const EdgeInsets.symmetric(vertical: 10),
+                                      child: Center(child: Text('已到最早记录', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled))),
+                                    );
+                                  }
+                                  if (flipped >= items.length) {
+                                    // 流式行恒 builder index 0;GlobalKey 供 R1
+                                    // 补偿 postFrame 现测高度(非 WorkItem 行,
+                                    // 不适用 ValueKey 契约)。
+                                    // stream:正文改行内 VLB;冻结期只渲染快照
+                                    // (frozenText,不订阅 live),快照挂 State 防回收后跳变。
+                                    // 需求3:思维链参数随白块拔除——行只渲染正文。
+                                    return _StreamingRow(
+                                      key: _streamingRowKey,
+                                      text: widget.work.streamingText,
+                                      frozenText: _frozenStreamText,
+                                      following: _following,
+                                    );
+                                  }
+                                  final it = items[flipped];
+                                  return _MeasuredRow(
+                                    // C4:R1/R3/R4 共用。G6(c):列表 Element 键维持
+                                    // it.key 不变(改动面外溢,零 commit 纪律),高度
+                                    // 缓存/终验注册表改走稳定高度键。
+                                    key: ValueKey(it.key),
+                                    itemKey: _rowHeightKey(it), // G6(c):稳定高度键(kN 连号键移除,治 E1)
+                                    onHeight: _onRowHeight,
+                                    onContext: _onRowContext, // G5:锚行 context 注册表(终验实测寻址)
+                                    child: _ItemRow(item: it, work: widget.work, anchoredToggle: _runAnchoredToggle),
+                                  );
+                                },
+                              ),
+                            ),
+                          ),
+                          // ── R3 贴边定位条(默认左,设置页可切右;F2/B2c 纯手势
+                          // 驱动显隐):常驻命中层(仅竖直 drag 手势) + 可见条
+                          // (纯渲染,_railVisible 控制)。命中区从贴边侧内缩
+                          // (右 20 / 左 max(32, 系统手势带+8);带宽左 36 / 右 44,
+                          // 防系统侧滑返回截走,integration-A V11;左侧收窄 +
+                          // 内移让出正文左缘纯滚动区)。命中层 translucent 且
+                          // 不注册 tap 手势——轻点贴边侧时 arena 里无本层 tap
+                          // recognizer,事件穿透给底下的按钮/列表控件(修复
+                          // "点贴边侧展开按钮被隐形条截走跳转");只有滑动超过
+                          // slop 才被命中层认领=激活(条浮出+气泡立即出现)。
+                          // 短对话由 _railCanScroll 隐藏(命中层一并摘除)。
+                          // LayoutBuilder+刻度计算+State 写入无条件执行——条
+                          // 隐藏期间手势映射仍需新鲜刻度(B2c 关键陷阱),
+                          // _railVisible 只控制可见 child 是否渲染。
+                          // 设置里的总开关关闭时整块不渲染——命中层是
+                          // Positioned.fill + translucent 的竖直 drag 认领层,
+                          // 只藏可见条会把整列纵向滚动从列表手里抢走。
+                          if (_railCanScroll && widget.store.workRailEnabled)
+                            Positioned(
+                              top: 8,
+                              bottom: 8,
+                              // 物理 left/right 二选一(必须恰给一个):用户选的是
+                              // 屏幕左/右,不能用 PositionedDirectional(RTL 会互换)。
+                              left: railOnLeft ? railInset : null,
+                              right: railOnLeft ? null : railInset,
+                              width: railHitWidth,
+                              child: LayoutBuilder(builder: (context, cons) {
+                                // 列表区可用高(手势重算刻度用;每帧刷新)
+                                _railLastHeight = cons.maxHeight;
+                                final ticks = layoutRailTicks(railRawHeights, cons.maxHeight);
+                                // F8(B4-1)拍板:拖动期间冻结刻度映射写回(松手跳 =
+                                // 拖动时看到的回合;拖动中 items 换代/流式交接改变
+                                // 组数时,_railTargetTick 与气泡保持拖动开始时的
+                                // 语义)。但 _railTicks 为空时必写——B2c 关键陷阱
+                                // 约束"条隐藏期间手势映射仍需新鲜"要求首次拖动前
+                                // 必须有过至少一次写入,冻结不得拦住从空到非空的
+                                // 首写;两个约束共存:冻结只作用于"非空→换代"。
+                                if (!_railDragging || _railTicks.isEmpty) {
+                                  _railTicks = ticks;
+                                  // 均匀刻度物理极限截断(保最新端可达):tick 数
+                                  // < 组数时丢弃最旧端对应组,映射与绘制共用
+                                  // 同一子序列(F7:seq 与 key 两组同序同步截断)
+                                  if (railSeqs.length > ticks.length) {
+                                    _railTickKeys = railSeqs.sublist(railSeqs.length - ticks.length);
+                                    _railTickAnchorKeys = railAnchorKeys.sublist(railAnchorKeys.length - ticks.length);
+                                  } else {
+                                    _railTickKeys = railSeqs;
+                                    _railTickAnchorKeys = railAnchorKeys;
+                                  }
+                                }
+                                final c = PLColors.of(context);
+                                return Stack(
+                                  children: [
+                                    // 常驻命中层(仅竖直 drag;translucent:tap
+                                    // 穿透给底下控件,滑动才认领激活)。
+                                    Positioned.fill(
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.translucent,
+                                        onVerticalDragStart: _railOnDragStart,
+                                        onVerticalDragUpdate: _railOnDragUpdate,
+                                        onVerticalDragEnd: _railOnDragEnd,
+                                        onVerticalDragCancel: _railOnDragCancel,
+                                      ),
+                                    ),
+                                    // 可见条(纯渲染,IgnorePointer 不拦截——手势
+                                    // 由命中层接管;按下/拖动浮出,松手延迟隐藏)
+                                    // F8:painter 同样画冻结值 _railTicks(非拖动时
+                                    // 与本地 ticks 相同;拖动中 items 换代后两者
+                                    // 分叉)——高亮指示/气泡/松手寻址与拖动中所见
+                                    // 全部同源,零分叉。
+                                    if (_railVisible)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: CustomPaint(
+                                            painter: _RailPainter(
+                                              ticks: _railTicks,
+                                              highlight: _railDragging ? _railTargetTick : -1,
+                                              base: c.textDisabled,
+                                              active: c.accent,
+                                              onLeft: railOnLeft,
+                                            ),
+                                            child: const SizedBox.expand(),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                );
+                              }),
+                            ),
+                          // ── R2 回底按钮:非底部模式才显示;右下(输入框上方
+                          // 右侧,对齐取景页 Positioned 惯例)、向下箭头;空态/
+                          // loading 分支(上方 total==0)天然不渲染。定位条在左
+                          // 时无需让开右缘(right:20);在右时维持旧避让 right:76
+                          // 让开命中区(20..64),二者不打架。
+                          if (!_bottomMode)
+                            Positioned(
+                              right: railOnLeft ? 20.0 : 76.0,
+                              bottom: 14,
+                              child: _scrollToBottomButton(context),
+                            ),
+                          // ── R3 拖动即时摘要气泡(F3:认领瞬间立即出现,无延时;
+                          // PLColors 双档;浮在定位条内侧,垂直对齐当前拖动位置)
+                          // F9(B4-3)置顶:整体移到回底按钮块之后 = Stack 最后
+                          // 一个 child,z 序最高——旧实现排在按钮之前,Stack 绘制
+                          // 正序/命中逆序,按钮画在气泡之上且先吃事件,"拖到下半
+                          // 区时气泡被按钮遮挡"根因。配套 IgnorePointer:置顶后
+                          // 不拦截任何命中(回底按钮在气泡覆盖区仍可点,多点触摸
+                          // 场景也安全);气泡只在拖动中显示,松手即隐藏。不换
+                          // Overlay(本 Stack 上方既定定标:一律列表区 Stack)。
+                          if (_railBubbleShown && _railDragY != null)
+                            Positioned(
+                              // 物理 left/right 二选一(同命中层,不随 RTL 互换)
+                              left: railOnLeft ? bubbleAnchor : null,
+                              right: railOnLeft ? null : bubbleAnchor,
+                              // F9(B4-3)防裁切:top 上限 = 列表区可用高 − 60px
+                              // 保守常数。常数依据:maxLines:3 + fontSize 11×
+                              // height 1.3 → 文本最高 3×14.3≈43px,加 vertical
+                              // padding 12 + 边框 2 ≈ 57px,取 60。拖到最底刻度
+                              // 时原 top(dragY+8−18)会让气泡下缘超出 Stack 底缘
+                              // 0~44px 被默认 Clip.hardEdge 裁掉(jump 报告 B4-3
+                              // 根因 2);选常数而非 postFrame 测高 clamp——气泡
+                              // 每帧 setState 跟随拖动,测高补偿滞后一帧必抖动,
+                              // 常数无此问题(拍板允许两者选一)。可用高 <60px 的
+                              // 极端矮视口下限取 0(气泡高于视口时裁切物理无解)。
+                              top: math.min(math.max(0.0, _railDragY! + 8 - 18), math.max(0.0, listCons.maxHeight - 60)),
+                              child: IgnorePointer(
+                                child: Container(
+                                  // 单边 Positioned 的子约束宽无界,只靠 240 自限
+                                  // 时窄屏(<312dp)会被 Stack 的 Clip.hardEdge 硬
+                                  // 裁;上限再按列表区可用宽收敛(左右两侧同病)。
+                                  constraints: BoxConstraints(
+                                    maxWidth: workRailBubbleMaxWidth(listCons.maxWidth, bubbleAnchor),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: PLColors.of(context).containerBg,
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: PLColors.of(context).divider),
+                                  ),
+                                  child: Text(
+                                    _railBubbleText,
+                                    // F9(B4-3):maxLines:3 + ellipsis 限制气泡最大
+                                    // 高(上方 60px 保守常数的依据);超 3 行的 80 字
+                                    // 摘要截断(拍板明确该口径)。
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 11, color: PLColors.of(context).textSecondary, height: 1.3),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ));
+                    })),
               ),
               _InlineStatusStrip(work: widget.work),
               // ⚠卡区绝不能挂 Flexible:它默认 flex:1,会和气泡列表的 Expanded
@@ -1037,12 +3787,30 @@ class _ChatViewState extends State<_ChatView> {
                     onSession: _applySessionPick,
                   ),
                 ),
-              if (_attachments.isNotEmpty)
+              if (_attachments.isNotEmpty || _draftFiles.isNotEmpty)
                 _AttachmentBar(
                   attachments: _attachments,
+                  files: _draftFiles,
                   onRemove: (i) => setState(() => _attachments.removeAt(i)),
+                  onRemoveFile: (i) => setState(() => _draftFiles.removeAt(i)),
                 ),
-              _Composer(work: widget.work, controller: _controller, focus: _focus, onSend: _send, attachments: _attachments, onAttach: _pickAttachmentSource),
+              // chip 条在输入框外(附件缩略图之下、输入框之上):正文独占输入框
+              // 整行宽度,不再被前置 chip 挤成右侧一小条;chip 多到溢出时本条
+              // 整条横向滑动。
+              if (_tokens.isNotEmpty)
+                _ComposerTokenBar(
+                  tokens: _tokens,
+                  onRemove: (i) => setState(() => _tokens.removeAt(i)),
+                ),
+              _Composer(
+                work: widget.work,
+                controller: _controller,
+                focus: _focus,
+                hasTokens: _tokens.isNotEmpty,
+                hasAttachments: _attachments.isNotEmpty || _draftFiles.isNotEmpty,
+                onSend: _send,
+                onAttach: _pickAttachmentSource,
+              ),
             ],
           ),
         ),
@@ -1068,7 +3836,12 @@ class _Title extends StatelessWidget {
             break;
           }
         }
-        final title = (row?.title?.isNotEmpty ?? false) ? row!.title! : '未命名会话';
+        // blank = create 后尚未 turn/start 的暂存会话(与列表行 1461/1497 的
+        // "(新会话)"同判据;桌面也本地化成 New Session)——列表页不渲染它,
+        // 但加号后的聊天页正停在这个会话上,标题不能显示成"未命名会话"。
+        final title = (row?.title?.isNotEmpty ?? false)
+            ? row!.title!
+            : (row?.blank == true ? '新会话' : '未命名会话');
         return Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16));
       },
     );
@@ -1080,7 +3853,10 @@ class _Title extends StatelessWidget {
 class _ItemRow extends StatelessWidget {
   final WorkItem item;
   final WorkStore work;
-  const _ItemRow({required this.item, required this.work});
+  // R4:锚定开关(_ChatViewState._runAnchoredToggle),透传给自绘折叠三件套
+  // (C6:_TurnGroupRow/_ToolRow/_FileEditsCard;L0 会话列表组折叠不在列)。
+  final WorkAnchoredToggle? anchoredToggle;
+  const _ItemRow({required this.item, required this.work, this.anchoredToggle});
 
   @override
   Widget build(BuildContext context) {
@@ -1090,12 +3866,12 @@ class _ItemRow extends StatelessWidget {
       case 'assistant':
         return _AssistantBubble(item: item, work: work);
       case 'tool':
-        return _ToolRow(item: item);
+        return _ToolRow(item: item, anchoredToggle: anchoredToggle);
       case 'command':
         return _CommandBubble(item: item, work: work);
       case 'turnGroup':
         final g = item.group;
-        if (g != null) return _TurnGroupRow(group: g, work: work);
+        if (g != null) return _TurnGroupRow(group: g, work: work, anchoredToggle: anchoredToggle);
     }
     return const SizedBox.shrink();
   }
@@ -1120,7 +3896,13 @@ class _UserBubble extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.82),
           decoration: BoxDecoration(
-            color: failed ? const Color(0xFF5A2A2A) : const Color(0xFF2C4A66),
+            // R6:用户气泡 userBubbleBg(深色档=现值 2C4A66);失败底浅色档换
+            // danger 淡红 tint(深色档保留现值 5A2A2A——token 无对应槽位)。
+            color: failed
+                ? (Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFF5A2A2A)
+                    : PLColors.of(context).danger.withValues(alpha: 0.12))
+                : PLColors.of(context).userBubbleBg,
             borderRadius: BorderRadius.circular(14),
           ),
           child: Column(
@@ -1133,7 +3915,17 @@ class _UserBubble extends StatelessWidget {
                     spacing: 6,
                     runSpacing: 6,
                     alignment: WrapAlignment.end,
-                    children: [for (final img in item.images) _BubbleImage(image: img)],
+                    children: [for (final img in item.images) _BubbleImage(image: img, work: work)],
+                  ),
+                ),
+              if (item.files.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.end,
+                    children: [for (final f in item.files) _BubbleFile(file: f)],
                   ),
                 ),
               if (item.text.isNotEmpty)
@@ -1145,14 +3937,14 @@ class _UserBubble extends StatelessWidget {
                       children: [
                         InkWell(
                           onTap: () => work.retry(item),
-                          child: const Text('失败 · 重发', style: TextStyle(fontSize: 11, color: Color(0xFFFF8A80))),
+                          child: Text('失败 · 重发', style: TextStyle(fontSize: 11, color: PLColors.of(context).danger)),
                         ),
                         const SizedBox(width: 10),
                         InkWell(
                           // 放弃：丢弃失败的乐观行并释放其钉住的图片字节
                           // （每张 ≤1.2MB，此前只有切走会话/detach 才释放）
                           onTap: () => work.abandonSend(item),
-                          child: const Text('放弃', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                          child: Text('放弃', style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
                         ),
                       ],
                     )
@@ -1163,7 +3955,7 @@ class _UserBubble extends StatelessWidget {
                               ? Icons.done_all // 双勾:已纳入对话
                               : Icons.done, // 一勾:电脑已收到
                       size: 13,
-                      color: Colors.white38,
+                      color: PLColors.of(context).textTertiary,
                     ),
             ],
           ),
@@ -1173,17 +3965,73 @@ class _UserBubble extends StatelessWidget {
   }
 }
 
-/// One image inside a user bubble. Optimistic rows (sent from this phone)
-/// render the real thumbnail, tappable fullscreen; rows rebuilt from durable
-/// events only carry the attachment name — a placeholder card, the bytes are
-/// deliberately NOT re-fetched just to render history (bandwidth).
-class _BubbleImage extends StatelessWidget {
+/// One image inside a user bubble.
+///
+/// Rows sent from this phone already hold [WorkImage.bytes] and render the
+/// thumbnail immediately (tappable fullscreen). Rows rebuilt from the journal
+/// carry only a durable ref; they resolve their pixels on first display —
+/// asset directory first, host `attachment_read` second — and fall back to the
+/// name-only card only when neither has the bytes. That last case is now a
+/// genuine "this device cannot obtain it" state rather than the default for
+/// all history.
+class _BubbleImage extends StatefulWidget {
   final WorkImage image;
-  const _BubbleImage({required this.image});
+  final WorkStore work;
+  const _BubbleImage({required this.image, required this.work});
+
+  @override
+  State<_BubbleImage> createState() => _BubbleImageState();
+}
+
+class _BubbleImageState extends State<_BubbleImage> {
+  Uint8List? _bytes;
+  bool _loading = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _bytes = widget.image.bytes;
+    if (_bytes == null) _load();
+  }
+
+  @override
+  void didUpdateWidget(_BubbleImage old) {
+    super.didUpdateWidget(old);
+    // The row object is rebuilt on every refold; only re-resolve when this is
+    // a different attachment or bytes just arrived on the new instance.
+    final incoming = widget.image.bytes;
+    if (incoming != null && incoming.isNotEmpty) {
+      if (!identical(_bytes, incoming)) setState(() => _bytes = incoming);
+      return;
+    }
+    if (old.image.attachmentId != widget.image.attachmentId && _bytes == null && !_loading) {
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    if (_loading) return;
+    if (widget.image.attachmentId == null) {
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    final bytes = await widget.work.resolveImageBytes(widget.image);
+    if (!mounted) return;
+    setState(() {
+      _bytes = bytes;
+      _loading = false;
+      _failed = bytes == null;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final bytes = image.bytes;
+    final bytes = _bytes;
     if (bytes != null) {
       return GestureDetector(
         onTap: () => showDialog<void>(
@@ -1200,29 +4048,164 @@ class _BubbleImage extends StatelessWidget {
         ),
       );
     }
+    return InkWell(
+      // tap retries a failed resolve (host may have been offline for the first
+      // attempt); loading needs no affordance
+      onTap: _failed ? _load : null,
+      child: Container(
+        width: 96,
+        height: 52,
+        decoration: BoxDecoration(
+          // R6:占位卡浅色档用 containerBg(叠淡蓝气泡底仍有形),深色档保留现值。
+          color: Theme.of(context).brightness == Brightness.dark
+              ? const Color(0xFF22364A)
+              : PLColors.of(context).containerBg,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          children: [
+            if (_loading)
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2, color: PLColors.of(context).textTertiary),
+              )
+            else
+              Icon(
+                _failed ? Icons.image_not_supported_outlined : Icons.image_outlined,
+                size: 18,
+                color: PLColors.of(context).textTertiary,
+              ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                widget.image.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: PLColors.of(context).textTertiary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One arbitrary file inside a user bubble. Files are host-side objects: the
+/// phone keeps only the durable ref (name + size + id), so the card is always
+/// a name/size chip rather than a preview.
+class _BubbleFile extends StatelessWidget {
+  final WorkFileAttachment file;
+  const _BubbleFile({required this.file});
+
+  @override
+  Widget build(BuildContext context) {
+    final size = file.sizeLabel;
     return Container(
-      width: 96,
-      height: 52,
+      constraints: const BoxConstraints(maxWidth: 220),
       decoration: BoxDecoration(
-        color: const Color(0xFF22364A),
+        color: Theme.of(context).brightness == Brightness.dark
+            ? const Color(0xFF22364A)
+            : PLColors.of(context).containerBg,
         borderRadius: BorderRadius.circular(8),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
       child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.image_outlined, size: 18, color: Colors.white38),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              image.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 10, color: Colors.white54),
+          Icon(_fileIcon(file.ext), size: 17, color: PLColors.of(context).textSecondary),
+          const SizedBox(width: 7),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  file.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, height: 1.2),
+                ),
+                if (size.isNotEmpty)
+                  Text(
+                    size,
+                    style: TextStyle(fontSize: 10, height: 1.2, color: PLColors.of(context).textTertiary),
+                  ),
+              ],
             ),
           ),
         ],
       ),
     );
+  }
+
+  static IconData _fileIcon(String ext) {
+    switch (ext) {
+      case 'pdf':
+        return Icons.picture_as_pdf_outlined;
+      case 'png':
+      case 'jpg':
+      case 'jpeg':
+      case 'gif':
+      case 'webp':
+        return Icons.image_outlined;
+      case 'zip':
+      case 'rar':
+      case '7z':
+      case 'tar':
+      case 'gz':
+        return Icons.folder_zip_outlined;
+      case 'mp4':
+      case 'mov':
+      case 'mkv':
+      case 'avi':
+        return Icons.movie_outlined;
+      case 'mp3':
+      case 'wav':
+      case 'flac':
+      case 'm4a':
+        return Icons.audiotrack_outlined;
+      case 'doc':
+      case 'docx':
+      case 'rtf':
+        return Icons.description_outlined;
+      case 'xls':
+      case 'xlsx':
+      case 'csv':
+        return Icons.table_chart_outlined;
+      case 'ppt':
+      case 'pptx':
+        return Icons.slideshow_outlined;
+      case 'md':
+      case 'txt':
+      case 'log':
+        return Icons.notes_outlined;
+      case 'json':
+      case 'yaml':
+      case 'yml':
+      case 'toml':
+      case 'xml':
+        return Icons.data_object_outlined;
+      case 'dart':
+      case 'ts':
+      case 'tsx':
+      case 'js':
+      case 'jsx':
+      case 'py':
+      case 'go':
+      case 'rs':
+      case 'java':
+      case 'kt':
+      case 'c':
+      case 'cpp':
+      case 'h':
+      case 'sh':
+        return Icons.code_outlined;
+      default:
+        return Icons.insert_drive_file_outlined;
+    }
   }
 }
 
@@ -1246,9 +4229,22 @@ class _CommandBubble extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.82),
         decoration: BoxDecoration(
-          color: err ? const Color(0xFF5A2A2A) : const Color(0xFF3A3A52),
+          // R6:命令气泡浅色档 toolCardBg+warning 边(深色档保留现值 3A3A52/
+          // 0x33FFB74D——token 无对应深色槽位)。
+          color: err
+              ? (Theme.of(context).brightness == Brightness.dark
+                  ? const Color(0xFF5A2A2A)
+                  : PLColors.of(context).danger.withValues(alpha: 0.12))
+              : (Theme.of(context).brightness == Brightness.dark
+                  ? const Color(0xFF3A3A52)
+                  : PLColors.of(context).toolCardBg),
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: const Color(0x33FFB74D), width: 0.8),
+          border: Border.all(
+            color: Theme.of(context).brightness == Brightness.dark
+                ? const Color(0x33FFB74D)
+                : PLColors.of(context).warning.withValues(alpha: 0.33),
+            width: 0.8,
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
@@ -1256,14 +4252,14 @@ class _CommandBubble extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.terminal, size: 14, color: Color(0xFFFFB74D)),
+                Icon(Icons.terminal, size: 14, color: PLColors.of(context).warning),
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
                     '/${item.commandName ?? item.text.replaceFirst('/', '')}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 14, fontFamily: 'monospace', color: Color(0xFFFFD48A)),
+                    style: TextStyle(fontSize: 14, fontFamily: 'monospace', color: PLColors.of(context).gold),
                   ),
                 ),
               ],
@@ -1275,17 +4271,17 @@ class _CommandBubble extends StatelessWidget {
                   item.commandArgs!,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11, color: Colors.white54, fontFamily: 'monospace'),
+                  style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary, fontFamily: 'monospace'),
                 ),
               ),
             const SizedBox(height: 4),
             if (running)
-              const Row(
+              Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  SizedBox(width: 10, height: 10, child: CircularProgressIndicator(strokeWidth: 1.6, color: Colors.white38)),
-                  SizedBox(width: 6),
-                  Text('执行中…', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                  SizedBox(width: 10, height: 10, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textTertiary)),
+                  const SizedBox(width: 6),
+                  Text('执行中…', style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
                 ],
               )
             else if (err)
@@ -1297,14 +4293,14 @@ class _CommandBubble extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(Icons.error_outline, size: 12, color: Color(0xFFFF8A80)),
+                        Icon(Icons.error_outline, size: 12, color: PLColors.of(context).danger),
                         const SizedBox(width: 4),
                         Flexible(
                           child: Text(
                             failedSend ? '失败 · 重发' : (item.commandText ?? '执行失败'),
                             maxLines: 3,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 11, color: Color(0xFFFF8A80)),
+                            style: TextStyle(fontSize: 11, color: PLColors.of(context).danger),
                           ),
                         ),
                       ],
@@ -1314,7 +4310,7 @@ class _CommandBubble extends StatelessWidget {
                     const SizedBox(width: 10),
                     InkWell(
                       onTap: () => work.abandonSend(item),
-                      child: const Text('放弃', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                      child: Text('放弃', style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
                     ),
                   ],
                 ],
@@ -1323,14 +4319,14 @@ class _CommandBubble extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(Icons.check_circle_outline, size: 12, color: Color(0xFF81C784)),
+                  Icon(Icons.check_circle_outline, size: 12, color: PLColors.of(context).success),
                   const SizedBox(width: 4),
                   Flexible(
                     child: Text(
                       (item.commandText != null && item.commandText!.isNotEmpty) ? item.commandText! : '已执行',
                       maxLines: 3,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 11, color: Colors.white54),
+                      style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary),
                     ),
                   ),
                 ],
@@ -1371,7 +4367,7 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制原文'), duration: Duration(seconds: 1)));
               }
             },
-            icon: const Icon(Icons.copy_outlined, size: 14, color: Colors.white24),
+            icon: Icon(Icons.copy_outlined, size: 14, color: PLColors.of(context).textDisabled),
             visualDensity: VisualDensity.compact,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 24),
             padding: EdgeInsets.zero,
@@ -1405,8 +4401,8 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
                       }
                     },
               icon: _forking
-                  ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: Colors.white24))
-                  : const Icon(Icons.call_split, size: 14, color: Colors.white24),
+                  ? SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textDisabled))
+                  : Icon(Icons.call_split, size: 14, color: PLColors.of(context).textDisabled),
               visualDensity: VisualDensity.compact,
               constraints: const BoxConstraints(minWidth: 28, minHeight: 24),
               padding: EdgeInsets.zero,
@@ -1425,20 +4421,20 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
         margin: const EdgeInsets.symmetric(vertical: 3),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.90),
-        decoration: BoxDecoration(color: const Color(0xFF23272E), borderRadius: BorderRadius.circular(14)),
+        decoration: BoxDecoration(color: PLColors.of(context).bubbleBg, borderRadius: BorderRadius.circular(14)),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             SelectionArea(
-              child: _workMarkdown(widget.item.text),
+              child: _workMarkdown(context, widget.item.text),
             ),
             if (widget.item.interrupted)
-              const Padding(
-                padding: EdgeInsets.only(top: 4),
-                child: Text('已中断', style: TextStyle(fontSize: 11, color: Colors.orange)),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('已中断', style: TextStyle(fontSize: 11, color: PLColors.of(context).warning)),
               ),
             if (widget.item.usage != null)
-              Padding(padding: const EdgeInsets.only(top: 4), child: Text('token ${widget.item.usage}', style: const TextStyle(fontSize: 11, color: Colors.white24))),
+              Padding(padding: const EdgeInsets.only(top: 4), child: Text('token ${widget.item.usage}', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled))),
             _actionsRow(),
           ],
         ),
@@ -1450,7 +4446,9 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
 /// 工具调用折叠行: 状态图标 + 可读名 + 参数摘要;点开看完整参数与结果。
 class _ToolRow extends StatefulWidget {
   final WorkItem item;
-  const _ToolRow({required this.item});
+  // R4:锚定开关(C6 纳入对象;本地态展开)
+  final WorkAnchoredToggle? anchoredToggle;
+  const _ToolRow({required this.item, this.anchoredToggle});
 
   @override
   State<_ToolRow> createState() => _ToolRowState();
@@ -1458,6 +4456,18 @@ class _ToolRow extends StatefulWidget {
 
 class _ToolRowState extends State<_ToolRow> {
   bool _open = false;
+
+  void _toggleOpen() {
+    void toggle() => setState(() => _open = !_open);
+    // R4:走通用锚点补偿(头部在视口内保持像素位/下方最小露出/上方贴顶);
+    // onAnchor 为空(直连单测等)退化为裸切换。
+    final anchor = widget.anchoredToggle;
+    if (anchor != null) {
+      anchor(context, toggle);
+    } else {
+      toggle();
+    }
+  }
 
   IconData get _icon {
     final n = widget.item.toolName ?? '';
@@ -1494,34 +4504,37 @@ class _ToolRowState extends State<_ToolRow> {
 
   @override
   Widget build(BuildContext context) {
+    final c = PLColors.of(context);
     final running = widget.item.toolOk == null;
     final ok = widget.item.toolOk == true;
-    final color = running ? const Color(0xFFB0BEC5) : ok ? const Color(0xFF81C784) : const Color(0xFFE57373);
+    // R6:状态色上 token——running 中性灰用 textTertiary(深色档 white54,与原
+    // B0BEC5 蓝灰同明度)、ok=success、fail=danger。
+    final color = running ? c.textTertiary : ok ? c.success : c.danger;
     final args = widget.item.argsText;
     final oneLine = _oneLineSummary;
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 1),
-      decoration: BoxDecoration(color: const Color(0xFF1B1F25), borderRadius: BorderRadius.circular(10)),
+      decoration: BoxDecoration(color: c.toolCardBg, borderRadius: BorderRadius.circular(10)),
       child: Column(
         children: [
           InkWell(
             borderRadius: BorderRadius.circular(10),
-            onTap: () => setState(() => _open = !_open),
+            onTap: _toggleOpen,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
               child: Row(
                 children: [
                   if (running)
-                    const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF90A4AE)))
+                    SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: c.textTertiary))
                   else
                     Icon(ok ? Icons.check_circle : Icons.error_outline, size: 15, color: color),
                   const SizedBox(width: 8),
-                  Icon(_icon, size: 14, color: Colors.white54),
+                  Icon(_icon, size: 14, color: c.textTertiary),
                   const SizedBox(width: 6),
                   Text(widget.item.toolName ?? '', style: TextStyle(fontSize: 13, color: color, fontFamily: 'monospace')),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Text(oneLine, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: Colors.white38, fontFamily: 'monospace')),
+                    child: Text(oneLine, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: c.textTertiary, fontFamily: 'monospace')),
                   ),
                   Text(_stateLabel, style: TextStyle(fontSize: 11, color: color)),
                 ],
@@ -1536,13 +4549,13 @@ class _ToolRowState extends State<_ToolRow> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (args != null && args.isNotEmpty) ...[
-                    const Text('参数', style: TextStyle(fontSize: 11, color: Colors.white38)),
-                    SelectableText(args, style: const TextStyle(fontSize: 12, color: Colors.white70, fontFamily: 'monospace', height: 1.35)),
+                    Text('参数', style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                    SelectableText(args, style: TextStyle(fontSize: 12, color: c.textSecondary, fontFamily: 'monospace', height: 1.35)),
                   ],
                   if (widget.item.resultText != null && widget.item.resultText!.isNotEmpty) ...[
                     const SizedBox(height: 6),
-                    const Text('结果', style: TextStyle(fontSize: 11, color: Colors.white38)),
-                    SelectableText(widget.item.resultText!, style: TextStyle(fontSize: 12, color: ok ? Colors.white70 : const Color(0xFFFF8A80), fontFamily: 'monospace', height: 1.35)),
+                    Text('结果', style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                    SelectableText(widget.item.resultText!, style: TextStyle(fontSize: 12, color: ok ? c.textSecondary : c.danger, fontFamily: 'monospace', height: 1.35)),
                   ],
                 ],
               ),
@@ -1553,17 +4566,22 @@ class _ToolRowState extends State<_ToolRow> {
   }
 }
 
-/// 一整个回合的过程折叠行(桌面端同款):「已完成,用时 X ˅」。默认旧回合折叠、
-/// 最新完成的回合展开(直到下一条输入把它们挤成旧回合);点击切换 store 层的
-/// 展开 override。展开后:中间叙述 + 工具明细行 + 已编辑文件卡片。
+/// 一整个回合的过程折叠行(桌面端同款)。执行中:进行中图标+「执行中…」+
+/// 分类计数,一律折叠——展开看实时明细;完成后:绿勾/红叉/灰停+「已完成,
+/// 用时 X」等,同样默认折叠。两种状态都没有自动展开规则,唯一例外是用户的
+/// 点击 override(存 store,跨 refold 存活)。展开后:中间叙述 + 工具明细行 +
+/// 已编辑文件卡片;最终答案在 turn/end 提升为组外气泡,折叠不吞答案。
 class _TurnGroupRow extends StatelessWidget {
   final WorkTurnGroup group;
   final WorkStore work;
-  const _TurnGroupRow({required this.group, required this.work});
+  // R4:锚定开关(C6 主对象;store 态 setTurnExpanded 链路不动)
+  final WorkAnchoredToggle? anchoredToggle;
+  const _TurnGroupRow({required this.group, required this.work, this.anchoredToggle});
 
-  /// 折叠行主文案(桌面 TurnProcessNodeView 语义):完成/截断带耗时,中止/
-  /// 失败不带。
+  /// 折叠行主文案(桌面 TurnProcessNodeView 语义):执行中不带耗时,完成/
+  /// 截断带耗时,中止/失败不带。
   String get _headline {
+    if (group.endReason == null) return '执行中…'; // open group: still running
     switch (group.endReason) {
       case 'aborted':
       case 'interrupted':
@@ -1602,32 +4620,64 @@ class _TurnGroupRow extends StatelessWidget {
     return parts.join('、') + (order.length > 3 ? '…等' : '');
   }
 
+  /// 需求3:纯思考反馈——open 组折叠头的思考提示行。live 思维链流入优先
+  /// (「思考中」,此刻 reasoningRows 可能还没落 durable 行);否则已有段数时
+  /// 显示「思考 N 段」。closed 组不提示(turn/end 后摘要行/答案已承载)。
+  /// 刷新时机:streamingReasoning 空↔非空翻转由 _ChatViewState 的翻转监听
+  /// setState 驱动整列表重建;reasoningRows 变化随 _refold → items 重发布。
+  String? get _thinkingHint {
+    if (!group.open) return null;
+    if (work.streamingReasoning.value.isNotEmpty) return '思考中';
+    final n = group.reasoningRows.length;
+    return n > 0 ? '思考 $n 段' : null;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final c = PLColors.of(context);
     final reason = group.endReason;
+    final running = reason == null; // open group: still executing
     final failed = reason == 'error' || reason == 'max-tokens';
     final stopped = reason == 'aborted' || reason == 'interrupted';
-    final stateColor = failed ? const Color(0xFFE57373) : stopped ? const Color(0xFFB0BEC5) : const Color(0xFF81C784);
-    final stateIcon = failed
-        ? Icons.error_outline
-        : stopped
-            ? Icons.stop_circle_outlined
-            : Icons.check_circle;
+    // running falls through to a neutral color — the old logic let an open
+    // group land in the green "done" check_circle branch
+    // R6:状态色上 token(running/stopped 中性=textTertiary、failed=danger、
+    // done=success)。
+    final stateColor = running
+        ? c.textTertiary
+        : failed ? c.danger : stopped ? c.textTertiary : c.success;
+    final stateIcon = running
+        ? Icons.autorenew
+        : failed
+            ? Icons.error_outline
+            : stopped
+                ? Icons.stop_circle_outlined
+                : Icons.check_circle;
     final expanded = work.isGroupExpanded(group);
     final summary = _categorySummary;
     final latest = work.latestClosedGroupKey() == group.key || group.open;
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 2),
       decoration: BoxDecoration(
-        color: const Color(0xFF1B1F25),
+        color: c.toolCardBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: latest ? Colors.white24 : Colors.white10),
+        border: Border.all(color: latest ? c.divider : c.divider.withValues(alpha: 0.45)),
       ),
       child: Column(
         children: [
           InkWell(
             borderRadius: BorderRadius.circular(10),
-            onTap: () => work.setTurnExpanded(group.key, !expanded),
+            onTap: () {
+              // R4:锚定展开/收起——测头部视觉 dy → 切换 → postFrame 三分支
+              // 补偿(store 的 setTurnExpanded→_publishItems 链路零改动)。
+              void toggle() => work.setTurnExpanded(group.key, !expanded);
+              final anchor = anchoredToggle;
+              if (anchor != null) {
+                anchor(context, toggle);
+              } else {
+                toggle();
+              }
+            },
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               child: Row(
@@ -1638,11 +4688,18 @@ class _TurnGroupRow extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(_headline, style: const TextStyle(fontSize: 13, color: Colors.white70)),
+                        Text(_headline, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+                        // 需求3:纯思考反馈(改动点 11)——open 组折叠头提示,
+                        // 纯思考阶段正文缺席时这里是唯一反馈位。
+                        if (_thinkingHint != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: Text(_thinkingHint!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                          ),
                         if (summary != null)
                           Padding(
                             padding: const EdgeInsets.only(top: 1),
-                            child: Text(summary, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white30)),
+                            child: Text(summary, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: c.textTertiary)),
                           ),
                       ],
                     ),
@@ -1651,17 +4708,17 @@ class _TurnGroupRow extends StatelessWidget {
                     Container(
                       margin: const EdgeInsets.only(left: 6),
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(color: const Color(0x1F7FB8E6), borderRadius: BorderRadius.circular(8)),
+                      decoration: BoxDecoration(color: c.accent.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(8)),
                       child: Text(
                         '改 ${group.fileEdits.length} 文件',
-                        style: const TextStyle(fontSize: 10, color: Color(0xFFA5CCEE)),
+                        style: TextStyle(fontSize: 10, color: c.accent),
                       ),
                     ),
                   const SizedBox(width: 4),
                   AnimatedRotation(
                     turns: expanded ? 0.5 : 0,
                     duration: const Duration(milliseconds: 150),
-                    child: const Icon(Icons.keyboard_arrow_down, size: 18, color: Colors.white38),
+                    child: Icon(Icons.keyboard_arrow_down, size: 18, color: c.textTertiary),
                   ),
                 ],
               ),
@@ -1671,8 +4728,39 @@ class _TurnGroupRow extends StatelessWidget {
             if (group.fileEdits.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
-                child: _FileEditsCard(group: group, work: work),
+                child: _FileEditsCard(group: group, work: work, anchoredToggle: anchoredToggle),
               ),
+            // 需求3:「思考 N 段」小节——reasoningRows 逐条纯文本(思维链不是
+            // markdown),12px textSecondary 与 notes(textTertiary)区分;每段
+            // maxLines:6 防超长思维链把列表卡死。组的 ValueKey('turnwrap-*')
+            // 不变,展开区结构变化不影响跨 refold 稳定。
+            if (group.reasoningRows.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '思考 ${group.reasoningRows.length} 段',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: c.textTertiary),
+                  ),
+                ),
+              ),
+              for (final r in group.reasoningRows)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      r.text,
+                      maxLines: 6,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
+                    ),
+                  ),
+                ),
+            ],
             for (final n in group.notes)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
@@ -1682,14 +4770,29 @@ class _TurnGroupRow extends StatelessWidget {
                     n.text,
                     maxLines: 6,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, height: 1.4, color: Colors.white38),
+                    style: TextStyle(fontSize: 12, height: 1.4, color: c.textTertiary),
+                  ),
+                ),
+              ),
+            // 需求3:「工具调用 N 次」小节标签——仅 toolRows 非空,与
+            // workTurnGroupExpandHeight 的公式分支一致。
+            if (group.toolRows.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '工具调用 ${group.toolRows.length} 次',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: c.textTertiary),
                   ),
                 ),
               ),
             Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
               child: Column(
-                children: [for (final t in group.toolRows) _ToolRow(item: t)],
+                children: [for (final t in group.toolRows) _ToolRow(item: t, anchoredToggle: anchoredToggle)],
               ),
             ),
           ],
@@ -1705,7 +4808,10 @@ class _TurnGroupRow extends StatelessWidget {
 class _FileEditsCard extends StatefulWidget {
   final WorkTurnGroup group;
   final WorkStore work;
-  const _FileEditsCard({required this.group, required this.work});
+  // R4:锚定开关(C6 纳入对象;本地态二级展开)。锚定对象是"全部 N 个文件"
+  // 按钮自身(展开增高发生在按钮上方),用按钮级 Builder context 测量。
+  final WorkAnchoredToggle? anchoredToggle;
+  const _FileEditsCard({required this.group, required this.work, this.anchoredToggle});
 
   @override
   State<_FileEditsCard> createState() => _FileEditsCardState();
@@ -1715,6 +4821,13 @@ class _FileEditsCardState extends State<_FileEditsCard> {
   bool _allOpen = false;
   bool _kickedFetch = false;
   static const _collapsedRows = 4;
+
+  /// R4/fold(复核修正):二级按钮的锚点 context 必须跨 toggle 重建存活——按钮
+  /// 上方的文件行数从 4 变 6(children 位置漂移),无 key 的 Builder 元素会被
+  /// 就地重建,捕获的 headContext 立刻 unmounted → 折叠 postFrame 校正整段
+  /// 放弃(实测:预跳生效但实测 ΔH 从不入缓存,估计有误差时无二次校正)。
+  /// GlobalKey 让元素跨重建移动而非重建(mounted 保持 true)。
+  final GlobalKey _toggleButtonKey = GlobalKey();
 
   Map<String, dynamic>? get _summary {
     final seq = widget.group.changesSeq;
@@ -1753,26 +4866,27 @@ class _FileEditsCardState extends State<_FileEditsCard> {
       }
     }
     final shown = _allOpen ? files : files.take(_collapsedRows);
+    final c = PLColors.of(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF20252D),
+        color: c.fileCardBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: c.divider.withValues(alpha: 0.45)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Icon(Icons.edit_note, size: 14, color: Color(0xFFA5CCEE)),
+              Icon(Icons.edit_note, size: 14, color: c.accent),
               const SizedBox(width: 6),
-              Text('已编辑 ${files.length} 个文件', style: const TextStyle(fontSize: 12, color: Colors.white70)),
+              Text('已编辑 ${files.length} 个文件', style: TextStyle(fontSize: 12, color: c.textSecondary)),
               const SizedBox(width: 8),
               if (totalAdded != null || totalDeleted != null) ...[
-                Text('+${totalAdded ?? 0}', style: const TextStyle(fontSize: 11, color: Color(0xFF81C784), fontFamily: 'monospace')),
+                Text('+${totalAdded ?? 0}', style: TextStyle(fontSize: 11, color: c.success, fontFamily: 'monospace')),
                 const SizedBox(width: 6),
-                Text('-${totalDeleted ?? 0}', style: const TextStyle(fontSize: 11, color: Color(0xFFE57373), fontFamily: 'monospace')),
+                Text('-${totalDeleted ?? 0}', style: TextStyle(fontSize: 11, color: c.danger, fontFamily: 'monospace')),
               ],
             ],
           ),
@@ -1788,7 +4902,7 @@ class _FileEditsCardState extends State<_FileEditsCard> {
                       f.display,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: Colors.white60, fontFamily: 'monospace'),
+                      style: TextStyle(fontSize: 12, color: c.textSecondary, fontFamily: 'monospace'),
                     ),
                   ),
                   _fileDelta(byPath[f.path]),
@@ -1796,19 +4910,32 @@ class _FileEditsCardState extends State<_FileEditsCard> {
               ),
             ),
           if (files.length > _collapsedRows)
-            InkWell(
-              onTap: () => setState(() => _allOpen = !_allOpen),
-              child: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _allOpen ? '收起' : '全部 ${files.length} 个文件',
-                      style: const TextStyle(fontSize: 11, color: Color(0xFFA5CCEE)),
-                    ),
-                    Icon(_allOpen ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down, size: 14, color: const Color(0xFFA5CCEE)),
-                  ],
+            Builder(
+              // 稳定 key:文件行 4↔6 变化时元素被移动而非重建,锚点 context 不失效
+              key: _toggleButtonKey,
+              builder: (btnCtx) => InkWell(
+                onTap: () {
+                  // R4:锚定按钮自身(展开行插在按钮上方,按钮会被下推)
+                  void toggle() => setState(() => _allOpen = !_allOpen);
+                  final anchor = widget.anchoredToggle;
+                  if (anchor != null) {
+                    anchor(btnCtx, toggle);
+                  } else {
+                    toggle();
+                  }
+                },
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _allOpen ? '收起' : '全部 ${files.length} 个文件',
+                        style: TextStyle(fontSize: 11, color: PLColors.of(btnCtx).accent),
+                      ),
+                      Icon(_allOpen ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down, size: 14, color: PLColors.of(btnCtx).accent),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1822,53 +4949,143 @@ class _FileEditsCardState extends State<_FileEditsCard> {
     final a = f['added'];
     final d = f['deleted'];
     if (a is! num && d is! num) return const SizedBox.shrink();
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text('+${a is num ? a.toInt() : 0}', style: const TextStyle(fontSize: 11, color: Color(0xFF81C784), fontFamily: 'monospace')),
-        const SizedBox(width: 4),
-        Text('-${d is num ? d.toInt() : 0}', style: const TextStyle(fontSize: 11, color: Color(0xFFE57373), fontFamily: 'monospace')),
-      ],
-    );
+    return Builder(builder: (context) {
+      final c = PLColors.of(context);
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('+${a is num ? a.toInt() : 0}', style: TextStyle(fontSize: 11, color: c.success, fontFamily: 'monospace')),
+          const SizedBox(width: 4),
+          Text('-${d is num ? d.toInt() : 0}', style: TextStyle(fontSize: 11, color: c.danger, fontFamily: 'monospace')),
+        ],
+      );
+    });
   }
 }
 
+/// stream P1/P2:流式行——正文改行内 VLB(跟随态)或常量快照(冻结态)渲染。
+/// 冻结期不订阅任何 live notifier:50ms flush 既不重建整列表,也不改变本行
+/// 高度(高度稳定 = 视口零写入的前提)。快照由 _ChatViewState 持有并经构造
+/// 传入——行持 GlobalKey 且滚出 cacheExtent 会被回收(F2),快照放行内会在
+/// 再物化首帧渲染 live 文本 → 整行高跳变。
+/// 需求3:思维链分区(_ReasoningSection「思考中」占位白块)已整条拔除——
+/// 纯思考阶段本行根本不出现(total 公式只看正文),思考流出口在折叠头提示
+/// 与折叠组展开区「思考 N 段」小节。
 class _StreamingRow extends StatelessWidget {
-  final String text;
-  const _StreamingRow({required this.text});
+  final ValueListenable<String> text;
+  final String frozenText;
+  /// stream:跟随开关(false = 冻结,只渲染快照)。
+  final ValueListenable<bool> following;
+  const _StreamingRow({
+    super.key,
+    required this.text,
+    required this.frozenText,
+    required this.following,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.90),
-        decoration: BoxDecoration(color: const Color(0xFF23272E), borderRadius: BorderRadius.circular(14)),        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SelectionArea(
-              child: _workMarkdown(text),
-            ),
-            const SizedBox(height: 2),
-            const _Cursor(),
-          ],
+    return ValueListenableBuilder<bool>(
+      valueListenable: following,
+      builder: (context, follow, _) => Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.90),
+          decoration: BoxDecoration(color: PLColors.of(context).bubbleBg, borderRadius: BorderRadius.circular(14)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (follow)
+                _LiveStreamingBody(text: text)
+              else ...[
+                // 冻结分支:常量快照,结构/间距与跟随分支逐项对齐(高度不变)
+                if (frozenText.isNotEmpty) ...[
+                  SelectionArea(
+                    child: _workMarkdown(context, frozenText),
+                  ),
+                  const SizedBox(height: 2),
+                ],
+                // 光标保留同高占位(静态半透明,不再闪) —— 移除会少 16px,
+                // 冻结瞬间即整行高跳变。
+                const _Cursor(frozen: true),
+              ],
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
+/// stream:跟随态的流式行内部——正文行内 VLB,只重建本行内部。
+/// 需求3:思维链分区删除;正文空时本行不渲染(total 公式只看正文),不会
+/// 出现「只有光标」的空行。
+class _LiveStreamingBody extends StatelessWidget {
+  final ValueListenable<String> text;
+  const _LiveStreamingBody({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<String>(
+      valueListenable: text,
+      builder: (context, t, _) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 正文段(G1 分道后 streamingText 只含正文,不再混思维链)
+          if (t.isNotEmpty) ...[
+            SelectionArea(
+              child: _workMarkdown(context, t),
+            ),
+            const SizedBox(height: 2),
+          ],
+          const _Cursor(),
+        ],
+      ),
+    );
+  }
+}
+
 class _Cursor extends StatefulWidget {
-  const _Cursor();
+  const _Cursor({this.frozen = false});
+
+  /// stream:冻结态光标——同尺寸静态半透明占位(不跑动画,高度与跟随态一致)。
+  final bool frozen;
 
   @override
   State<_Cursor> createState() => _CursorState();
 }
 
 class _CursorState extends State<_Cursor> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 600))..repeat(reverse: true);
+  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 600));
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // initState 阶段禁 dependOnInheritedWidget;didChangeDependencies 保证
+    // 首帧必调一次,读 MediaQuery 只在这里做。
+    _applyAnimation();
+  }
+
+  @override
+  void didUpdateWidget(_Cursor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.frozen != widget.frozen) _applyAnimation();
+  }
+
+  // 无障碍"减少动态效果"(disableAnimations) → 光标常显不闪;同时是 widget
+  // 测试的降速口(flutter_test 里无限 repeat 动画会让 pumpAndSettle 永不
+  // 收敛,流式补偿用例需依赖 settle 等布局稳定)。冻结态同款常显(静态)。
+  void _applyAnimation() {
+    final enabled = MediaQuery.maybeDisableAnimationsOf(context) != true && !widget.frozen;
+    if (enabled) {
+      if (!_c.isAnimating) _c.repeat(reverse: true);
+    } else {
+      if (_c.isAnimating) _c.stop();
+      _c.value = 1.0; // 常显
+    }
+  }
 
   @override
   void dispose() {
@@ -1878,9 +5095,12 @@ class _CursorState extends State<_Cursor> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
+    final opacity = widget.frozen
+        ? const AlwaysStoppedAnimation<double>(0.35) // stream:冻结 = 半透明静态占位
+        : Tween(begin: 0.1, end: 1.0).animate(_c);
     return FadeTransition(
-      opacity: Tween(begin: 0.1, end: 1.0).animate(_c),
-      child: Container(width: 7, height: 16, margin: const EdgeInsets.only(left: 2), color: const Color(0xFF7CB0D8)),
+      opacity: opacity,
+      child: Container(width: 7, height: 16, margin: const EdgeInsets.only(left: 2), color: PLColors.of(context).accent),
     );
   }
 }
@@ -1896,8 +5116,11 @@ class _ApprovalBar extends StatelessWidget {
     return ValueListenableBuilder<List<WorkInteraction>>(
       valueListenable: work.pendingRequests,
       builder: (context, cards, _) {
-        // interactive cards with real payloads first; the old kind-only
-        // mirror is the fallback for hosts without the phase-2 answerer
+        // 需求4改动4渲染顺序:真卡片(pendingRequests,可操作) → 只读镜像
+        // (informationalPending,answerable:false / 无真 payload 的条目) →
+        // 空则不渲染。informationalPending 是 approvals × pendingRequests
+        // 的派生(work_store._rederiveInformational):cards 为空时 approvals
+        // 非空 ⟺ informationalPending 非空,旧 kind-only 黄条不再单独走。
         if (cards.isNotEmpty) {
           // 结构性防溢出:外层 Flexible(loose) 给了有界高度,这里整体滚动,
           // 卡再多/键盘再高也只会滚,绝不撑爆 Column。
@@ -1908,33 +5131,12 @@ class _ApprovalBar extends StatelessWidget {
           );
         }
         return ValueListenableBuilder<List<WorkApproval>>(
-          valueListenable: work.approvals,
-          builder: (context, pending, _) {
-            if (pending.isEmpty) return const SizedBox.shrink();
-            final first = pending.first;
-            return Container(
-              width: double.infinity,
-              margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              decoration: BoxDecoration(
-                color: const Color(0xFF4A3A1E),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFF8A6D3B)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.shield_outlined, size: 16, color: Color(0xFFFFD54F)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '等待确认: ${first.toolName ?? first.reason ?? "工具调用"} (请在电脑上处理)',
-                      style: const TextStyle(fontSize: 13, color: Color(0xFFFFD54F)),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (pending.length > 1) Text('+${pending.length - 1}', style: const TextStyle(fontSize: 12, color: Color(0xFFFFD54F))),
-                ],
+          valueListenable: work.informationalPending,
+          builder: (context, readonly, _) {
+            if (readonly.isEmpty) return const SizedBox.shrink();
+            return SingleChildScrollView(
+              child: Column(
+                children: [for (final a in readonly) _ReadonlyInteractionCard(card: a, work: work)],
               ),
             );
           },
@@ -1944,10 +5146,144 @@ class _ApprovalBar extends StatelessWidget {
   }
 }
 
+/// 需求4:只读镜像卡 —— 手机腿已超时(answerable:false,终态文案)或没有
+/// 真 payload 卡(「正在同步待办详情…」,pending_interactions_req 12 秒超时
+/// 后切「插件可能版本过旧」文案)。显示 kind/toolName/displayReason/
+/// questionCount;本机不可代答,只有刷新按钮(触发一次 pending_interactions_req)。
+class _ReadonlyInteractionCard extends StatefulWidget {
+  final WorkApproval card;
+  final WorkStore work;
+  const _ReadonlyInteractionCard({required this.card, required this.work});
+
+  @override
+  State<_ReadonlyInteractionCard> createState() => _ReadonlyInteractionCardState();
+}
+
+class _ReadonlyInteractionCardState extends State<_ReadonlyInteractionCard> {
+  bool _refreshing = false;
+  /// answerable 未知时:pending_interactions_req 超时(旧 host 不回 ack)→
+  /// 切「未能获取待办内容…」终态文案。
+  bool _fetchTimedOut = false;
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    final ok = await widget.work.requestPendingInteractions();
+    if (mounted) {
+      setState(() {
+        _refreshing = false;
+        // 超时 → 终态文案;成功时 host 会重推富化 approval_state(重建本卡
+        // 或升格真卡片),本卡随 notifier 更新,无需就地改文案
+        if (!ok) _fetchTimedOut = true;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.card;
+    // 三分状态:answerable==false = 手机腿超时(终态文案);answerable 未知
+    // 且未拉取超时 = 同步中;pending_interactions_req 12 秒无 ack = 插件过旧。
+    final timedOut = c.answerable == false;
+    final kind = c.kind;
+    final isQuestion = kind == 'question';
+    final String fallbackTitle;
+    if (isQuestion) {
+      fallbackTitle = '模型请求你的输入';
+    } else if (kind == null) {
+      fallbackTitle = '待办详情同步中';
+    } else {
+      fallbackTitle = '工具 ${c.toolName ?? ""} 请求越权执行';
+    }
+    final title = c.displayReason ?? c.reason ?? fallbackTitle;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+      decoration: BoxDecoration(
+        color: const Color(0xFF332B18),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF8A6D3B)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 状态条:kind 徽标 + toolName chip + 刷新
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
+            child: Row(
+              children: [
+                const Icon(Icons.shield_outlined, size: 15, color: Color(0xFFFFD54F)),
+                const SizedBox(width: 7),
+                Text(
+                  isQuestion ? '模型提问' : kind == null ? '待办' : '等待审批',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFFFD54F)),
+                ),
+                const Spacer(),
+                if (c.toolName != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(color: const Color(0x29FFD54F), borderRadius: BorderRadius.circular(8)),
+                    child: Text(c.toolName!, style: const TextStyle(fontSize: 11, color: Color(0xFFFFD54F), fontFamily: 'monospace')),
+                  ),
+                SizedBox(
+                  width: 30,
+                  height: 30,
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    iconSize: 16,
+                    tooltip: '刷新待办',
+                    onPressed: _refreshing ? null : _refresh,
+                    icon: _refreshing
+                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFFD54F)))
+                        : const Icon(Icons.refresh, color: Color(0xFFFFD54F)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
+            child: Text(title, style: const TextStyle(fontSize: 13, color: Colors.white70)),
+          ),
+          // 需求4改动4三分文案:answerable==false → 终态;未知 → 同步中,
+          // pending_interactions_req 超时后切「插件可能版本过旧」
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    timedOut
+                        ? '电脑端正在等待你处理这条提问/审批（手机端已超过可接管时限）'
+                        : _fetchTimedOut
+                            ? '未能获取待办内容，电脑端插件可能版本过旧——可到电脑端处理或更新插件'
+                            : '正在同步待办详情…',
+                    style: TextStyle(fontSize: 12, color: timedOut ? const Color(0xFFFFD54F) : Colors.white38),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // questionCount 需求4改动4:只读镜像标注问题数(host 富化字段)
+          if (isQuestion && (c.questionCount ?? 0) > 0)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Text('共 ${c.questionCount} 个问题', style: const TextStyle(fontSize: 11.5, color: Colors.white38)),
+            ),
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
+  }
+}
+
 /// 可操作的审批/提问卡（桌面 dsh-client-ui-approval 同款语义）：黄色警示条 +
 /// 标题 + 主体。审批卡=「拒绝 / 允许一次」两个按钮；提问卡=每个问题的选项列表
 /// （单选/多选）+ 可选自定义输入 + 提交。先答先生效：另一端答了本卡被
 /// approval_resolved 撤掉；本端发送后按钮置灰等 resolved。
+/// 需求4改动5:answerable==false(手机腿超时,真卡就地降级)为只读态 —— 隐藏
+/// 操作按钮,状态条改「等待电脑端处理，本机不可代答」+刷新。
 class _InteractionCard extends StatefulWidget {
   final WorkInteraction card;
   final WorkStore work;
@@ -1963,6 +5299,15 @@ class _InteractionCardState extends State<_InteractionCard> {
   final Map<String, TextEditingController> _custom = {};
   bool _sending = false;
   String? _error;
+  /// 只读态刷新按钮的防抖标志(触发一次 pending_interactions_req)
+  bool _refreshing = false;
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    await widget.work.requestPendingInteractions();
+    if (mounted) setState(() => _refreshing = false);
+  }
 
   @override
   void dispose() {
@@ -1980,13 +5325,21 @@ class _InteractionCardState extends State<_InteractionCard> {
       _sending = true;
       _error = null;
     });
-    final err = await widget.work.answerApproval(widget.card, allow);
-    if (mounted) {
-      setState(() {
-        _sending = false;
-        _error = err;
-      });
+    final outcome = await widget.work.answerApproval(widget.card, allow);
+    if (!mounted) return;
+    // 需求4改动7:gone = host 报「该请求已结束(可能在电脑端已处理)」,卡已
+    // 从 pendingRequests 移除(store 侧 _answerFailureOutcome),本卡即将随
+    // notifier 消失 —— snackbar 提示后不再 setState(避免操作已卸载的卡)。
+    if (outcome.gone) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该请求已在电脑端处理完成')),
+      );
+      return;
     }
+    setState(() {
+      _sending = false;
+      _error = outcome.error;
+    });
   }
 
   Future<void> _sendAnswers() async {
@@ -2009,13 +5362,19 @@ class _InteractionCardState extends State<_InteractionCard> {
       _sending = true;
       _error = null;
     });
-    final err = await widget.work.answerQuestion(widget.card, answers);
-    if (mounted) {
-      setState(() {
-        _sending = false;
-        _error = err;
-      });
+    final outcome = await widget.work.answerQuestion(widget.card, answers);
+    if (!mounted) return;
+    // 需求4改动7:gone 语义同 _sendApproval(snackbar 提示,卡随 notifier 消失)
+    if (outcome.gone) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该请求已在电脑端处理完成')),
+      );
+      return;
     }
+    setState(() {
+      _sending = false;
+      _error = outcome.error;
+    });
   }
 
   String get _title {
@@ -2028,6 +5387,8 @@ class _InteractionCardState extends State<_InteractionCard> {
   Widget build(BuildContext context) {
     final c = widget.card;
     final answered = c.answered;
+    // 需求4改动5:answerable==false = 手机腿已超时,真卡降级只读态
+    final readonly = c.answerable == false;
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
@@ -2044,10 +5405,14 @@ class _InteractionCardState extends State<_InteractionCard> {
             padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
             child: Row(
               children: [
-                Icon(answered ? Icons.hourglass_bottom : Icons.shield_outlined, size: 15, color: const Color(0xFFFFD54F)),
+                Icon(readonly || answered ? Icons.hourglass_bottom : Icons.shield_outlined, size: 15, color: const Color(0xFFFFD54F)),
                 const SizedBox(width: 7),
                 Text(
-                  answered ? '已在本机处理，等待电脑确认…' : (c.kind == 'question' ? '模型提问' : '等待审批'),
+                  readonly
+                      ? '等待电脑端处理，本机不可代答'
+                      : answered
+                          ? '已在本机处理，等待电脑确认…'
+                          : (c.kind == 'question' ? '模型提问' : '等待审批'),
                   style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFFFD54F)),
                 ),
                 const Spacer(),
@@ -2057,6 +5422,22 @@ class _InteractionCardState extends State<_InteractionCard> {
                     decoration: BoxDecoration(color: const Color(0x29FFD54F), borderRadius: BorderRadius.circular(8)),
                     child: Text(c.toolName!, style: const TextStyle(fontSize: 11, color: Color(0xFFFFD54F), fontFamily: 'monospace')),
                   ),
+                // 只读态刷新:拉一次最新待办状态(host settle 后 approval_state
+                // 的 interactionIds 对账会把本卡撤掉)
+                if (readonly)
+                  SizedBox(
+                    width: 30,
+                    height: 30,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      iconSize: 16,
+                      tooltip: '刷新待办',
+                      onPressed: _refreshing ? null : _refresh,
+                      icon: _refreshing
+                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFFD54F)))
+                          : const Icon(Icons.refresh, color: Color(0xFFFFD54F)),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -2065,63 +5446,68 @@ class _InteractionCardState extends State<_InteractionCard> {
             child: Text(_title, style: const TextStyle(fontSize: 13, color: Colors.white70)),
           ),
           if (c.kind == 'approval') ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: answered || _sending ? null : () => _sendApproval(false),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFFE57373),
-                        side: const BorderSide(color: Color(0xFF8A5A5A)),
-                        minimumSize: const Size(0, 38),
+            // 只读态:隐藏「拒绝/允许一次」(需求4改动5)
+            if (!readonly)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: answered || _sending ? null : () => _sendApproval(false),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFE57373),
+                          side: const BorderSide(color: Color(0xFF8A5A5A)),
+                          minimumSize: const Size(0, 38),
+                        ),
+                        child: Text(answered ? '已发送' : '拒绝', style: const TextStyle(fontSize: 13)),
                       ),
-                      child: Text(answered ? '已发送' : '拒绝', style: const TextStyle(fontSize: 13)),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: answered || _sending ? null : () => _sendApproval(true),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFF4E7FA8),
-                        minimumSize: const Size(0, 38),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: answered || _sending ? null : () => _sendApproval(true),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFF4E7FA8),
+                          minimumSize: const Size(0, 38),
+                        ),
+                        child: _sending
+                            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70))
+                            : const Text('允许一次', style: TextStyle(fontSize: 13)),
                       ),
-                      child: _sending
-                          ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70))
-                          : const Text('允许一次', style: TextStyle(fontSize: 13)),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
           ] else ...[
             // 高度兜底在 _ApprovalBar 外层(Flexible+滚动):这里不再自行设限
             // ——按屏高/viewInsets 算约束在 Scaffold body 内都拿不到真值。
+            // 只读态问题列表保留展示详情,但选项禁点(answered || readonly)。
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [for (final q in c.questions) _questionBlock(q, answered)],
+                children: [for (final q in c.questions) _questionBlock(q, answered || readonly)],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: answered || _sending ? null : _sendAnswers,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFF4E7FA8),
-                    minimumSize: const Size(0, 38),
+            // 只读态:隐藏「提交回答」(需求4改动5)
+            if (!readonly)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: answered || _sending ? null : _sendAnswers,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF4E7FA8),
+                      minimumSize: const Size(0, 38),
+                    ),
+                    child: _sending
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70))
+                        : Text(answered ? '已提交' : '提交回答', style: const TextStyle(fontSize: 13)),
                   ),
-                  child: _sending
-                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70))
-                      : Text(answered ? '已提交' : '提交回答', style: const TextStyle(fontSize: 13)),
                 ),
               ),
-            ),
           ],
           if (_error != null)
             Padding(
@@ -2244,15 +5630,16 @@ class _InlineStatusStrip extends StatelessWidget {
         builder: (context, archived, _) => ValueListenableBuilder<String?>(
           valueListenable: work.lastTurnEnd,
           builder: (context, reason, _) {
+            final c = PLColors.of(context);
             final rows = <Widget>[];
             if (down) {
-              rows.add(const Padding(
-                padding: EdgeInsets.symmetric(vertical: 5, horizontal: 14),
+              rows.add(Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 14),
                 child: Row(
                   children: [
-                    Icon(Icons.wifi_off, size: 13, color: Color(0xFFE57373)),
-                    SizedBox(width: 6),
-                    Expanded(child: Text('与电脑的连接已断开，正在等待恢复…', style: TextStyle(fontSize: 11, color: Color(0xFFE57373)))),
+                    Icon(Icons.wifi_off, size: 13, color: c.danger),
+                    const SizedBox(width: 6),
+                    Expanded(child: Text('与电脑的连接已断开，正在等待恢复…', style: TextStyle(fontSize: 11, color: c.danger))),
                   ],
                 ),
               ));
@@ -2262,13 +5649,13 @@ class _InlineStatusStrip extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 14),
                 child: Row(
                   children: [
-                    const Icon(Icons.archive_outlined, size: 13, color: Color(0xFFFFB74D)),
+                    Icon(Icons.archive_outlined, size: 13, color: c.warning),
                     const SizedBox(width: 6),
-                    Expanded(child: Text(archived, style: const TextStyle(fontSize: 11, color: Color(0xFFFFB74D)))),
+                    Expanded(child: Text(archived, style: TextStyle(fontSize: 11, color: c.warning))),
                     TextButton(
                       onPressed: work.leaveSession,
                       style: TextButton.styleFrom(minimumSize: const Size(0, 26), padding: const EdgeInsets.symmetric(horizontal: 8)),
-                      child: const Text('返回列表', style: TextStyle(fontSize: 11, color: Colors.white38)),
+                      child: Text('返回列表', style: TextStyle(fontSize: 11, color: c.textTertiary)),
                     ),
                   ],
                 ),
@@ -2280,9 +5667,9 @@ class _InlineStatusStrip extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 14),
                 child: Row(
                   children: [
-                    const Icon(Icons.info_outline, size: 13, color: Color(0xFFFFB74D)),
+                    Icon(Icons.info_outline, size: 13, color: c.warning),
                     const SizedBox(width: 6),
-                    Expanded(child: Text(_turnEndLabel(reason), style: const TextStyle(fontSize: 11, color: Color(0xFFFFB74D)))),
+                    Expanded(child: Text(_turnEndLabel(reason), style: TextStyle(fontSize: 11, color: c.warning))),
                   ],
                 ),
               ));
@@ -2317,11 +5704,24 @@ class _Composer extends StatelessWidget {
   final WorkStore work;
   final TextEditingController controller;
   final FocusNode focus;
+  /// chip 条已移到输入框外（`_ComposerTokenBar`），这里只关心「有没有」
+  /// —— 决定提示语与发送按钮可用性。
+  final bool hasTokens;
+  /// Any draft attachment (images or files) — drives the "+" accent color and
+  /// keeps the send button in send mode.
+  final bool hasAttachments;
   final VoidCallback onSend;
-  final List<WorkSendAttachment> attachments;
   final VoidCallback onAttach;
 
-  const _Composer({required this.work, required this.controller, required this.focus, required this.onSend, required this.attachments, required this.onAttach});
+  const _Composer({
+    required this.work,
+    required this.controller,
+    required this.focus,
+    required this.hasTokens,
+    this.hasAttachments = false,
+    required this.onSend,
+    required this.onAttach,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -2336,35 +5736,48 @@ class _Composer extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                // attachment source picker: 相册 or the linked viewfinder shot
+                // 1.2.0:「+」入口 = 添加文件 / 添加图片(图片再分相册/取景)。
+                // 图标常驻 + 号:草稿态由下方缩略图条表达,入口本身不承担状态。
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: IconButton(
                     icon: Icon(
-                      attachments.isEmpty ? Icons.image_outlined : Icons.image,
+                      Icons.add_circle_outline,
                       size: 24,
-                      color: attachments.isEmpty ? Colors.white38 : const Color(0xFFFFB74D),
+                      color: hasAttachments ? PLColors.of(context).warning : PLColors.of(context).textTertiary,
                     ),
-                    tooltip: '添加图片',
+                    tooltip: '添加附件',
                     onPressed: onAttach,
                   ),
                 ),
                 const SizedBox(width: 2),
                 Expanded(
-                  child: TextField(
-                    controller: controller,
-                    focusNode: focus,
-                    minLines: 1,
-                    maxLines: 5,
-                    style: const TextStyle(fontSize: 15),
-                    textInputAction: TextInputAction.newline,
-                    decoration: InputDecoration(
-                      hintText: busy ? '模型运行中——发送将排队' : '输入消息… (/ 命令 · @ 引用)',
-                      hintStyle: const TextStyle(fontSize: 13, color: Colors.white24),
-                      filled: true,
-                      fillColor: const Color(0xFF1E2228),
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(22), borderSide: BorderSide.none),
+                  // 1.2.1:输入框 = 一个圆角胶囊壳，只装纯文本正文。命令/引用
+                  // chip 不在壳内（见 `_ComposerTokenBar`）——早先把 chip 排进
+                  // 同一行，选中一个命令后正文只剩右侧窄窄一列，真机排版不可
+                  // 用；移出后正文独占整行，chip 仍然只能整块删、命令永远在前。
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: PLColors.of(context).containerBg,
+                      borderRadius: BorderRadius.circular(22),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: TextField(
+                      controller: controller,
+                      focusNode: focus,
+                      minLines: 1,
+                      maxLines: 5,
+                      style: const TextStyle(fontSize: 15),
+                      textInputAction: TextInputAction.newline,
+                      decoration: InputDecoration(
+                        hintText: hasTokens
+                            ? '补充说明（可留空）'
+                            : (busy ? '模型运行中——发送将排队' : '输入消息… (/ 命令 · @ 引用)'),
+                        hintStyle: TextStyle(fontSize: 13, color: PLColors.of(context).textDisabled),
+                        isDense: true,
+                        border: InputBorder.none,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 11),
+                      ),
                     ),
                   ),
                 ),
@@ -2375,7 +5788,7 @@ class _Composer extends StatelessWidget {
                 ValueListenableBuilder<TextEditingValue>(
                   valueListenable: controller,
                   builder: (context, tv, _) {
-                    final hasDraft = tv.text.trim().isNotEmpty || attachments.isNotEmpty;
+                    final hasDraft = tv.text.trim().isNotEmpty || hasAttachments || hasTokens;
                     if (hasDraft || !busy) {
                       return _MainButton(
                         icon: Icons.arrow_upward,
@@ -2384,7 +5797,7 @@ class _Composer extends StatelessWidget {
                     }
                     return _MainButton(
                       icon: Icons.stop,
-                      color: const Color(0xFFE57373),
+                      color: PLColors.of(context).danger,
                       onTap: () async {
                         // a dead link cannot reach the host: without this the
                         // stop spins 15s into a generic "停止失败"
@@ -2407,6 +5820,89 @@ class _Composer extends StatelessWidget {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+/// 1.2.1:命令/引用 chip 的独立一条 —— 附件缩略图之下、输入框之上。不占
+/// 正文宽度（正文独占输入框整行）；chip 再多也不挤压排版，整条横向滑动。
+/// 列表顺序即发送顺序：命令由 `_applyCommandPick` 永远插到第 0 位。
+class _ComposerTokenBar extends StatelessWidget {
+  final List<_ComposerToken> tokens;
+  final ValueChanged<int> onRemove;
+
+  const _ComposerTokenBar({required this.tokens, required this.onRemove});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      // 左缘与附件缩略图条对齐（同为 10），右缘留 10 防贴边裁切阴影
+      padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
+      // 撑满整行：父级 Column 默认居中松约束，只缩到内容宽会让 chip 条
+      // 在窄屏上飘到中间（真机排版 bug 的测试复现），这里强制占满左栏。
+      child: SizedBox(
+        width: double.infinity,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (var i = 0; i < tokens.length; i++)
+                Padding(
+                  padding: EdgeInsets.only(right: i == tokens.length - 1 ? 0 : 6),
+                  child: _ComposerTokenChip(token: tokens[i], onRemove: () => onRemove(i)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 1.2.1:输入框最前的原子 token 块。命令用强调色(accent)、引用用次要色,
+/// 右侧 X 整块删除 —— 内部没有任何可编辑文本,自然满足「要么一起删」。
+class _ComposerTokenChip extends StatelessWidget {
+  final _ComposerToken token;
+  final VoidCallback onRemove;
+
+  const _ComposerTokenChip({required this.token, required this.onRemove});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    final command = token.kind == _ComposerTokenKind.command;
+    final fg = command ? c.accent : c.textSecondary;
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 200),
+      padding: const EdgeInsets.fromLTRB(8, 3, 2, 3),
+      decoration: BoxDecoration(
+        color: fg.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: fg.withValues(alpha: 0.22)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(command ? Icons.bolt : Icons.alternate_email, size: 13, color: fg),
+          const SizedBox(width: 3),
+          Flexible(
+            child: Text(
+              token.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: fg),
+            ),
+          ),
+          InkWell(
+            onTap: onRemove,
+            customBorder: const CircleBorder(),
+            child: Padding(
+              padding: const EdgeInsets.all(3),
+              child: Icon(Icons.close, size: 13, color: fg.withValues(alpha: 0.8)),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2439,20 +5935,24 @@ class _SuggestPanel extends StatelessWidget {
 
   Widget _hint(String text) => Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: Row(
-          children: [
-            if (loading) ...[
-              const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: Colors.white24)),
-              const SizedBox(width: 8),
+        child: Builder(builder: (context) {
+          return Row(
+            children: [
+              if (loading) ...[
+                SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.6, color: PLColors.of(context).textDisabled)),
+                const SizedBox(width: 8),
+              ],
+              Text(text, style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary)),
             ],
-            Text(text, style: const TextStyle(fontSize: 12, color: Colors.white30)),
-          ],
-        ),
+          );
+        }),
       );
 
   Widget _groupLabel(String text) => Padding(
         padding: const EdgeInsets.fromLTRB(14, 8, 14, 2),
-        child: Text(text, style: const TextStyle(fontSize: 10, color: Colors.white24, letterSpacing: 1.2)),
+        child: Builder(
+          builder: (context) => Text(text, style: TextStyle(fontSize: 10, color: PLColors.of(context).textDisabled, letterSpacing: 1.2)),
+        ),
       );
 
   @override
@@ -2478,7 +5978,7 @@ class _SuggestPanel extends StatelessWidget {
           children.add(ListTile(
             dense: true,
             visualDensity: VisualDensity.compact,
-            leading: const Icon(Icons.terminal, size: 18, color: Color(0xFFFFB74D)),
+            leading: Icon(Icons.terminal, size: 18, color: PLColors.of(context).warning),
             title: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2487,13 +5987,13 @@ class _SuggestPanel extends StatelessWidget {
                   const SizedBox(width: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                    decoration: BoxDecoration(color: const Color(0x22FFB74D), borderRadius: BorderRadius.circular(4)),
-                    child: Text('/${zh.first}', style: const TextStyle(fontSize: 10, color: Color(0xFFFFD48A))),
+                    decoration: BoxDecoration(color: PLColors.of(context).warning.withValues(alpha: 0.13), borderRadius: BorderRadius.circular(4)),
+                    child: Text('/${zh.first}', style: TextStyle(fontSize: 10, color: PLColors.of(context).gold)),
                   ),
                 ],
               ],
             ),
-            subtitle: (c.description?.isNotEmpty ?? false) ? Text(c.description!, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white38)) : null,
+            subtitle: (c.description?.isNotEmpty ?? false) ? Text(c.description!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)) : null,
             onTap: () => onCommand(c),
           ));
         }
@@ -2502,16 +6002,24 @@ class _SuggestPanel extends StatelessWidget {
       final m = mentions;
       if (loading && m == null) {
         children.add(_hint('搜索中…'));
-      } else if (m == null || (m.files.isEmpty && m.sessions.isEmpty)) {
-        children.add(_hint('无匹配'));
+      } else if (m == null) {
+        // 1.2.0:ack 失败/超时(旧 host 或电脑端未就绪)不能伪装成「无匹配」
+        children.add(_hint('候选读取失败，请稍后重试'));
+      } else if (m.files.isEmpty && m.sessions.isEmpty) {
+        children.add(_hint(m.degraded == 'no-agent'
+            ? '电脑端尚未激活该会话，可先发一条消息再引用'
+            : '无匹配'));
       } else {
+        if (m.degraded == 'no-agent') {
+          children.add(_hint('电脑端尚未激活该会话，以下来自工作目录'));
+        }
         if (m.sessions.isNotEmpty) {
           children.add(_groupLabel('会话'));
           for (final s in m.sessions) {
             children.add(ListTile(
               dense: true,
               visualDensity: VisualDensity.compact,
-              leading: const Icon(Icons.forum_outlined, size: 18, color: Color(0xFF64B5F6)),
+              leading: Icon(Icons.forum_outlined, size: 18, color: PLColors.of(context).accent),
               title: Text(s.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
               onTap: () => onSession(s),
             ));
@@ -2526,7 +6034,7 @@ class _SuggestPanel extends StatelessWidget {
               leading: Icon(
                 f.isDirectory ? Icons.folder_outlined : Icons.insert_drive_file_outlined,
                 size: 18,
-                color: f.isDirectory ? const Color(0xFFFFB74D) : Colors.white38,
+                color: f.isDirectory ? PLColors.of(context).warning : PLColors.of(context).textTertiary,
               ),
               title: Text(
                 f.isDirectory ? '${f.path}/' : f.path,
@@ -2534,22 +6042,31 @@ class _SuggestPanel extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace'),
               ),
-              trailing: f.isDirectory ? const Icon(Icons.chevron_right, size: 16, color: Colors.white24) : null,
+              trailing: f.isDirectory ? Icon(Icons.chevron_right, size: 16, color: PLColors.of(context).textDisabled) : null,
               onTap: () => onFile(f),
             ));
           }
         }
       }
     }
-    return Container(
-      margin: const EdgeInsets.fromLTRB(10, 0, 10, 4),
-      constraints: const BoxConstraints(maxHeight: 244),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E2228),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0x14FFFFFF)),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 244),
+        // Material 而不是 Container(decoration):ListTile 会在最近的 Material
+        // 祖先上画背景/水波纹,夹一层带底色的 DecoratedBox 会触发 debug 断言
+        // 「ListTile background color or ink splashes may be invisible」(真机
+        // debug 打开面板即红屏)。shape 保留原圆角 + 分隔线边框。
+        child: Material(
+          color: PLColors.of(context).containerBg,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: PLColors.of(context).divider),
+          ),
+          child: ListView(shrinkWrap: true, padding: const EdgeInsets.symmetric(vertical: 4), children: children),
+        ),
       ),
-      child: ListView(shrinkWrap: true, padding: const EdgeInsets.symmetric(vertical: 4), children: children),
     );
   }
 }
@@ -2557,19 +6074,73 @@ class _SuggestPanel extends StatelessWidget {
 /// Draft image chips above the composer: thumbnail + per-item remove.
 class _AttachmentBar extends StatelessWidget {
   final List<WorkSendAttachment> attachments;
+  final List<WorkSendFile> files;
   final ValueChanged<int> onRemove;
-  const _AttachmentBar({required this.attachments, required this.onRemove});
+  final ValueChanged<int> onRemoveFile;
+  const _AttachmentBar({
+    required this.attachments,
+    this.files = const [],
+    required this.onRemove,
+    required this.onRemoveFile,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final imageCount = attachments.length;
+    final total = imageCount + files.length;
     return SizedBox(
       height: 78,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-        itemCount: attachments.length,
+        itemCount: total,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (context, i) {
+          // 图片在前、文件在后:与发送顺序一致(图片走 dsh 图片准入,文件走
+          // fileUploads 暂存,两边在 content 里各自成块,顺序不影响语义)。
+          if (i >= imageCount) {
+            final f = files[i - imageCount];
+            return Stack(
+              children: [
+                Container(
+                  width: 70,
+                  height: 70,
+                  decoration: BoxDecoration(
+                    color: PLColors.of(context).containerBg,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(_draftFileIcon(f.name), size: 22, color: PLColors.of(context).textSecondary),
+                      const SizedBox(height: 3),
+                      Text(
+                        f.name,
+                        maxLines: 2,
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 9, height: 1.15, color: PLColors.of(context).textTertiary),
+                      ),
+                    ],
+                  ),
+                ),
+                Positioned(
+                  right: -2,
+                  top: -2,
+                  child: GestureDetector(
+                    onTap: () => onRemoveFile(i - imageCount),
+                    child: Container(
+                      width: 20,
+                      height: 20,
+                      decoration: const BoxDecoration(color: Colors.black87, shape: BoxShape.circle),
+                      child: const Icon(Icons.close, size: 14, color: Colors.white70),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }
           final a = attachments[i];
           return Stack(
             children: [
@@ -2596,6 +6167,41 @@ class _AttachmentBar extends StatelessWidget {
       ),
     );
   }
+
+  static IconData _draftFileIcon(String name) {
+    final i = name.lastIndexOf('.');
+    final ext = i > 0 && i < name.length - 1 ? name.substring(i + 1).toLowerCase() : '';
+    switch (ext) {
+      case 'pdf':
+        return Icons.picture_as_pdf_outlined;
+      case 'zip':
+      case 'rar':
+      case '7z':
+      case 'tar':
+      case 'gz':
+        return Icons.folder_zip_outlined;
+      case 'mp4':
+      case 'mov':
+      case 'mkv':
+        return Icons.movie_outlined;
+      case 'mp3':
+      case 'wav':
+      case 'm4a':
+        return Icons.audiotrack_outlined;
+      case 'xls':
+      case 'xlsx':
+      case 'csv':
+        return Icons.table_chart_outlined;
+      case 'doc':
+      case 'docx':
+        return Icons.description_outlined;
+      case 'ppt':
+      case 'pptx':
+        return Icons.slideshow_outlined;
+      default:
+        return Icons.insert_drive_file_outlined;
+    }
+  }
 }
 
 class _MainButton extends StatelessWidget {
@@ -2606,13 +6212,580 @@ class _MainButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = PLColors.of(context);
     return Material(
-      color: onTap == null ? Colors.white10 : (color ?? const Color(0xFF3B7CB5)),
+      // 品牌蓝 3B7CB5 两档通用(浅色档 accent 同值;深色档现值原样);禁用态
+      // 底/图标走弱化 token。启用态图标恒白——蓝底前景,PLColors 20 槽位无
+      // onAccent(接口冻结不新增),保留 Colors.white 语义常量。
+      color: onTap == null ? c.divider.withValues(alpha: 0.45) : (color ?? const Color(0xFF3B7CB5)),
       borderRadius: BorderRadius.circular(22),
       child: InkWell(
         borderRadius: BorderRadius.circular(22),
         onTap: onTap,
-        child: SizedBox(width: 44, height: 44, child: Icon(icon, size: 22, color: onTap == null ? Colors.white24 : Colors.white)),
+        child: SizedBox(width: 44, height: 44, child: Icon(icon, size: 22, color: onTap == null ? c.textDisabled : Colors.white)),
+      ),
+    );
+  }
+}
+
+// ── session entry sheet(需求2:模型+权限多功能入口)─────────────────────────────
+
+/// 入口 sheet 的目标子页。await [showSessionEntrySheet] 拿到 target 后用外层
+/// page context 打开对应弹层——sheet 的 builder context 已随 pop dispose,
+/// 绝不能用它再开下一层弹层。
+enum _SessionEntryTarget { model, permission, context }
+
+/// 需求2:右上角模型按钮的入口层——先 unawaited 非阻塞预取模型目录+权限快照
+/// (loadPermission 的 in-flight 去重让权限子页二次 await 直接复用),再展示
+/// 三张子卡;选中即 pop 回外层,由外层 page context 打开对应弹层。
+Future<void> showSessionEntrySheet(BuildContext context, WorkStore work) async {
+  unawaited(work.loadCatalog());
+  unawaited(work.loadPermission());
+  // 1.2.1:统计数据后台预取——旧 host 对未知类型静默丢弃,6s 超时后卡片显示
+  // 「未获取」,绝不能挡住入口层(旧 host 不 ack 的兼容约束)。
+  unawaited(work.loadSessionStats());
+  final target = await showModalBottomSheet<_SessionEntryTarget>(
+    context: context,
+    // R6:弹层底色走 ambient Theme 双档。
+    isScrollControlled: true,
+    builder: (context) => _SessionEntrySheet(work: work),
+  );
+  if (target == null || !context.mounted) return;
+  switch (target) {
+    case _SessionEntryTarget.model:
+      await showModelSheet(context, work);
+      break;
+    case _SessionEntryTarget.permission:
+      await showPermissionSheet(context, work);
+      break;
+    case _SessionEntryTarget.context:
+      await showContextSheet(context, work);
+      break;
+  }
+}
+
+/// 速度读数:≥10 取整,<10 一位小数(桌面 formatTokensPerSecond 同口径)。
+String _formatTps(double? tps) {
+  if (tps == null || !tps.isFinite) return '—';
+  final v = tps >= 10 ? tps.round().toString() : ((tps * 10).round() / 10).toString();
+  return '$v tok/s';
+}
+
+/// 毫秒墙钟:不足 1 分钟 45.2s,以上 2m42s(桌面 formatDuration 同口径)。
+String _formatWallMs(int? ms) {
+  if (ms == null || ms <= 0) return '—';
+  final s = ms / 1000;
+  if (s < 60) return '${(s * 10).round() / 10}s';
+  final whole = s.round();
+  return '${whole ~/ 60}m${whole % 60}s';
+}
+
+/// 紧凑 token 数:517 / 12.2K / 1.2M(桌面 formatTokens 同口径)。
+String _formatTokensCompact(int? value) {
+  if (value == null) return '—';
+  String scaled(double v) {
+    if (v >= 100) return v.round().toString();
+    final tenth = (v * 10).round() / 10;
+    return tenth == tenth.roundToDouble() ? tenth.round().toString() : tenth.toString();
+  }
+
+  if (value < 1000) return '$value';
+  if (value < 1000000) return '${scaled(value / 1000)}K';
+  return '${scaled(value / 1000000)}M';
+}
+
+/// 1.2.1:上下文卡副标题——三项紧凑读数(22% · 98% · 202 tok/s)。单项缺失
+/// 用「—」占位,整份快照未到/旧 host 显示「未获取」。
+String _contextCardSubtitle(WorkStore work) {
+  final s = work.sessionStats.value;
+  if (s == null || s.isEmpty) return '未获取';
+  final pct = s.contextPercent;
+  final hit = s.cacheHitPercent;
+  return '${pct == null ? '—' : '$pct%'} · ${hit == null ? '—' : '$hit%'} · ${_formatTps(s.tokensPerSecond)}';
+}
+
+/// 权限档位键 → 本地 zh 标签(入口卡/权限弹层共用);未知键返回 null,由调用
+/// 方回退 host option.name 或原值。
+String? _permissionZhLabel(String value) => switch (value) {
+      'read-only' => '仅可查看',
+      'workspace-write' => '工作区内修改',
+      'danger-full-access' => '完全权限',
+      'auto' => '自动审查',
+      'custom' => '自定义',
+      _ => null,
+    };
+
+/// 权限卡第二行当前值:zh 映射优先,未知档位回退 host option.name,再退原键。
+String _permissionDisplayLabel(WorkStore work) {
+  final state = work.permissionState.value;
+  final v = state?.current ?? '';
+  if (v.isEmpty) return '未获取';
+  return _permissionZhLabel(v) ?? _hostPermissionName(state, v) ?? v;
+}
+
+String? _hostPermissionName(WorkPermissionState? state, String value) {
+  for (final o in state?.options ?? const <WorkPermissionOption>[]) {
+    if (o.value == value) return o.name;
+  }
+  return null;
+}
+
+class _SessionEntrySheet extends StatelessWidget {
+  final WorkStore work;
+  const _SessionEntrySheet({required this.work});
+
+  String _currentModelLabel() {
+    final cur = work.currentModel.value;
+    final id = cur?['model'];
+    final catalog = work.catalog.value;
+    final model = (cur != null && catalog != null) ? catalog.find(cur['provider'] ?? '', id ?? '') : null;
+    return model?.name ?? (id == null || id.isEmpty ? '未选择' : id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    return SafeArea(
+      child: Container(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.72),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.tune, size: 18, color: c.textTertiary),
+                const SizedBox(width: 6),
+                const Expanded(child: Text('会话设置', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 24, top: 2),
+              child: Text('仅对当前会话生效', style: TextStyle(fontSize: 11, color: c.textTertiary)),
+            ),
+            const SizedBox(height: 12),
+            // ListenableBuilder 合并四个源:currentModel/catalog/permissionState/
+            // sessionStats 任意一个写入即重绘(预取完成时当前值就地刷新,无需
+            // setState)。
+            ListenableBuilder(
+              listenable: Listenable.merge([work.currentModel, work.catalog, work.permissionState, work.sessionStats]),
+              builder: (context, _) => Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _SessionEntryCard(
+                    icon: Icons.tune,
+                    iconColor: c.accent,
+                    title: '模型',
+                    subtitle: _currentModelLabel(),
+                    onTap: () => Navigator.pop(context, _SessionEntryTarget.model),
+                  ),
+                  const SizedBox(height: 10),
+                  _SessionEntryCard(
+                    icon: Icons.shield_outlined,
+                    iconColor: c.warning,
+                    title: '权限',
+                    subtitle: _permissionDisplayLabel(work),
+                    onTap: () => Navigator.pop(context, _SessionEntryTarget.permission),
+                  ),
+                  const SizedBox(height: 10),
+                  // 1.2.1:上下文/命中/速度卡——副标题就是三项紧凑读数,
+                  // 点进二级弹层看占比条与 token/耗时明细(host 原生投影)。
+                  _SessionEntryCard(
+                    icon: Icons.donut_large,
+                    iconColor: c.textSecondary,
+                    title: '上下文',
+                    subtitle: _contextCardSubtitle(work),
+                    onTap: () => Navigator.pop(context, _SessionEntryTarget.context),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SessionEntryCard extends StatelessWidget {
+  final IconData icon;
+  final Color iconColor;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  const _SessionEntryCard({required this.icon, required this.iconColor, required this.title, required this.subtitle, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    return Material(
+      color: c.containerBg,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(color: iconColor.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(10)),
+                child: Icon(icon, size: 20, color: iconColor),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 2),
+                    Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: c.textTertiary)),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 20, color: c.textTertiary),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ── context sheet(1.2.1:上下文 / 缓存命中 / 输出速度)───────────────────────────
+
+/// 上下文弹层:开层后由 [_ContextSheet] 自己在 initState 里拉一次(force,
+/// 绕过入口预取的 in-flight 复用拿最新值)。旧 host 不 ack → 6s 超时后文案
+/// 从「正在读取」变「未获取」,弹层本身不等待、不阻塞。
+Future<void> showContextSheet(BuildContext context, WorkStore work) async {
+  await showModalBottomSheet(
+    context: context,
+    isScrollControlled: true,
+    builder: (context) => _ContextSheet(work: work),
+  );
+}
+
+class _ContextSheet extends StatefulWidget {
+  final WorkStore work;
+  const _ContextSheet({required this.work});
+
+  @override
+  State<_ContextSheet> createState() => _ContextSheetState();
+}
+
+class _ContextSheetState extends State<_ContextSheet> {
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(widget.work.loadSessionStats(force: true).whenComplete(() {
+      if (mounted) setState(() => _loading = false);
+    }));
+  }
+
+  Widget _row(BuildContext context, String label, String value) {
+    final c = PLColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Expanded(child: Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary))),
+          Text(value, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+        ],
+      ),
+    );
+  }
+
+  Widget _group(PLColors c, String title, List<Widget> rows) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: TextStyle(fontSize: 11, letterSpacing: 1.0, color: c.textDisabled)),
+          const SizedBox(height: 2),
+          ...rows,
+          Divider(height: 14, color: c.divider),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    return SafeArea(
+      child: ValueListenableBuilder<WorkSessionStats?>(
+        valueListenable: widget.work.sessionStats,
+        builder: (context, stats, _) {
+          final pct = stats?.contextPercent;
+          return Container(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.78),
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.donut_large, size: 18, color: c.textTertiary),
+                      const SizedBox(width: 6),
+                      const Expanded(child: Text('上下文', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+                      IconButton(
+                        tooltip: '刷新',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.refresh, size: 18),
+                        onPressed: () {
+                          setState(() => _loading = true);
+                          unawaited(widget.work.loadSessionStats(force: true).whenComplete(() {
+                            if (mounted) setState(() => _loading = false);
+                          }));
+                        },
+                      ),
+                    ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 24, bottom: 12),
+                    child: Text('桌面端同源的会话投影 · 仅对当前会话生效', style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                  ),
+                  if (stats == null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
+                      child: Center(
+                        child: Text(
+                          _loading ? '正在读取会话统计…' : '未获取到统计\n旧版电脑端插件，或模型尚未上报 usage',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12.5, height: 1.5, color: c.textTertiary),
+                        ),
+                      ),
+                    )
+                  else ...[
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(pct == null ? '—' : '$pct%',
+                            style: TextStyle(fontSize: 34, fontWeight: FontWeight.w700, color: c.accent, height: 1.0)),
+                        const SizedBox(width: 8),
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text(
+                            pct == null
+                                ? '上下文占比'
+                                : '已用 ~${_formatTokensCompact(stats.usedTokens)} / ${_formatTokensCompact(stats.contextWindow)}',
+                            style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: pct == null ? 0 : pct / 100,
+                        minHeight: 7,
+                        backgroundColor: c.divider,
+                        color: pct != null && pct >= 85 ? c.warning : c.accent,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    _group(c, '缓存命中', [
+                      _row(context, '命中率', stats.cacheHitPercent == null ? '—' : '${stats.cacheHitPercent}%'),
+                      if (stats.uncachedInputTokens != null && stats.cacheReadTokens != null && stats.cacheWriteTokens != null)
+                        _row(context, '输入（未缓存）', _formatTokensCompact(stats.uncachedInputTokens)),
+                      if (stats.cacheReadTokens != null) _row(context, '缓存读', _formatTokensCompact(stats.cacheReadTokens)),
+                      if (stats.cacheWriteTokens != null) _row(context, '缓存写', _formatTokensCompact(stats.cacheWriteTokens)),
+                      if (stats.outputTokens != null) _row(context, '输出', _formatTokensCompact(stats.outputTokens)),
+                    ]),
+                    _group(c, '上下文', [
+                      _row(context, '本次请求已用', _formatTokensCompact(stats.usedTokens)),
+                      _row(context, '容量', _formatTokensCompact(stats.contextWindow)),
+                      if (stats.pressureTokens != null && stats.projectedTokens != null && stats.pressureTokens != stats.projectedTokens)
+                        _row(context, '上次请求采样', _formatTokensCompact(stats.pressureTokens)),
+                    ]),
+                    _group(c, '速度与耗时（累计）', [
+                      _row(context, '输出速度', _formatTps(stats.tokensPerSecond)),
+                      if (stats.ttftSteps != null && stats.ttftSteps! > 0 && stats.ttftMs != null)
+                        _row(context, '首字延迟（平均）', _formatWallMs((stats.ttftMs! / stats.ttftSteps!).round())),
+                      _row(context, '模型耗时', _formatWallMs(stats.llmMs)),
+                      _row(context, '工具耗时', _formatWallMs(stats.toolMs)),
+                      if (stats.turns != null || stats.steps != null)
+                        _row(context, '回合 / 步数', '${stats.turns ?? '—'} / ${stats.steps ?? '—'}'),
+                    ]),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+// ── permission sheet(需求2)────────────────────────────────────────────────────
+
+/// 权限卡弹层:与 showModelSheet 同型(先拉快照再开层;入口 sheet 的预取与这里
+/// 复用同一 in-flight Future,通常已就绪不再发帧)。
+Future<void> showPermissionSheet(BuildContext context, WorkStore work) async {
+  await work.loadPermission();
+  if (!context.mounted) return;
+  await showModalBottomSheet(
+    context: context,
+    // R6:弹层底色走 ambient Theme 双档。
+    isScrollControlled: true,
+    builder: (context) => _PermissionSheet(work: work),
+  );
+}
+
+class _PermissionSheet extends StatefulWidget {
+  final WorkStore work;
+  const _PermissionSheet({required this.work});
+
+  @override
+  State<_PermissionSheet> createState() => _PermissionSheetState();
+}
+
+class _PermissionSheetState extends State<_PermissionSheet> {
+  bool _switching = false;
+  String? _error;
+
+  Future<void> _apply(WorkPermissionOption opt) async {
+    // 高风险档位先过风险确认,取消则原地不动
+    final confirmed = await _confirmRisk(opt.value);
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _switching = true;
+      _error = null;
+    });
+    final err = await widget.work.selectPermission(opt.value);
+    if (!mounted) return;
+    setState(() {
+      _switching = false;
+      _error = err;
+    });
+    if (err == null) Navigator.pop(context);
+  }
+
+  /// danger-full-access / auto 的风险确认;其余档位直接放行。
+  Future<bool?> _confirmRisk(String value) {
+    if (value != 'danger-full-access' && value != 'auto') return Future.value(true);
+    final full = value == 'danger-full-access';
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(full ? '确认启用完全权限？' : '确认启用自动审查（实验）？', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+        content: Text(
+          full
+              ? '启用完全权限后，智能体将减少确认步骤，文件修改与命令执行等操作不再逐项请求确认，仅建议在你信任当前任务时使用。'
+              : '自动审查不使用沙箱，由智能体自行判断哪些操作无需确认即放行。此功能仍属实验性，可能误放行或误拒绝，并会消耗额外 token。',
+          style: const TextStyle(fontSize: 14, height: 1.4),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('我已了解风险，并愿意继续'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  IconData _optionIcon(String value) => switch (value) {
+        'read-only' => Icons.visibility_outlined,
+        'workspace-write' => Icons.edit_outlined,
+        'danger-full-access' => Icons.warning_amber_rounded,
+        'auto' => Icons.fact_check_outlined,
+        'custom' => Icons.tune,
+        _ => Icons.shield_outlined,
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    return SafeArea(
+      child: Container(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.72),
+        padding: const EdgeInsets.all(16),
+        child: _switching
+            ? const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()))
+            : ValueListenableBuilder<WorkPermissionState?>(
+                valueListenable: widget.work.permissionState,
+                builder: (context, state, _) {
+                  final options = state?.options ?? const <WorkPermissionOption>[];
+                  final current = state?.current ?? '';
+                  final writable = state?.writable ?? false;
+                  return ListView(
+                    shrinkWrap: true,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.shield_outlined, size: 18, color: c.textTertiary),
+                          const SizedBox(width: 6),
+                          const Expanded(child: Text('权限', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+                        ],
+                      ),
+                      if (_error != null)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Text(_error!, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: c.danger, fontSize: 13)),
+                        ),
+                      if (state == null)
+                        Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Center(child: Text('权限信息不可用（电脑端插件需要升级）', style: TextStyle(color: c.textTertiary))),
+                        )
+                      else ...[
+                        if (!writable)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10, bottom: 2),
+                            child: Row(
+                              children: [
+                                Icon(Icons.info_outline, size: 14, color: c.textTertiary),
+                                const SizedBox(width: 6),
+                                Expanded(child: Text('会话尚未激活，发送一条消息后可切换', style: TextStyle(fontSize: 12, color: c.textTertiary))),
+                              ],
+                            ),
+                          ),
+                        if (options.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 20),
+                            child: Center(child: Text('暂无可选权限档位', style: TextStyle(color: c.textTertiary))),
+                          )
+                        else
+                          ...options.map((opt) {
+                            final isCurrent = current == opt.value;
+                            return ListTile(
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                              dense: true,
+                              leading: Icon(_optionIcon(opt.value), size: 20, color: isCurrent ? c.success : c.textTertiary),
+                              title: Text(_permissionZhLabel(opt.value) ?? opt.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
+                              subtitle: opt.description == null ? null : Text(opt.description!, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                              trailing: isCurrent ? Icon(Icons.check, size: 18, color: c.success) : null,
+                              enabled: writable && !_switching,
+                              onTap: () => _apply(opt),
+                            );
+                          }),
+                        // host 把「多个开关手动组合」归为 custom——不算可选档位,
+                        // 只读展示一条不可点条目
+                        if (current == 'custom')
+                          ListTile(
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                            dense: true,
+                            enabled: false,
+                            leading: Icon(_optionIcon('custom'), size: 20, color: c.textDisabled),
+                            title: const Text('自定义（当前组合）', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14)),
+                          ),
+                      ],
+                    ],
+                  );
+                },
+              ),
       ),
     );
   }
@@ -2625,9 +6798,14 @@ Future<void> showModelSheet(BuildContext context, WorkStore work) async {
   if (!context.mounted) return;
   await showModalBottomSheet(
     context: context,
-    backgroundColor: const Color(0xFF1E2228),
+    // R6:弹层底色走 ambient Theme 双档。
     isScrollControlled: true,
-    builder: (context) => _ModelSheet(work: work),
+    // 需求2:搜索框弹键盘时上移避让(viewInsets 随键盘动画推进)
+    builder: (context) => AnimatedPadding(
+      duration: const Duration(milliseconds: 120),
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: _ModelSheet(work: work),
+    ),
   );
 }
 
@@ -2643,6 +6821,14 @@ class _ModelSheetState extends State<_ModelSheet> {
   bool _switching = false;
   String? _error;
   WorkModelInfo? _effortsFor;
+  // 二级页(推理档位)来源 provider id。_effortsFor 只存模型对象——标题/回调若
+  // 靠对象身份反查所属组(_effortsGroup),catalog 重灌后对象不在新列表里即变
+  // null 崩溃;_pick 进档位页时把 provider 一并存下,onTap 优先用它。
+  String? _effortsProvider;
+  // 需求2:模型搜索(仅一级页渲染输入框;档位子页不显示)。autofocus 关闭——
+  // 弹层动画期间抢焦点会顶起键盘盖住列表。
+  final TextEditingController _searchCtl = TextEditingController();
+  String _query = '';
 
   @override
   void initState() {
@@ -2654,9 +6840,18 @@ class _ModelSheetState extends State<_ModelSheet> {
     }
   }
 
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
   Future<void> _pick(String provider, WorkModelInfo m) async {
     if (m.efforts.length > 1) {
-      setState(() => _effortsFor = m);
+      setState(() {
+        _effortsFor = m;
+        _effortsProvider = provider;
+      });
       return;
     }
     await _apply(provider, m, m.defaultEffort);
@@ -2693,50 +6888,100 @@ class _ModelSheetState extends State<_ModelSheet> {
                   Row(
                     children: [
                       if (efforts != null)
-                        IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _effortsFor = null))
+                        IconButton(
+                          icon: const Icon(Icons.arrow_back),
+                          onPressed: () => setState(() {
+                            _effortsFor = null;
+                            _effortsProvider = null;
+                          }),
+                        )
                       else
-                        const Icon(Icons.tune, size: 18, color: Colors.white38),
+                        Icon(Icons.tune, size: 18, color: PLColors.of(context).textTertiary),
                       const SizedBox(width: 6),
-                      Text(efforts != null ? '${efforts.name} · 推理档位' : '模型', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                      // 裸 Text 在 Row 里横向无界,超长模型名撑爆整行(RenderFlex
+                      // overflow)——Expanded 收进有界约束,两行后省略。
+                      Expanded(
+                        child: Text(
+                          efforts != null ? '${efforts.name} · 推理档位' : '模型',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                        ),
+                      ),
                     ],
                   ),
-                  if (_error != null) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text(_error!, style: const TextStyle(color: Color(0xFFE57373), fontSize: 13))),
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(_error!, maxLines: 3, overflow: TextOverflow.ellipsis, style: TextStyle(color: PLColors.of(context).danger, fontSize: 13)),
+                    ),
                   if (catalog == null)
-                    const Padding(padding: EdgeInsets.all(20), child: Center(child: Text('模型目录不可用', style: TextStyle(color: Colors.white38))))
+                    Padding(padding: const EdgeInsets.all(20), child: Center(child: Text('模型目录不可用', style: TextStyle(color: PLColors.of(context).textTertiary))))
                   else if (efforts != null)
                     ...efforts.efforts.map((e) => ListTile(
                           contentPadding: EdgeInsets.zero,
-                          title: Text(e.name ?? e.id, style: const TextStyle(fontSize: 14)),
-                          subtitle: e.description == null ? null : Text(e.description!, style: const TextStyle(fontSize: 11, color: Colors.white38)),
-                          trailing: e.id == efforts.defaultEffort ? const Text('(默认)', style: TextStyle(fontSize: 11, color: Colors.white24)) : null,
-                          onTap: () => _apply(_effortsGroup!.id, efforts, e.id),
+                          title: Text(e.name ?? e.id, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
+                          subtitle: e.description == null ? null : Text(e.description!, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
+                          trailing: e.id == efforts.defaultEffort ? Text('(默认)', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled)) : null,
+                          // 不用 _effortsGroup!——按对象身份反查在 catalog 重灌后
+                          // 变 null 即崩;_pick 时存下的 provider 字符串优先。
+                          onTap: () => _apply(_effortsProvider ?? _effortsGroup?.id ?? '', efforts, e.id),
                         ))
-                  else
-                    ...catalog.groups.map((g) => Column(
+                  else ...[
+                    // 需求2:搜索框仅一级页渲染,推理档位子页(efforts != null)不显示
+                    TextField(
+                      controller: _searchCtl,
+                      autofocus: false,
+                      onChanged: (v) => setState(() => _query = v),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: '搜索模型 / 提供商',
+                        prefixIcon: Icon(Icons.search, size: 20, color: PLColors.of(context).textTertiary),
+                        suffixIcon: _query.isEmpty
+                            ? null
+                            : IconButton(
+                                visualDensity: VisualDensity.compact,
+                                icon: Icon(Icons.close, size: 18, color: PLColors.of(context).textTertiary),
+                                onPressed: () {
+                                  _searchCtl.clear();
+                                  setState(() => _query = '');
+                                },
+                              ),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                    // 分组渲染走 catalog.search 纯函数;空结果给兜底文案
+                    ...catalog.search(_query).map((g) => Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Padding(
                               padding: const EdgeInsets.only(top: 12, bottom: 4),
-                              child: Text(g.name, style: const TextStyle(fontSize: 12, color: Colors.white38)),
+                              child: Text(g.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary)),
                             ),
                             ...g.models.map((m) {
                               final isCurrent = current?['provider'] == g.id && current?['model'] == m.id;
                               return ListTile(
                                 contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                                 dense: true,
-                                title: Text(m.name, style: const TextStyle(fontSize: 14)),
-                                subtitle: m.description == null ? null : Text(m.description!, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white30)),
-                                trailing: isCurrent ? const Icon(Icons.check, size: 18, color: Color(0xFF4CAF50)) : null,
+                                title: Text(m.name, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
+                                subtitle: m.description == null ? null : Text(m.description!, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
+                                trailing: isCurrent ? Icon(Icons.check, size: 18, color: PLColors.of(context).success) : null,
                                 onTap: () => _pick(g.id, m),
                               );
                             }),
                           ],
                         )),
+                    if (catalog.search(_query).isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        child: Center(child: Text('没有匹配的模型', style: TextStyle(color: PLColors.of(context).textTertiary))),
+                      ),
+                  ],
                   if (catalog != null && catalog.failures.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     ...catalog.failures.map((f) => Padding(
                           padding: const EdgeInsets.symmetric(vertical: 2),
-                          child: Text(f, style: const TextStyle(fontSize: 11, color: Colors.white24)),
+                          child: Text(f, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled)),
                         )),
                   ],
                 ],
@@ -2755,12 +7000,18 @@ class _ModelSheetState extends State<_ModelSheet> {
   }
 }
 
+/// 溢出测试用:与 [showModelSheet] 弹层完全相同的 _ModelSheet 构建(测试出口,
+/// 同 workMarkdownForTest 先例)。不调 loadCatalog/不走 showModalBottomSheet——
+/// 测试直接给 WorkStore.catalog/currentModel 灌值后 pump 本入口。
+@visibleForTesting
+Widget modelSheetForTest(WorkStore work) => _ModelSheet(work: work);
+
 // ── file browser sheet ────────────────────────────────────────────────────────
 
 Future<void> showFileSheet(BuildContext context, WorkStore work, LensStore store) async {
   await showModalBottomSheet(
     context: context,
-    backgroundColor: const Color(0xFF1E2228),
+    // R6:弹层底色走 ambient Theme 双档。
     isScrollControlled: true,
     builder: (context) => _FileSheet(work: work, store: store),
   );
@@ -2791,15 +7042,28 @@ class _FileSheetState extends State<_FileSheet> {
   String? _viewingTxt;
   bool _viewingLoading = false;
 
+  // 静默轮询（sync-B）：10s tick 独立刷新目录，永不触碰 _loading/_error。
+  Timer? _pollTimer;
+  bool _silentPolling = false;
+  /// 世代号：_load()（手动刷新/导航）每次执行先 ++，使 in-flight 的静默
+  /// 响应作废——防静默响应把旧目录数据倒挂进新状态。
+  int _pollGen = 0;
+
   @override
   void initState() {
     super.initState();
     globalWorkDownloadsVersion.addListener(_onDownloadsChanged);
+    // 目录切换不停 Timer（靠 _silentRefresh 的 cwd 守卫丢错目录响应）；
+    // viewer 打开期间继续轮询（viewer 只消费 _viewing* 状态，与 _entries
+    // 无渲染冲突）；后台 tick 失败天然静默（listFiles null → 保留旧列表）。
+    _pollTimer = Timer.periodic(const Duration(seconds: 10), (_) => _silentRefresh());
     _load();
   }
 
   @override
   void dispose() {
+    // bottom sheet 关闭 unmount 是唯一销毁路径
+    _pollTimer?.cancel();
     globalWorkDownloadsVersion.removeListener(_onDownloadsChanged);
     super.dispose();
   }
@@ -2822,6 +7086,7 @@ class _FileSheetState extends State<_FileSheet> {
   }
 
   Future<void> _load() async {
+    ++_pollGen; // 手动刷新/导航瞬间作废 in-flight 静默响应（SB-02）
     setState(() {
       _loading = true;
       _error = null;
@@ -2837,6 +7102,34 @@ class _FileSheetState extends State<_FileSheet> {
         _entries = entries;
       }
     });
+  }
+
+  /// 静默轮询一次目录（sync-B）。独立于 [_load] 的转圈路径——绝不复用
+  /// setState(_loading=true)（V1 P4 确证的耦合点：轮询会闪转圈）。四重守卫：
+  /// · _silentPolling 防重入——_request 超时 12s > tick 10s，上一次未返回时
+  ///   直接跳过本轮；
+  /// · _pollGen 世代守卫——响应回来时 _load 已开新世代（手动刷新/导航），
+  ///   本次静默响应作废，防与 _load 响应倒挂；
+  /// · _cwd 目录守卫——响应回来时已导航到别的目录，丢弃（目录切换不停
+  ///   Timer，靠这里兜住竞态窗口）；
+  /// · entries==null 静默失败——断线/未订阅保留旧列表，不清 _error。
+  Future<void> _silentRefresh() async {
+    if (_silentPolling) return;
+    _silentPolling = true;
+    final gen = _pollGen;
+    final cwd = _cwd;
+    try {
+      final entries = await widget.work.listFiles(cwd);
+      if (!mounted) return;
+      if (gen != _pollGen) return; // _load 已开新世代：作废
+      if (cwd != _cwd) return; // 已导航到别的目录：丢弃
+      if (entries != null) {
+        setState(() => _entries = entries);
+      }
+      // entries == null：静默保留旧列表（不碰 _loading/_error）
+    } finally {
+      _silentPolling = false;
+    }
   }
 
   Future<void> _startDownload(String remotePath, String fileName) async {
@@ -2914,7 +7207,7 @@ class _FileSheetState extends State<_FileSheet> {
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
               child: Row(
                 children: [
-                  const Icon(Icons.folder_open, size: 18, color: Colors.white38),
+                  Icon(Icons.folder_open, size: 18, color: PLColors.of(context).textTertiary),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -2951,11 +7244,11 @@ class _FileSheetState extends State<_FileSheet> {
       return const Center(child: CircularProgressIndicator());
     }
     if (_error != null) {
-      return Center(child: Text(_error!, style: const TextStyle(color: Colors.white38, fontSize: 13)));
+      return Center(child: Text(_error!, style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13)));
     }
     final entries = _entries ?? [];
     if (entries.isEmpty) {
-      return const Center(child: Text('目录为空', style: TextStyle(color: Colors.white38, fontSize: 13)));
+      return Center(child: Text('目录为空', style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13)));
     }
     return ListView.builder(
       itemCount: entries.length,
@@ -2964,10 +7257,16 @@ class _FileSheetState extends State<_FileSheet> {
         final isDir = e.type == 'directory';
         final remotePath = _cwd == '.' ? e.name : '$_cwd/${e.name}';
         final isDownloaded = !isDir && widget.store.isWorkFileDownloaded(_wsName, remotePath);
+        // sync-B 过期判定：双侧 size 已知且不等（isStale ⇒ isDownloaded）。
+        // 刷新闭环走既有双通道——轮询 setState 回填 _entries（_silentRefresh）
+        // 与 addWorkDownload bump globalWorkDownloadsVersion → _onDownloadsChanged
+        final isStale = isDownloaded && widget.store.isWorkFileStale(_wsName, remotePath, e.size);
         final isDownloading = _downloadingPaths.contains(remotePath);
         final btnKey = _btnKeys.putIfAbsent(remotePath, () => GlobalKey<_DownloadActionButtonState>());
 
-        return ListTile(
+        return Builder(builder: (context) {
+          final c = PLColors.of(context);
+          return ListTile(
           dense: true,
           leading: Icon(
             isDir
@@ -2977,21 +7276,26 @@ class _FileSheetState extends State<_FileSheet> {
                     : Icons.insert_drive_file_outlined,
             size: 18,
             color: isDir
-                ? const Color(0xFF90A4AE)
+                ? c.textTertiary
                 : _isImageFile(e.name)
-                    ? const Color(0xFF81D4FA)
-                    : Colors.white38,
+                    ? c.accent
+                    : c.textTertiary,
           ),
           title: Text(e.name, style: const TextStyle(fontSize: 13, fontFamily: 'monospace')),
           subtitle: e.size != null
-              ? Text(_fmtSize(e.size!), style: const TextStyle(fontSize: 11, color: Colors.white24))
+              ? Text(
+                  // isStale ⇒ e.size != null 恒成立（isWorkFileStale 双侧已知语义）
+                  isStale ? '${_fmtSize(e.size!)} · 已过期' : _fmtSize(e.size!),
+                  style: TextStyle(fontSize: 11, color: isStale ? c.warning : c.textDisabled),
+                )
               : null,
           trailing: isDir
-              ? const Icon(Icons.chevron_right, size: 16, color: Colors.white24)
+              ? Icon(Icons.chevron_right, size: 16, color: c.textDisabled)
               : _DownloadActionButton(
                   key: btnKey,
                   isDownloaded: isDownloaded,
                   isDownloading: isDownloading,
+                  isStale: isStale,
                   onDownload: () => _startDownload(remotePath, e.name),
                 ),
           onTap: () {
@@ -3014,7 +7318,8 @@ class _FileSheetState extends State<_FileSheet> {
               }
             }
           },
-        );
+          );
+        });
       },
     );
   }
@@ -3034,13 +7339,13 @@ class _FileSheetState extends State<_FileSheet> {
             children: [
               InkWell(
                 onTap: _closeViewer,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-                  child: Text('← 返回列表', style: TextStyle(fontSize: 13, color: Color(0xFF7CB0D8))),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                  child: Text('← 返回列表', style: TextStyle(fontSize: 13, color: PLColors.of(context).accent)),
                 ),
               ),
               const Spacer(),
-              Text(_fmtSize(File(localPath).lengthSync()), style: const TextStyle(fontSize: 11, color: Colors.white38)),
+              Text(_fmtSize(File(localPath).lengthSync()), style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)),
             ],
           ),
           const SizedBox(height: 8),
@@ -3051,8 +7356,8 @@ class _FileSheetState extends State<_FileSheet> {
                       child: Image.file(
                         File(localPath),
                         fit: BoxFit.contain,
-                        errorBuilder: (_, __, ___) => const Center(
-                          child: Text('图片加载失败', style: TextStyle(color: Colors.white38)),
+                        errorBuilder: (_, __, ___) => Center(
+                          child: Text('图片加载失败', style: TextStyle(color: PLColors.of(context).textTertiary)),
                         ),
                       ),
                     ),
@@ -3076,12 +7381,12 @@ class _FileSheetState extends State<_FileSheet> {
                               textAlign: TextAlign.center,
                             ),
                             const SizedBox(height: 8),
-                            const Text(
+                            Text(
                               '该文件非纯文本/图片格式',
-                              style: TextStyle(fontSize: 12, color: Colors.white38),
+                              style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary),
                             ),
                             const SizedBox(height: 24),
-                            // 两个竖排按钮
+                            // 两个竖排按钮(深蓝/深绿底白字,两档通用现值保留)
                             SizedBox(
                               width: 180,
                               child: ElevatedButton.icon(
@@ -3137,12 +7442,17 @@ class _FileSheetState extends State<_FileSheet> {
 class _DownloadActionButton extends StatefulWidget {
   final bool isDownloaded;
   final bool isDownloading;
+  /// sync-B 已过期（远端 size 与本地记录不一致）——组合关系 isStale ⇒
+  /// isDownloaded，渲染优先级 isDownloading > isStale > isDownloaded。
+  /// 重下入口只有本按钮（显式动作红线：无任何自动调用路径）。
+  final bool isStale;
   final VoidCallback onDownload;
 
   const _DownloadActionButton({
     super.key,
     required this.isDownloaded,
     required this.isDownloading,
+    required this.isStale,
     required this.onDownload,
   });
 
@@ -3152,41 +7462,67 @@ class _DownloadActionButton extends StatefulWidget {
 
 class _DownloadActionButtonState extends State<_DownloadActionButton> {
   bool _flashing = false;
+  /// The chained blink timers, kept so dispose can cancel all of them — the
+  /// mounted checks alone leak a still-pending timer per unmounted callback.
+  final List<Timer> _flashTimers = [];
 
   void flash() {
     if (_flashing || widget.isDownloaded || widget.isDownloading) return;
     setState(() => _flashing = true);
-    Timer(const Duration(milliseconds: 400), () {
+    _flashTimers.add(Timer(const Duration(milliseconds: 400), () {
       if (!mounted) return;
       setState(() => _flashing = false);
-      Timer(const Duration(milliseconds: 400), () {
+      _flashTimers.add(Timer(const Duration(milliseconds: 400), () {
         if (!mounted) return;
         setState(() => _flashing = true);
-        Timer(const Duration(milliseconds: 400), () {
+        _flashTimers.add(Timer(const Duration(milliseconds: 400), () {
           if (!mounted) return;
           setState(() => _flashing = false);
-        });
-      });
-    });
+        }));
+      }));
+    }));
+  }
+
+  @override
+  void dispose() {
+    for (final t in _flashTimers) {
+      t.cancel();
+    }
+    _flashTimers.clear();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final c = PLColors.of(context);
     if (widget.isDownloading) {
-      return const SizedBox(
+      return SizedBox(
         width: 22,
         height: 22,
         child: Padding(
-          padding: EdgeInsets.all(2),
-          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.blueAccent),
+          padding: const EdgeInsets.all(2),
+          child: CircularProgressIndicator(strokeWidth: 2, color: c.accent),
         ),
       );
     }
 
     if (widget.isDownloaded) {
-      return const Padding(
-        padding: EdgeInsets.all(4),
-        child: Icon(Icons.check_circle, size: 20, color: Color(0xFF66BB6A)),
+      if (widget.isStale) {
+        // 已过期（sync-B）：琥珀色刷新按钮，onTap 走既有 onDownload →
+        // _startDownload 全流程（isDownloading 转圈 → 完成后旧记录被
+        // addWorkDownload 去重覆盖 → 恢复绿勾）
+        return Padding(
+          padding: const EdgeInsets.all(4),
+          child: InkWell(
+            onTap: widget.onDownload,
+            customBorder: const CircleBorder(),
+            child: Icon(Icons.refresh, size: 20, color: c.warning),
+          ),
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.all(4),
+        child: Icon(Icons.check_circle, size: 20, color: c.success),
       );
     }
 
@@ -3194,6 +7530,8 @@ class _DownloadActionButtonState extends State<_DownloadActionButton> {
       duration: const Duration(milliseconds: 200),
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
+        // 金光闪烁是瞬态提示动效,两档保留金 0xFFFFD700 现值(闪烁目标是把
+        // 视线抓过来,深浅档都成立)。
         color: _flashing ? const Color(0xFFFFD700).withValues(alpha: 0.35) : Colors.transparent,
         shape: BoxShape.circle,
         boxShadow: _flashing
@@ -3212,7 +7550,7 @@ class _DownloadActionButtonState extends State<_DownloadActionButton> {
         child: Icon(
           Icons.file_download_outlined,
           size: 20,
-          color: _flashing ? const Color(0xFFFFD700) : Colors.white54,
+          color: _flashing ? const Color(0xFFFFD700) : c.textTertiary,
         ),
       ),
     );
@@ -3224,7 +7562,7 @@ class _DownloadActionButtonState extends State<_DownloadActionButton> {
 Future<void> showDevicesSheet(BuildContext context, WorkStore work) async {
   await showModalBottomSheet(
     context: context,
-    backgroundColor: const Color(0xFF1E2228),
+    // R6:弹层底色走 ambient Theme 双档。
     isScrollControlled: true,
     builder: (context) => _DeviceSheet(work: work),
   );
@@ -3249,26 +7587,30 @@ class _DeviceSheet extends StatelessWidget {
 
   Widget _hint(String text) => Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
-        child: Center(child: Text(text, style: const TextStyle(fontSize: 13, color: Colors.white30))),
+        child: Builder(
+          builder: (context) => Center(child: Text(text, style: TextStyle(fontSize: 13, color: PLColors.of(context).textTertiary))),
+        ),
       );
 
   Widget _deviceRow(WorkDeviceRow d) {
     final tier = work.deviceTier(d);
     final isSelf = d.deviceId == work.selfDeviceId;
-    final (badge, badgeColor) = switch (tier) {
-      0 => ('正在本会话', const Color(0xFF4CAF50)),
-      1 => ('同项目', const Color(0xFFFFB74D)),
-      3 => ('离线', Colors.white24),
-      _ => ('', Colors.white24),
-    };
-    final titleColor = tier == 3 ? Colors.white24 : Colors.white70;
-    return ListTile(
+    return Builder(builder: (context) {
+      final c = PLColors.of(context);
+      final (badge, badgeColor) = switch (tier) {
+        0 => ('正在本会话', c.success),
+        1 => ('同项目', c.warning),
+        3 => ('离线', c.textDisabled),
+        _ => ('', c.textDisabled),
+      };
+      final titleColor = tier == 3 ? c.textDisabled : c.textSecondary;
+      return ListTile(
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 16),
       leading: Icon(
         Icons.smartphone,
         size: 20,
-        color: tier == 0 ? const Color(0xFF4CAF50) : tier == 3 ? Colors.white24 : Colors.white38,
+        color: tier == 0 ? c.success : tier == 3 ? c.textDisabled : c.textTertiary,
       ),
       title: Row(
         children: [
@@ -3296,10 +7638,11 @@ class _DeviceSheet extends StatelessWidget {
           tier == 3 ? '离线' : '正在看：${_sessionLabel(d.sessionId)}',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 11, color: tier == 3 ? Colors.white24 : Colors.white38),
+          style: TextStyle(fontSize: 11, color: tier == 3 ? c.textDisabled : c.textTertiary),
         ),
       ),
-    );
+      );
+    });
   }
 
   @override
@@ -3319,9 +7662,9 @@ class _DeviceSheet extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
                 child: Row(
                   children: [
-                    const Icon(Icons.smartphone, size: 15, color: Colors.white38),
+                    Icon(Icons.smartphone, size: 15, color: PLColors.of(context).textTertiary),
                     const SizedBox(width: 7),
-                    Text('在线设备 · ${rows.where((d) => d.online).length} 台在线', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white70)),
+                    Text('在线设备 · ${rows.where((d) => d.online).length} 台在线', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: PLColors.of(context).textSecondary)),
                   ],
                 ),
               ),

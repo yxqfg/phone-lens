@@ -1,0 +1,446 @@
+// 1.2.1 composer 原子 chip:选中的 / 命令与 @ 引用不再作为普通字符混进正文,
+// 而是前置成整块 chip(在输入框最前、光标进不去、只能整块删),发送时按
+// 「命令 → 引用 → 正文」拼回原文。
+//
+// harness 同 work_command_bubble_test:send() 有 isConnected 守卫,所以本地
+// 回环起一个只做 websocket 握手的 HttpServer,attach 后轮询探针等链路可用;
+// 业务帧全部走 sendSinkForTest / feedFrameForTest 测试缝。
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:lens_mate/core/api.dart' show LensStore;
+import 'package:lens_mate/features/work/work_screen.dart';
+import 'package:lens_mate/features/work/work_store.dart';
+
+void main() {
+  final work = WorkStore.instance;
+  final frames = <Map<String, dynamic>>[];
+  HttpServer? wsServer;
+  // 可配置的 host 应答(1.2.0 回归:残缺目录 / 冷会话降级 / ack 失败)
+  var hostCommands = <String>['compact'];
+  var mentionDegraded = false;
+  var mentionFails = false;
+
+  setUpAll(() async {
+    wsServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    wsServer!.listen((req) async {
+      try {
+        if (WebSocketTransformer.isUpgradeRequest(req)) {
+          final ws = await WebSocketTransformer.upgrade(req); // 握手后保持连接
+          ws.listen((_) {});
+        } else {
+          req.response.statusCode = 404;
+          await req.response.close();
+        }
+      } catch (_) {
+        // 单个升级失败不影响用例(tearDownAll force close 兜底)
+      }
+    });
+  });
+
+  tearDownAll(() async {
+    await wsServer?.close(force: true);
+  });
+
+  tearDown(() {
+    work.sendSinkForTest = null;
+    frames.clear();
+    hostCommands = ['compact'];
+    mentionDegraded = false;
+    mentionFails = false;
+    work.detach();
+  });
+
+  /// 自动应答器:命令目录 / mention 候选 / 发送 ack 全部即时回。
+  void autoAck(Map<String, dynamic> frame) {
+    frames.add(frame);
+    switch (frame['type']) {
+      case 'commands_list':
+        work.feedFrameForTest({
+          'type': 'work_ack',
+          'reqId': frame['reqId'],
+          'ok': true,
+          'data': {
+            'commands': [
+              for (final name in hostCommands)
+                {'name': name, 'description': '$name 说明', 'aliases': <String>[], 'attachments': false},
+            ],
+          },
+        });
+        break;
+      case 'mention_query':
+        if (mentionFails) {
+          work.feedFrameForTest({
+            'type': 'work_ack',
+            'reqId': frame['reqId'],
+            'ok': false,
+            'reason': '尚未连接该会话(请先进入会话)',
+          });
+          break;
+        }
+        work.feedFrameForTest({
+          'type': 'work_ack',
+          'reqId': frame['reqId'],
+          'ok': true,
+          'data': {
+            'files': [
+              {'path': 'lib/main.dart', 'kind': 'file'},
+              {'path': 'lib', 'kind': 'directory'},
+            ],
+            'sessions': <Map<String, dynamic>>[],
+            if (mentionDegraded) 'degraded': 'no-agent',
+          },
+        });
+        break;
+      case 'work_send':
+        work.feedFrameForTest({
+          'type': 'work_ack',
+          'reqId': frame['reqId'],
+          'ok': true,
+          'data': {'requestId': frame['requestId']},
+        });
+        break;
+    }
+  }
+
+  Future<void> pumpChat(WidgetTester tester) async {
+    late LensStore store;
+    String? subReq;
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'lens.workBeta': true,
+        'lens.activeServer': 'dev1',
+        'lens.servers': jsonEncode([
+          {
+            'id': 'dev1',
+            'name': '测试接收端',
+            'host': '127.0.0.1',
+            'port': wsServer!.port,
+            'deviceId': 'dev1',
+            'deviceName': 'n',
+            'deviceModel': 'm',
+            'token': 'tok',
+          }
+        ]),
+      });
+      store = LensStore(await SharedPreferences.getInstance());
+      work.sendSinkForTest = autoAck;
+      work.attach(store);
+      work.subscribe('S');
+      // 探针:send('/__probe__') 返回 null = 握手完成且守卫通过;探针行随即
+      // abandon 还原现场(同 work_command_bubble_test 的 attachAndAwaitLink)。
+      for (var i = 0; i < 200; i++) {
+        final r = await work.send('/__probe__');
+        if (r == null) {
+          final row = work.items.value.firstWhere((it) => it.kind == 'command' && it.text == '/__probe__');
+          work.abandonSend(row);
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final subs = frames.where((f) => f['type'] == 'session_subscribe').toList();
+      if (subs.isNotEmpty) subReq = subs.last['reqId'] as String?;
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (c) => MediaQuery(
+          // 光标无限 repeat 动画会让 pumpAndSettle 不收敛(同 iteration_ui_test)
+          data: MediaQuery.of(c).copyWith(disableAnimations: true),
+          child: WorkScreen(store: store),
+        ),
+      ),
+    ));
+    await tester.pump();
+    // 空快照封口:撤掉「电脑端正在读取会话」加载态——加载转圈是无限动画,
+    // 不喂快照的话后面每个 pumpAndSettle 都会超时。
+    work.feedFrameForTest({
+      'type': 'session_snapshot',
+      'sessionId': 'S',
+      'events': <Map<String, dynamic>>[],
+      'lastSeq': 0,
+      'hasMore': false,
+      'kind': 'full',
+      'headSeq': 0,
+      'done': true,
+      'eventTotal': 0,
+      if (subReq != null) 'reqId': subReq,
+    });
+    await tester.pump();
+  }
+
+  /// 输入框最前的原子 chip(私有类,按 runtimeType 观测)。
+  Finder chips() => find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ComposerTokenChip');
+
+  Finder field() => find.byType(TextField).first;
+
+  String fieldText(WidgetTester tester) => tester.widget<TextField>(field()).controller!.text;
+
+  Future<void> pickCommand(WidgetTester tester) async {
+    await tester.enterText(field(), '/com');
+    await tester.pump(); // controller listener → 弹面板
+    await tester.pump(); // commands_list ack 注入后的 setState
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget, reason: '命令目录应从 host ack 渲染');
+    await tester.tap(find.widgetWithText(ListTile, '/compact'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> pickFile(WidgetTester tester) async {
+    await tester.enterText(field(), '@main');
+    await tester.pump(const Duration(milliseconds: 260)); // mention debounce 200ms
+    await tester.pump();
+    expect(find.textContaining('main.dart'), findsWidgets, reason: '文件候选应从 host ack 渲染');
+    await tester.tap(find.textContaining('main.dart').last);
+    await tester.pumpAndSettle();
+  }
+
+  // 探针帧不算业务发送(attach 握手时打过 /__probe__)
+  Iterable<Map<String, dynamic>> sends() =>
+      frames.where((f) => f['type'] == 'work_send' && f['text'] != '/__probe__');
+
+  testWidgets('① 选命令 → 整块 chip 前置,正文不含 /compact;发送拼回「命令 + 正文」', (tester) async {
+    await pumpChat(tester);
+    await pickCommand(tester);
+
+    expect(chips(), findsOneWidget, reason: '选中的命令应变成原子 chip');
+    expect(fieldText(tester).trim(), isEmpty, reason: '触发 token /com 已从正文移除');
+    expect(find.descendant(of: chips().first, matching: find.text('/compact')), findsOneWidget);
+
+    await tester.enterText(field(), '补充说明');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends().single['text'], '/compact 补充说明', reason: '命令必须永远在消息最前');
+    expect(chips(), findsNothing, reason: '发送后 chip 随草稿一起清空');
+  });
+
+  testWidgets('② @ 引用选中 → chip 前置(正文只剩普通文字)', (tester) async {
+    await pumpChat(tester);
+    await pickFile(tester);
+
+    expect(chips(), findsOneWidget);
+    expect(fieldText(tester).trim(), isEmpty);
+    expect(find.descendant(of: chips().first, matching: find.text('@lib/main.dart')), findsOneWidget);
+
+    await tester.enterText(field(), '看看这个文件');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends().single['text'], '@lib/main.dart 看看这个文件');
+  });
+
+  testWidgets('③ 命令 chip 永远插在第 0 位(即使先选了引用)', (tester) async {
+    await pumpChat(tester);
+    await pickFile(tester);
+    await pickCommand(tester);
+
+    expect(chips(), findsNWidgets(2));
+    expect(find.descendant(of: chips().first, matching: find.text('/compact')), findsOneWidget,
+        reason: '命令必须排在所有引用之前');
+    expect(find.descendant(of: chips().at(1), matching: find.text('@lib/main.dart')), findsOneWidget);
+
+    await tester.enterText(field(), '整理');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    expect(sends().single['text'], '/compact @lib/main.dart 整理');
+  });
+
+  testWidgets('④ chip 只能整块删(X);删掉命令后 / 可重新弹面板', (tester) async {
+    await pumpChat(tester);
+    await pickCommand(tester);
+    expect(chips(), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(chips(), findsNothing, reason: 'X 一次删掉整块(不能只删 /compact 的某个字符)');
+    expect(fieldText(tester).trim(), isEmpty);
+
+    // 命令 chip 删掉后,/ 应重新打开目录面板
+    await tester.enterText(field(), '/com');
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget);
+  });
+
+  testWidgets('⑤ 只有 chip 没有正文时发送按钮可用,payload 就是命令本身', (tester) async {
+    await pumpChat(tester);
+    await pickCommand(tester);
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    expect(sends().single['text'], '/compact');
+  });
+
+  testWidgets('⑥ 目录候选保持正文文本(继续下钻),不立刻 chip 化', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '@lib');
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.pump();
+    await tester.tap(find.text('lib/').last);
+    await tester.pumpAndSettle();
+
+    expect(chips(), findsNothing, reason: '目录只是补全中间态');
+    expect(fieldText(tester).trim(), '@lib/', reason: '目录引用留在正文里以便接着输');
+  });
+
+  // ── 1.2.0 回归:命令目录残缺 / 删了再打 / 冷会话 @ 空 ──────────────────
+
+  testWidgets('⑦ host 只返回部分命令时,内置六命令仍然可发现(compact 不消失)', (tester) async {
+    hostCommands = ['goal']; // 模拟冷会话/注册表未就绪时的残缺返回
+    await pumpChat(tester);
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+
+    // 面板视口只懒构建前几条,断言状态里的完整目录(不依赖滚动)
+    final state = tester.state<State>(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
+    final names = ((state as dynamic).debugCommandListForTest() as List<WorkCommandInfo>)
+        .map((c) => c.name)
+        .toList();
+    expect(names, containsAll(<String>['goal', 'compact', 'export', 'feedback', 'permission', 'plan']),
+        reason: '客户端必须补齐内置命令,不能把残缺列表当权威');
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget, reason: 'compact 排序靠前,首屏必须可见');
+  });
+
+  testWidgets('⑧ 选过命令 → 整块删掉 → 再打 / 仍能看到 compact(用户报的 bug)', (tester) async {
+    await pumpChat(tester);
+    await pickCommand(tester);
+    expect(chips(), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(chips(), findsNothing);
+
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget, reason: '重复打开面板必须重新要目录,不能复用一次残缺缓存');
+  });
+
+  testWidgets('⑨ 会话未激活:host 降级返回工作目录文件,面板显示原因', (tester) async {
+    mentionDegraded = true; // degraded:"no-agent" + files
+    await pumpChat(tester);
+    await tester.enterText(field(), '@main');
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.pump();
+
+    expect(find.textContaining('尚未激活该会话'), findsOneWidget, reason: '降级必须告诉用户原因');
+    expect(find.textContaining('main.dart'), findsWidgets, reason: '工作目录文件仍要列出来(不再是空面板)');
+  });
+
+  testWidgets('⑩ mention ack 失败不再伪装成「无匹配」', (tester) async {
+    mentionFails = true;
+    await pumpChat(tester);
+    await tester.enterText(field(), '@main');
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.pump();
+
+    expect(find.textContaining('候选读取失败'), findsOneWidget);
+    expect(find.text('无匹配'), findsNothing);
+  });
+
+  testWidgets('⑪ chip 条在输入框外(正文独占整行,不再被挤到右侧)', (tester) async {
+    await pumpChat(tester);
+    await pickCommand(tester);
+
+    expect(chips(), findsOneWidget);
+    // ① chip 不是输入框的后代:占用输入框内宽度就会把正文挤成窄条(用户实测
+    //    报的排版 bug)
+    expect(find.descendant(of: field(), matching: chips()), findsNothing,
+        reason: 'chip 不能再排在 TextField 内部与正文争宽');
+    // ② chip 在输入框上方、左缘与输入框同栏对齐(不是被挤到右侧)
+    final chipRect = tester.getRect(chips().first);
+    final fieldRect = tester.getRect(field());
+    expect(chipRect.bottom, lessThanOrEqualTo(fieldRect.top), reason: 'chip 条应位于输入框上方(附件缩略图之下)');
+    expect(chipRect.left, lessThan(fieldRect.left), reason: 'chip 条左缘应贴 composer 左栏,而不是从输入框中部起算');
+    // ③ 正文拿到整个输入框宽度:n 个 chip 也不影响
+    await tester.enterText(field(), '补充说明');
+    await tester.pump();
+    expect(tester.getRect(field()).left, fieldRect.left, reason: '正文左缘不随 chip 数量偏移');
+    expect(tester.getRect(field()).width, fieldRect.width, reason: '正文宽度不随 chip 数量收窄');
+  });
+
+  // ── 1.2.0 附件入口:+ 号二级菜单 / 文件草稿条 / 文件随发送上送 ────────────
+
+  /// 「+」入口按钮(常驻 + 号,不再是图片图标)
+  Finder plusButton() => find.byIcon(Icons.add_circle_outline);
+
+  testWidgets('⑫ 「+」弹出两个子选项:添加图片 / 添加文件', (tester) async {
+    await pumpChat(tester);
+    expect(plusButton(), findsOneWidget, reason: 'composer 左下角应只有一个 + 号入口');
+
+    await tester.tap(plusButton());
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(ListTile, '添加图片'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, '添加文件'), findsOneWidget);
+    // 图片的两个来源不该出现在第一层(避免三类来源混在一张列表里)
+    expect(find.widgetWithText(ListTile, '从相册选图'), findsNothing);
+    expect(find.widgetWithText(ListTile, '取景拍一张'), findsNothing);
+  });
+
+  testWidgets('⑬ 「添加图片」进第二层:相册 / 取景两个来源都还在', (tester) async {
+    await pumpChat(tester);
+    await tester.tap(plusButton());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, '添加图片'));
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(ListTile, '从相册选图'), findsOneWidget, reason: '原有的相册来源不能丢');
+    expect(find.widgetWithText(ListTile, '取景拍一张'), findsOneWidget, reason: '原有的取景来源不能丢');
+  });
+
+  testWidgets('⑭ 文件草稿进缩略图条、并随发送上送 files[]', (tester) async {
+    await pumpChat(tester);
+
+    // 直接注入草稿:文件选择器要走系统 UI,测试里没有可点路径,这里只锁
+    // 草稿条→发送帧这一段(选择动作本身由 _pickFiles 负责,不在 widget 层测)
+    final state = tester.state<State>(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
+    (state as dynamic).debugAddDraftFileForTest(
+      Uint8List.fromList(List<int>.filled(12, 65)),
+      'spec.pdf',
+    );
+    await tester.pump();
+
+    expect(find.text('spec.pdf'), findsOneWidget, reason: '文件应在缩略图条里出现');
+    // 只有文件没有正文也能发
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    final sent = sends().single;
+    expect(sent['text'], isEmpty);
+    final files = (sent['files'] as List).cast<Map>();
+    expect(files.length, 1);
+    expect(files.single['name'], 'spec.pdf');
+    expect(base64Decode(files.single['data'] as String).length, 12);
+    // 草稿条清空——但文件名字仍可见:它已经在乐观消息气泡的文件卡片里了
+    expect(
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_AttachmentBar'),
+      findsNothing,
+      reason: '发送后草稿条必须清空',
+    );
+    expect(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_BubbleFile'), findsOneWidget,
+        reason: '文件应作为消息气泡里的附件卡片出现');
+  });
+
+  testWidgets('⑮ 命令与文件互斥(命令消息不能带附件)', (tester) async {
+    await pumpChat(tester);
+    final state = tester.state<State>(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
+    (state as dynamic).debugAddDraftFileForTest(Uint8List.fromList([1, 2, 3]), 'a.txt');
+    await tester.pump();
+    await pickCommand(tester);
+
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), isEmpty, reason: '命令 + 附件必须被拦下,不能把附件塞进命令消息');
+    expect(find.textContaining('不能附带附件'), findsOneWidget);
+    expect(find.text('a.txt'), findsOneWidget, reason: '被拦下时草稿必须保留');
+  });
+}

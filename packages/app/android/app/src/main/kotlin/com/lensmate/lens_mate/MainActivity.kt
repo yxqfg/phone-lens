@@ -5,8 +5,10 @@ import android.content.Intent
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -26,10 +28,18 @@ import java.io.File
  * `lensmate/openwith.open` shows the system app chooser for a downloaded
  * work-directory file — see [openWithChooser] for why the open_filex plugin
  * can't be used for this.
+ *
+ * `lensmate/filepicker.pickFiles` opens the Storage Access Framework document
+ * picker and returns name + bytes for each chosen file.
  */
 class MainActivity : FlutterActivity() {
     private val channelName = "lensmate/jpeg"
     private val openWithChannel = "lensmate/openwith"
+    private val filePickerChannel = "lensmate/filepicker"
+
+    /** In-flight SAF pick; one at a time (a second request supersedes the first). */
+    private var pendingPick: MethodChannel.Result? = null
+    private var pendingPickMultiple = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -86,6 +96,82 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, filePickerChannel).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "pickFiles" -> {
+                    if (pendingPick != null) {
+                        // A previous picker is still on screen; fail the new call
+                        // rather than resolve the old result with the wrong data.
+                        result.error("BUSY", "a file picker is already open", null)
+                        return@setMethodCallHandler
+                    }
+                    val args = call.arguments as? Map<*, *>
+                    pendingPickMultiple = (args?.get("multiple") as? Boolean) ?: true
+                    pendingPick = result
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        if (pendingPickMultiple) {
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                    }
+                    try {
+                        startActivityForResult(intent, REQ_PICK_FILES)
+                    } catch (e: ActivityNotFoundException) {
+                        pendingPick = null
+                        result.error("NO_PICKER", "no document picker available: ${e.message}", null)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQ_PICK_FILES) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val result = pendingPick ?: return
+        pendingPick = null
+        if (resultCode != RESULT_OK || data == null) {
+            result.success(emptyList<Map<String, Any>>()) // user cancelled
+            return
+        }
+        try {
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            val out = mutableListOf<Map<String, Any>>()
+            for (uri in uris) {
+                val name = displayNameOf(uri) ?: "file"
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
+                out.add(mapOf("name" to name, "bytes" to bytes))
+            }
+            result.success(out)
+        } catch (e: Exception) {
+            result.error("READ_FAILED", e.message, null)
+        }
+    }
+
+    /** Display name for a SAF document URI (falls back to the last path segment). */
+    private fun displayNameOf(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return c.getString(idx)
+            }
+        }
+        return uri.lastPathSegment
+    }
+
+    private companion object {
+        const val REQ_PICK_FILES = 0x4C31
     }
 
     /**

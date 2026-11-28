@@ -50,6 +50,37 @@ export function isAllowedHost(req: IncomingMessage): boolean {
 }
 
 /**
+ * Origin gate for the loopback token-free endpoints (R5-01: the DNS-rebinding
+ * Host shield above cannot see a hostile page that dials 127.0.0.1 directly —
+ * its Host header IS loopback — but every BROWSER request carries an Origin
+ * header naming the page it came from). When an Origin header is present:
+ *   - `dsh-app:` (the desktop shell's privileged scheme) passes — same
+ *     privilege class corsFor already echoes for;
+ *   - otherwise its host must be loopback (localhost / 127.0.0.1 / ::1), i.e.
+ *     the dsh Web UI page on another local port. Any other origin = a foreign
+ *     page reading pairing codes or pairing itself → refused.
+ * No Origin header = a non-browser client (the phone App, curl, the desktop
+ * HTTP probes) — allowed, unchanged from today.
+ */
+export function isLoopbackOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (typeof origin !== "string" || origin === "") return true;
+  try {
+    const u = new URL(origin);
+    // privileged desktop-shell scheme first (URL parses it, but its "host" is
+    // a bundle id, not a hostname — never run it through the loopback check)
+    if (u.protocol === "dsh-app:") return true;
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    // Origin: "null" (sandboxed iframe / file:// page) fails the URL parse or
+    // the protocol check above — refused, which is the point.
+    const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "::ffff:127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * CORS for the dsh Web UI page (served on another loopback port, or the
  * desktop shell's `dsh-app://` origin) so it can fetch /qr.json and /status
  * from this receiver. Only same-machine origins are echoed — a foreign page

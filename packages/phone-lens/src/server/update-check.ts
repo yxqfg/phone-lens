@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 // for real on 2026-11-04 (edit bumped an old release's updated time and the
 // App/host all reported v1.0.0 as newest). The list endpoint is ordered by
 // creation date; picking the highest tag client-side is immune to that.
-const GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=10&direction=desc";
+const GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=100&direction=desc";
 /** A fresh result suppresses further API calls for 12h (host sits open all day). */
 const OK_TTL_MS = 12 * 60 * 60 * 1000;
 /** A failed check retries after 30min instead of hammering the API per panel-open. */

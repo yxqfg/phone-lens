@@ -12,6 +12,8 @@ import 'features/history/history_screen.dart';
 import 'features/pair/pair_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/work/work_screen.dart';
+import 'ui/breakpoints.dart';
+import 'ui/theme_tokens.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,8 +30,51 @@ Future<void> main() async {
   await UploadQueue.instance.init(store);
   // periodic send-history wipe selected by the user (startup / daily / …)
   await store.maybeAutoCleanHistory();
+  // Seed the theme-mode notifier from prefs BEFORE the first frame, so the
+  // MaterialApp the user sees on launch already matches the stored choice
+  // (the top-level notifier can't read the store by itself — see its doc).
+  globalThemeMode.value = store.themeMode;
   runApp(LensApp(store: store));
 }
+
+/// R6 theme mapping: persisted string ('system'/'light'/'dark') → ThemeMode.
+/// Unknown values can't reach here (LensStore.themeMode degrades to system),
+/// but the default arm keeps it safe anyway.
+ThemeMode _resolveThemeMode(String v) => switch (v) {
+      LensStore.themeLight => ThemeMode.light,
+      LensStore.themeDark => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+
+/// Light theme (R6): same brand seed as dark; the key ColorScheme slots are
+/// pinned explicitly to the PLColors light tokens so Material defaults (bars,
+/// sheets, chips) stay coherent with the bubble/card palette instead of
+/// drifting with fromSeed's generated shades.
+final ThemeData _lightTheme = ThemeData(
+  brightness: Brightness.light,
+  useMaterial3: true,
+  colorScheme: ColorScheme.fromSeed(
+    seedColor: const Color(0xFF3B7CB5),
+    brightness: Brightness.light,
+  ).copyWith(
+    primary: PLColors.light().accent,
+    surface: PLColors.light().containerBg,
+    onSurface: PLColors.light().textPrimary,
+    onSurfaceVariant: PLColors.light().textSecondary,
+    outline: PLColors.light().divider,
+    outlineVariant: PLColors.light().divider,
+    error: PLColors.light().danger,
+  ),
+  scaffoldBackgroundColor: PLColors.light().scaffoldBg,
+);
+
+/// Dark theme: the previous single `theme:` config moved in verbatim — dark
+/// look-and-feel stays exactly as shipped (甲组契约 C10: 深色档观感不变).
+final ThemeData _darkTheme = ThemeData(
+  brightness: Brightness.dark,
+  colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3B7CB5), brightness: Brightness.dark),
+  useMaterial3: true,
+);
 
 class LensApp extends StatelessWidget {
   final LensStore store;
@@ -37,16 +82,20 @@ class LensApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'PhoneLens',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3B7CB5), brightness: Brightness.dark),
-        useMaterial3: true,
+    // LensApp is a StatelessWidget and HomeScreen._refresh can't reach above
+    // it, so the only way a settings change re-themes the app live is this
+    // top-level notifier subscription (R6 机制骨架, verdict-5 方案 A).
+    return ValueListenableBuilder<String>(
+      valueListenable: globalThemeMode,
+      builder: (context, mode, _) => MaterialApp(
+        title: 'PhoneLens',
+        debugShowCheckedModeBanner: false,
+        theme: _lightTheme,
+        darkTheme: _darkTheme,
+        themeMode: _resolveThemeMode(mode),
+        home: HomeScreen(store: store),
+        navigatorObservers: [routeObserver],
       ),
-      home: HomeScreen(store: store),
-      navigatorObservers: [routeObserver],
     );
   }
 }
@@ -71,10 +120,17 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _maybeAutoCheckUpdate() async {
     final info = await checkForUpdate();
     if (!mounted) return;
-    final newer = info?.isNewer ?? false;
+    if (info == null) {
+      // Check FAILED (host unreachable / network error): leave the badge
+      // untouched — clearing it here would wrongly un-flag a newer release
+      // the user could still install. Only a successful check that reports
+      // no newer release clears the badge (below).
+      return;
+    }
+    final newer = info.isNewer;
     await widget.store.setUpdateAvailable(newer);
     globalUpdateAvailable.value = newer;
-    if (info == null || !info.isNewer || !mounted || _updateDialogShown) return;
+    if (!info.isNewer || !mounted || _updateDialogShown) return;
     if (widget.store.updateSnoozedToday) return; // 今日忽略 in effect
     _updateDialogShown = true;
     await showUpdateDialog(context, info, onSnoozeToday: widget.store.snoozeUpdateForToday);
@@ -152,6 +208,38 @@ class _HomeScreenState extends State<HomeScreen> {
     if (_tab < 0) {
       _tab = 0;
       homeTab.value = _tab;
+    }
+    // Wide layouts (PC / landscape window, isWideLayout): side NavigationRail
+    // instead of the bottom NavigationBar. Publishes through the same
+    // homeTab channel as the bar below, so tab-aware listeners (viewfinder
+    // camera gating, work bounce-back) stay in sync either way.
+    if (isWideLayout(
+      MediaQuery.sizeOf(context).width,
+      MediaQuery.sizeOf(context).height,
+    )) {
+      return Scaffold(
+        body: Row(
+          children: [
+            NavigationRail(
+              selectedIndex: _tab,
+              onDestinationSelected: (i) {
+                homeTab.value = i; // single publish channel (see bar below)
+              },
+              labelType: NavigationRailLabelType.all,
+              destinations: destinations
+                  .map(
+                    (d) => NavigationRailDestination(
+                      icon: d.icon,
+                      label: Text(d.label),
+                    ),
+                  )
+                  .toList(),
+            ),
+            const VerticalDivider(width: 1),
+            Expanded(child: IndexedStack(index: _tab, children: pages)),
+          ],
+        ),
+      );
     }
     return Scaffold(
       body: IndexedStack(index: _tab, children: pages),

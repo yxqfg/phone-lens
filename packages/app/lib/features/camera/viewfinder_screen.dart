@@ -20,6 +20,9 @@ import '../../core/routes.dart';
 import '../../core/global_link.dart';
 import '../../core/upload_queue.dart';
 import '../../ui/background_art.dart';
+// A组断点契约（只读引用）：isWideLayout(width, height) — 宽>高 或 width>=600。
+// 该文件由 A 组新建，构建门统一验证签名。
+import '../../ui/breakpoints.dart';
 import '../pair/pair_screen.dart';
 import '../upload/upload_queue_screen.dart';
 import 'crop_screen.dart';
@@ -100,6 +103,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   CameraSocket? _socket;
   LensLinkState _link = LensLinkState.disconnected;
   StreamSubscription? _cmdSub;
+  // R3-01: socket.states 的订阅必须可取消 — 不存引用则 rebind/dispose 后
+  // 旧订阅随关闭中的 socket 悬挂泄漏（_cmdSub 同模式，cancel 点两处对齐）。
+  StreamSubscription? _stateSub;
   DateTime _lastFramePushed = DateTime.now();
   final _encoder = PreviewEncoder();
   // real per-second fps (window counter reset every second — the old
@@ -297,6 +303,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   bool _jpegStreamMode = false;
 
   Future<void> _initCamera() async {
+    // R3-03: delayed retries / queued microtasks can land after unmount —
+    // never open the camera (or setState) from a disposed State.
+    if (!mounted) return;
     // Idle auto-off fired earlier: every PASSIVE path lands here (crop-screen
     // return, app foreground, tab return) and must NOT re-open the camera.
     // Only the explicit user taps clear _autoClosed first.
@@ -401,7 +410,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       _cameraInitBusy = false;
       if (_cameraInitPending) {
         _cameraInitPending = false;
-        scheduleMicrotask(_initCamera);
+        // R3-03: the microtask runs after this frame — an unmounted State
+        // must not re-enter _initCamera (its setState would throw)
+        if (mounted) scheduleMicrotask(_initCamera);
       }
     }
   }
@@ -499,7 +510,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       appVersion: _appVersion,
     );
     _socket = socket;
-    socket.states.listen((st) {
+    // cancel the PREVIOUS socket's states subscription before taking the new
+    // one (same leak pattern the _cmdSub cancel below covers)
+    _stateSub?.cancel();
+    _stateSub = socket.states.listen((st) {
       // identity guard: a rebind (new pairing / autoSelect) closes the OLD
       // socket, whose late `disconnected` event must not paint the NEW link's
       // UI red or trigger autoSelect cascades — without this the header stuck
@@ -1400,6 +1414,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     routeObserver.unsubscribe(this);
     homeTab.removeListener(_onHomeTabChanged);
     _accelSub?.cancel();
+    _stateSub?.cancel();
     _cmdSub?.cancel();
     _fpsTimer?.cancel();
     _idleTimer?.cancel();
@@ -1420,6 +1435,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   @override
   Widget build(BuildContext context) {
+    // F-B1 响应式断点入口：竖屏锁定下手机窗口恒为窄屏（isWideLayout=false，
+    // 各分支保持原样）；宽窗口（平板/折叠屏展开/桌面，宽>高或宽>=600）走横宽
+    // 分支。窗口尺寸变化经 MediaQuery 依赖自动重建，didChangeMetrics 里的
+    // setState 兜底旋转瞬间的那一帧。
+    final wide = isWideLayout(
+      MediaQuery.of(context).size.width,
+      MediaQuery.of(context).size.height,
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Column(
@@ -1458,7 +1481,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                           ),
                         ),
                       )
-                    : _previewOrEmpty(),
+                    : _previewOrEmpty(wide),
                 // idle-shutdown notice: full black veil OVER the (dead) preview
                 // area, UNDER the shutter chrome so the user can revive without
                 // hunting for a hidden control.
@@ -1474,7 +1497,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                 // armed == null → shrink branch owns the visibility.
                 Positioned(
                     top: 8,
-                    left: 8,
+                    // R2-08: 横宽窗口挖孔/cutout 常在侧边 — 用侧向 inset 锚
+                    // 定，竖屏 padding.left 通常为 0，行为不变。
+                    left: 8 + MediaQuery.of(context).padding.left,
                     // NOT full-width: this banner sits ABOVE the preview stack
                     // in z-order, and the preview's top-right column (flash /
                     // lens / zoom, right:12) lived under a right:8 banner —
@@ -1522,10 +1547,15 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                 // chrome lives here (not inside the camera stack) so the
                 // shutter stays reachable in EVERY state — including the idle
                 // shutdown, where reviving the camera is the whole point.
+                // R2-06: SafeArea(top:false) 让快门条避开底部手势条/圆角
+                // （写法与 crop_screen 的底部条一致）。
                 if (_cameraError == null)
                   Align(
                     alignment: Alignment.bottomCenter,
-                    child: _chromeBar(),
+                    child: SafeArea(
+                      top: false,
+                      child: _chromeBar(wide),
+                    ),
                   ),
               ],
             ),
@@ -1550,10 +1580,22 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
         color: const Color(0xEE101418),
         child: Row(
+          // R2-09: 服务器名包 Flexible 后未用满的 flex 份额若留在主轴，
+          // spaceEvenly 会把它摊成间隙推开整条 Row；start 保持现状视觉
+          // （Expanded 吃满时 spaceEvenly 的间隙本就恒为 0）。
+          mainAxisAlignment: MainAxisAlignment.start,
           children: [
             Icon(Icons.circle, size: 9, color: linkColor),
             const SizedBox(width: 6),
-            Text(s == null ? '未配对' : (s.name), style: const TextStyle(fontSize: 12, color: Colors.white)),
+            // R2-09: 超长服务器名不再撑爆状态条 — 溢出省略。
+            Flexible(
+              child: Text(
+                s == null ? '未配对' : (s.name),
+                style: const TextStyle(fontSize: 12, color: Colors.white),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
             const SizedBox(width: 10),
             // persistent push-state icon: streaming vs paused-by-host
             Icon(
@@ -1586,14 +1628,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   /// Show the live camera frame only when actually linked; otherwise a
   /// friendly "not connected" empty state with the dimmed illustration.
-  Widget _previewOrEmpty() {
+  Widget _previewOrEmpty(bool wide) {
     if (_link != LensLinkState.connected) {
       // the badge floats over the empty state too — offline shots are exactly
       // when "what's waiting to upload" matters most
       return Stack(children: [_disconnectedEmpty(), _queueBadge()]);
     }
     if (cameraReadyCheck && _camera != null) {
-      return _previewArea(_camera!);
+      return _previewArea(_camera!, wide);
     }
     // connected but camera still initialising
     return Stack(
@@ -1733,9 +1775,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   Widget _focusIndicator() {
     if (_focusLocal == null || !_showFocus) return const SizedBox.shrink();
+    // R2-10: 贴边点击时把 44px 框整个留在层内（与 _onFocusTap 同一基准尺寸
+    // — 手势层大小，LayoutBuilder 尚未首跑时退回窗口尺寸）。
+    final size = _gestureLayerSize.width > 0 ? _gestureLayerSize : MediaQuery.of(context).size;
+    final dx = _focusLocal!.dx.clamp(22.0, size.width - 22).toDouble();
+    final dy = _focusLocal!.dy.clamp(22.0, size.height - 22).toDouble();
     return Positioned(
-      left: _focusLocal!.dx - 22,
-      top: _focusLocal!.dy - 22,
+      left: dx - 22,
+      top: dy - 22,
       child: Container(
         width: 44,
         height: 44,
@@ -1978,7 +2025,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     );
   }
 
-  Widget _previewArea(CameraController c) {
+  Widget _previewArea(CameraController c, bool wide) {
     final ps = c.value.previewSize;
     final w = (ps?.width ?? 360).toDouble();
     final hh = (ps?.height ?? 640).toDouble();
@@ -1992,10 +2039,19 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       children: [
         // black letterbox bars come from the scaffold background
         Center(
-          child: AspectRatio(
-            aspectRatio: aspect,
-            child: CameraPreview(c),
-          ),
+          child: wide
+              // R2-02: 横宽分支按传感器帧的宽高比换算 — 竖幅 texture 旋转
+              // 90° 成横幅（RotatedBox 交换布局约束，比例互补故不变形），
+              // 在可视区内最大化铺满，多余方向留黑边（与窄屏 letterbox 同
+              // 语义）。手机竖屏恒走下方原分支，零变化。
+              ? AspectRatio(
+                  aspectRatio: longSide / shortSide,
+                  child: RotatedBox(quarterTurns: 1, child: CameraPreview(c)),
+                )
+              : AspectRatio(
+                  aspectRatio: aspect,
+                  child: CameraPreview(c),
+                ),
         ),
         // one gesture layer for tap-to-focus / long-press-lock / pinch-zoom:
         // the arena sorts them out (tap wins a still single finger, scale wins
@@ -2022,22 +2078,43 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // disappears when the lock is released (refocus tap clears _focusLocked)
         if (_focusLocked) _focusLockBanner(),
         // top-right column: queue badge → flash toggle → lens switch → zoom
-        // pill, stacked in ONE Positioned so they never overlap each other
-        Positioned(
-          top: 12,
-          right: 12,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _queueBadgeContent(),
-              const SizedBox(height: 8),
-              _flashButton(),
-              _lensButton(),
-              _zoomPill(),
-            ],
+        // pill, stacked in ONE Positioned so they never overlap each other.
+        // R2-03: 横宽分支改为右缘垂直居中（StackFit.expand 下 Align 占满全
+        // 层），避免贴顶撞状态元素；窄屏保持贴顶原样。
+        if (wide)
+          Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _queueBadgeContent(),
+                  const SizedBox(height: 8),
+                  _flashButton(),
+                  _lensButton(),
+                  _zoomPill(),
+                ],
+              ),
+            ),
+          )
+        else
+          Positioned(
+            top: 12,
+            right: 12,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _queueBadgeContent(),
+                const SizedBox(height: 8),
+                _flashButton(),
+                _lensButton(),
+                _zoomPill(),
+              ],
+            ),
           ),
-        ),
       ],
     );
   }
@@ -2072,12 +2149,22 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// Shutter bar (相册/裁剪/快门/启动预览/设为主机). Rendered OUTSIDE the camera
   /// stack, at the bottom of the viewfinder in every non-error state, so the
   /// camera can always be (re)started from where the user already is.
-  Widget _chromeBar() {
-    final shutter = _physLandscape ? 54.0 : 78.0;
+  Widget _chromeBar(bool wide) {
+    // R2-04: compact/rotate 判定改为「屏幕方向（isWideLayout）与传感器
+    // _physLandscape 结合」。_physLandscape（竖屏锁定下横持手机的有意设计，
+    // 见 _initOrientation）原样保留并继续参与判定；宽窗口本身已是横屏，
+    // 同样走 compact，但图标不需要转 90°（rotate 只属"窗口竖、握持横"的
+    // 手机横持场景）。
+    final compact = wide || _physLandscape;
+    final rotate = _physLandscape && !wide;
+    final shutter = compact ? 54.0 : 78.0;
+    // min 模式下 spaceEvenly 没有剩余空间可分，子项原本紧贴 — 补显式间距
+    // （max 模式不插入，children 与原布局逐项一致，竖屏零变化）。
+    final gap = compact ? const SizedBox(width: 12) : null;
     return Container(
       padding: EdgeInsets.symmetric(
-        vertical: _physLandscape ? 6 : 14,
-        horizontal: _physLandscape ? 12 : 18,
+        vertical: compact ? 6 : 14,
+        horizontal: compact ? 12 : 18,
       ),
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -2087,23 +2174,25 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         ),
       ),
       child: Row(
-        mainAxisSize: _physLandscape ? MainAxisSize.min : MainAxisSize.max,
+        mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
           _chromeButton(
-            compact: _physLandscape,
-            rotate: _physLandscape,
+            compact: compact,
+            rotate: rotate,
             icon: Icons.photo_library_outlined,
             label: '相册',
             onTap: _pickFromGallery,
           ),
+          if (gap != null) gap,
           _chromeButton(
-            compact: _physLandscape,
-            rotate: _physLandscape,
+            compact: compact,
+            rotate: rotate,
             icon: _cropBeforeSend ? Icons.crop : Icons.crop_free,
             label: _cropBeforeSend ? '裁剪:开' : '裁剪:关',
             onTap: () => setState(() => _cropBeforeSend = !_cropBeforeSend),
           ),
+          if (gap != null) gap,
           GestureDetector(
             onTap: !_sending ? _shutterTap : null,
             child: Container(
@@ -2111,10 +2200,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
               height: shutter,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: _physLandscape ? 3 : 4),
+                border: Border.all(color: Colors.white, width: compact ? 3 : 4),
               ),
               child: Padding(
-                padding: EdgeInsets.all(_physLandscape ? 4 : 6),
+                padding: EdgeInsets.all(compact ? 4 : 6),
                 child: _sending
                     ? const CircularProgressIndicator(color: Colors.white)
                     : Container(
@@ -2126,16 +2215,18 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
               ),
             ),
           ),
+          if (gap != null) gap,
           _chromeButton(
-            compact: _physLandscape,
-            rotate: _physLandscape,
+            compact: compact,
+            rotate: rotate,
             icon: _streaming ? Icons.videocam : Icons.videocam_off_outlined,
             label: _streaming ? '停止预览' : '启动预览',
             onTap: _previewTap,
           ),
+          if (gap != null) gap,
           _chromeButton(
-            compact: _physLandscape,
-            rotate: _physLandscape,
+            compact: compact,
+            rotate: rotate,
             icon: Icons.cast_connected,
             label: '设为主机',
             onTap: _socket != null ? _makeMainTap : null,
@@ -2223,10 +2314,14 @@ class _TopToastState extends State<TopToast> {
 
   @override
   Widget build(BuildContext context) {
+    // R2-07: 横宽窗口挖孔/cutout 多在侧边 — 用侧向 inset 收窄横向范围，
+    // 避免与挖孔重叠；竖屏保持 0 边距原样。
+    final mq = MediaQuery.of(context);
+    final wide = isWideLayout(mq.size.width, mq.size.height);
     return Positioned(
-      top: MediaQuery.of(context).padding.top + 12,
-      left: 0,
-      right: 0,
+      top: mq.padding.top + 12,
+      left: wide ? mq.padding.left : 0,
+      right: wide ? mq.padding.right : 0,
       child: IgnorePointer(
         child: Center(
           child: AnimatedOpacity(

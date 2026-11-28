@@ -17,7 +17,7 @@ import { compareVersions } from "./update-check.js";
 // (rename, reformat) would surface a stale APK as current (hit for real on
 // 2026-11-04, see update-check.ts). Ordered by creation date; we pick the
 // highest tag client-side.
-const GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=10&direction=desc";
+const GITEE_RELEASES_API = "https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=100&direction=desc";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 6000;
 

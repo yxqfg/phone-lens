@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -8,7 +6,9 @@ import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
 import '../pair/pair_screen.dart';
 import '../work/work_store.dart';
+import '../../ui/theme_tokens.dart';
 import 'settings_screen.dart' show SectionHeader;
+import 'storage_settings_page.dart';
 
 /// The settings screen collapsed into a few entry points; each page here
 /// keeps the original tiles and behaviour verbatim, just regrouped.
@@ -83,7 +83,7 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
               onTap: () => Navigator.pop(ctx, 'rename'),
             ),
             ListTile(
-              leading: const Icon(Icons.delete_outline, color: Colors.red),
+              leading: Icon(Icons.delete_outline, color: PLColors.of(ctx).danger),
               title: const Text('删除此配对'),
               onTap: () => Navigator.pop(ctx, 'delete'),
             ),
@@ -153,13 +153,13 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
           const SectionHeader('已配对电脑'),
           ValueListenableBuilder<LensLinkState>(
             valueListenable: globalLink,
-            builder: (_, link, __) => Column(
+            builder: (context, link, __) => Column(
               children: [
                 for (final s in servers)
                   ListTile(
                     leading: Icon(
                       activeId == s.id ? Icons.computer : Icons.computer_outlined,
-                      color: activeId == s.id ? Colors.green : null,
+                      color: activeId == s.id ? PLColors.of(context).success : null,
                     ),
                     title: Text(s.name),
                     subtitle: Text('${s.host}:${s.port}'),
@@ -170,20 +170,20 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
                   ),
                 if (activeId != null)
                   Builder(
-                    builder: (_) {
+                    builder: (ctx) {
                       final mismatch = _hostVersion != null && _appVersion != null && _hostVersion != _appVersion;
                       return ListTile(
                         dense: true,
                         leading: Icon(
                           mismatch ? Icons.warning_amber_rounded : Icons.verified_user_outlined,
                           size: 20,
-                          color: mismatch ? const Color(0xFFD9A441) : Colors.white38,
+                          color: mismatch ? PLColors.of(ctx).warning : PLColors.of(ctx).textTertiary,
                         ),
-                        title: Text('电脑端版本', style: TextStyle(color: mismatch ? const Color(0xFFD9A441) : null)),
+                        title: Text('电脑端版本', style: TextStyle(color: mismatch ? PLColors.of(ctx).warning : null)),
                         subtitle: mismatch
-                            ? const Text('两端版本不一致,建议两端同时更新', style: TextStyle(color: Color(0xFFD9A441), fontSize: 11))
+                            ? Text('两端版本不一致,建议两端同时更新', style: TextStyle(color: PLColors.of(ctx).warning, fontSize: 11))
                             : null,
-                        trailing: Text(_hostVersion ?? '—', style: const TextStyle(color: Colors.white70)),
+                        trailing: Text(_hostVersion ?? '—', style: TextStyle(color: PLColors.of(ctx).textSecondary)),
                       );
                     },
                   ),
@@ -315,7 +315,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
             leading: const Icon(Icons.timer_outlined),
             title: const Text('空闲自动关闭相机'),
             subtitle: const Text('长时间无拍摄时自动关闭摄像头与预览(降温省电);点拍摄键或「启动预览」立即恢复'),
-            trailing: Text(_idleLabel, style: const TextStyle(color: Colors.white70)),
+            trailing: Text(_idleLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
             onTap: _pickIdleTimeout,
           ),
           const SectionHeader('画面'),
@@ -340,7 +340,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           ListTile(
             title: const Text('唤醒后对焦等待'),
             subtitle: const Text('摄像头从休眠被远程请求唤醒后,先等待自动对焦收敛再拍,避免糊片;0 为直接拍'),
-            trailing: Text(_wakeFocusLabel, style: const TextStyle(color: Colors.white70)),
+            trailing: Text(_wakeFocusLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
             onTap: _pickWakeFocusDelay,
           ),
           const SectionHeader('裁剪'),
@@ -387,11 +387,11 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
                 if (mounted) setState(() {});
               },
             ),
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text(
               '仅影响电脑端实时取景;照片画质由上传画质决定,切换立即生效。',
-              style: TextStyle(color: Colors.white38, fontSize: 12),
+              style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 12),
             ),
           ),
         ],
@@ -407,7 +407,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           leading: const Icon(Icons.crop),
           title: const Text('默认裁剪范围'),
           subtitle: Text('进入裁剪页面时,默认框选图片中心区域的 ${(ratio * 100).round()}%'),
-          trailing: Text('${(ratio * 100).round()}%', style: const TextStyle(color: Colors.white70)),
+          trailing: Text('${(ratio * 100).round()}%', style: TextStyle(color: PLColors.of(context).textSecondary)),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -435,7 +435,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           leading: const Icon(Icons.open_with),
           title: const Text('裁剪手柄大小'),
           subtitle: const Text('裁剪框四角控制手柄的显示尺寸与交互命中半径'),
-          trailing: Text('${hs.round()}px', style: const TextStyle(color: Colors.white70)),
+          trailing: Text('${hs.round()}px', style: TextStyle(color: PLColors.of(context).textSecondary)),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -537,7 +537,7 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
             leading: const Icon(Icons.auto_delete_outlined),
             title: const Text('定期自动清除历史'),
             subtitle: const Text('按周期删除全部发送记录与留档图片;不影响配对与连接记忆'),
-            trailing: Text(_cleanLabel, style: const TextStyle(color: Colors.white70)),
+            trailing: Text(_cleanLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
             onTap: _pickAutoClean,
           ),
         ],
@@ -548,18 +548,21 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
 
 /// Connection state chip shared by the settings entry list and the
 /// connection page's device tiles.
-Chip linkChip(LensLinkState link) {
-  final (label, color) = switch (link) {
-    LensLinkState.connected => ('已连接', Colors.green),
-    LensLinkState.connecting => ('连接中', Colors.lightBlue),
-    LensLinkState.disconnected => ('未连接', Colors.white38),
-  };
-  return Chip(
-    label: Text(label, style: TextStyle(color: color, fontSize: 12)),
-    visualDensity: VisualDensity.compact,
-    side: BorderSide(color: color),
-    backgroundColor: color.withValues(alpha: 0.12),
-  );
+Widget linkChip(LensLinkState link) {
+  return Builder(builder: (context) {
+    final c = PLColors.of(context);
+    final (label, color) = switch (link) {
+      LensLinkState.connected => ('已连接', c.success),
+      LensLinkState.connecting => ('连接中', c.accent),
+      LensLinkState.disconnected => ('未连接', c.textTertiary),
+    };
+    return Chip(
+      label: Text(label, style: TextStyle(color: color, fontSize: 12)),
+      visualDensity: VisualDensity.compact,
+      side: BorderSide(color: color),
+      backgroundColor: color.withValues(alpha: 0.12),
+    );
+  });
 }
 
 /// Quality label helper for the capture entry's summary line.
@@ -589,6 +592,91 @@ String historyModeLabel(String mode) => switch (mode) {
   _ => mode,
 };
 
+/// Theme-mode label helper for the display entry's summary line.
+String themeModeLabel(String mode) => switch (mode) {
+  LensStore.themeSystem => '跟随系统',
+  LensStore.themeLight => '浅色',
+  LensStore.themeDark => '深色',
+  _ => '跟随系统',
+};
+
+/// 显示 — app-wide theme mode (system / light / dark; R6).
+class DisplaySettingsPage extends StatefulWidget {
+  final LensStore store;
+  const DisplaySettingsPage({super.key, required this.store});
+
+  @override
+  State<DisplaySettingsPage> createState() => _DisplaySettingsPageState();
+}
+
+class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
+  static const _themeModeOptions = <(String, String)>[
+    (LensStore.themeSystem, '跟随系统'),
+    (LensStore.themeLight, '浅色'),
+    (LensStore.themeDark, '深色'),
+  ];
+
+  Future<void> _pickThemeMode() async {
+    final v = await showModalBottomSheet<String>(
+      context: context,
+      // No explicit backgroundColor: the sheet follows the ambient theme in
+      // BOTH modes (same reason as _pickFontSize above — a hardcoded dark
+      // sheet background would stay dark under the light theme).
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text('主题模式', style: TextStyle(fontWeight: FontWeight.w600)),
+            ),
+            for (final e in _themeModeOptions)
+              ListTile(
+                leading: Icon(
+                  widget.store.themeMode == e.$1 ? Icons.check_circle : Icons.radio_button_unchecked,
+                  color: widget.store.themeMode == e.$1 ? Theme.of(ctx).colorScheme.primary : null,
+                ),
+                title: Text(e.$2),
+                onTap: () => Navigator.pop(ctx, e.$1),
+              ),
+            const SizedBox(height: 6),
+          ],
+        ),
+      ),
+    );
+    if (v == null || v == widget.store.themeMode) return;
+    // Dual-write (same convention as globalUpdateAvailable): the store holds
+    // the value across restarts; the notifier re-themes MaterialApp live —
+    // writing the store alone would need an app restart to take effect
+    // (HomeScreen._refresh can't reach above LensApp).
+    await widget.store.setThemeMode(v);
+    globalThemeMode.value = v;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('显示')),
+      body: ListView(
+        children: [
+          const SectionHeader('主题'),
+          ListTile(
+            leading: const Icon(Icons.contrast),
+            title: const Text('主题模式'),
+            subtitle: const Text('应用整体配色;「跟随系统」随手机系统深浅色自动切换'),
+            trailing: Text(
+              themeModeLabel(widget.store.themeMode),
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
+            onTap: _pickThemeMode,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 工作 (Beta) 设置子页面
 class WorkBetaSettingsPage extends StatefulWidget {
   final LensStore store;
@@ -607,6 +695,15 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
     (1.3, '超大'),
   ];
 
+  /// 定位条三项设置的一行摘要(入口副标题)——不点进去也能看出当前状态,
+  /// 省得为"关没关"再进一层。
+  String _railSummary() {
+    if (!widget.store.workRailEnabled) return '已关闭';
+    final side = widget.store.workRailSide == LensStore.workRailSideRight ? '右侧' : '左侧';
+    final compact = widget.store.workRailSkipCompacted ? '压缩前不占刻度' : '全部历史占刻度';
+    return '$side · $compact';
+  }
+
   String _fontSizeLabel(double scale) {
     for (final opt in _fontSizeOptions) {
       if ((opt.$1 - scale).abs() < 0.05) return opt.$2;
@@ -617,7 +714,9 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
   Future<void> _pickFontSize() async {
     final v = await showModalBottomSheet<double>(
       context: context,
-      backgroundColor: const Color(0xFF1E2228),
+      // No explicit backgroundColor (R6): the sheet must follow the ambient
+      // theme in BOTH modes — the old hardcoded dark 0xFF1E2228 kept the sheet
+      // dark and unreadable under the light theme.
       builder: (ctx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -629,7 +728,7 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
             for (final opt in _fontSizeOptions)
               ListTile(
                 title: Text(opt.$2),
-                trailing: (opt.$1 - widget.store.workFontSizeScale).abs() < 0.05 ? const Icon(Icons.check, color: Colors.blue) : null,
+                trailing: (opt.$1 - widget.store.workFontSizeScale).abs() < 0.05 ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary) : null,
                 onTap: () => Navigator.pop(ctx, opt.$1),
               ),
           ],
@@ -641,68 +740,59 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
     if (mounted) setState(() {});
     widget.onChanged();
   }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('工作 (Beta)')),
       body: ListView(
         children: [
-          Container(
-            margin: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: Colors.amber.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.amber.withValues(alpha: 0.25)),
-            ),
-            child: const Row(
-              children: [
-                Icon(Icons.info_outline, size: 16, color: Colors.amber),
-                SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '该功能处于实验期，仅作预览测试',
-                    style: TextStyle(fontSize: 12, color: Colors.amber),
-                  ),
-                ),
-              ],
-            ),
-          ),
           SwitchListTile(
             secondary: const Icon(Icons.power_settings_new),
             title: const Text('启用工作 (Beta)'),
             subtitle: const Text('在手机上镜像并操作电脑会话;开启后出现"工作"标签页'),
             value: widget.store.workBetaEnabled,
+            // 1.2.0 起默认开启,且不再弹「3 秒确认」——直接拨动即生效。
             onChanged: (v) async {
-              if (!v) {
-                await widget.store.setWorkBetaEnabled(false);
-                WorkStore.instance.onBetaSwitchChanged(widget.store);
-                if (mounted) setState(() {});
-                widget.onChanged();
-                return;
-              }
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (_) => const _WorkBetaConfirmDialog(),
-              );
-              if (ok != true) return;
-              await widget.store.setWorkBetaEnabled(true);
+              await widget.store.setWorkBetaEnabled(v);
               WorkStore.instance.onBetaSwitchChanged(widget.store);
               if (mounted) setState(() {});
               widget.onChanged();
             },
           ),
-          const Divider(color: Colors.white12, height: 1),
+          Divider(color: PLColors.of(context).divider, height: 1),
           ListTile(
             leading: const Icon(Icons.format_size),
             title: const Text('工作页文字大小'),
-            subtitle: const Text('专攻工作页及工作对话文字大小;其他标签页不受影响'),
+            subtitle: const Text('更改工作页及工作对话文字大小，其他标签页不受此控制。'),
             trailing: Text(
               _fontSizeLabel(widget.store.workFontSizeScale),
-              style: const TextStyle(color: Colors.white70),
+              style: TextStyle(color: PLColors.of(context).textSecondary),
             ),
             onTap: _pickFontSize,
+          ),
+          ListTile(
+            leading: const Icon(Icons.border_left),
+            title: const Text('定位条设置'),
+            subtitle: Text(_railSummary()),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => RailSettingsPage(store: widget.store, onChanged: widget.onChanged),
+              ),
+            ),
+          ),
+          // 存储管理归到工作子设置里(它的清理对象是工作缓存/下载等本机数据,
+          // 用户 2026-11-28 要求不放设置主页)。
+          ListTile(
+            leading: const Icon(Icons.storage_outlined),
+            title: const Text('存储管理'),
+            subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => StorageSettingsPage(store: widget.store, onChanged: widget.onChanged),
+              ),
+            ),
           ),
         ],
       ),
@@ -710,49 +800,121 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
   }
 }
 
-/// 3s hold-off confirmation before the beta switch actually turns on.
-class _WorkBetaConfirmDialog extends StatefulWidget {
-  const _WorkBetaConfirmDialog();
+/// 定位条设置子页面:位置 / 总开关 / 压缩段裁剪。
+///
+/// 三项只围绕"定位条"这一件事联动,收拢成独立子页——工作页设置列表里
+/// 只留一个带摘要的入口,不再平铺三条同主题项。
+class RailSettingsPage extends StatefulWidget {
+  final LensStore store;
+  final VoidCallback onChanged;
+  const RailSettingsPage({super.key, required this.store, required this.onChanged});
 
   @override
-  State<_WorkBetaConfirmDialog> createState() => _WorkBetaConfirmDialogState();
+  State<RailSettingsPage> createState() => _RailSettingsPageState();
 }
 
-class _WorkBetaConfirmDialogState extends State<_WorkBetaConfirmDialog> {
-  int _left = 3;
-  Timer? _timer;
+class _RailSettingsPageState extends State<RailSettingsPage> {
+  /// 贴边侧(默认左;右侧为不习惯左侧用户的兼容选项)。值走
+  /// LensStore.workRailSide 白名单(非法值在 store 侧已退化为 left)。
+  static const _railSideOptions = <(String, String)>[
+    (LensStore.workRailSideLeft, '左侧(默认)'),
+    (LensStore.workRailSideRight, '右侧'),
+  ];
 
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (t) {
-      if (!mounted) return;
-      setState(() => _left -= 1);
-      if (_left <= 0) t.cancel();
-    });
+  String _railSideLabel(String side) {
+    for (final opt in _railSideOptions) {
+      if (opt.$1 == side) return opt.$2;
+    }
+    return '左侧(默认)';
   }
 
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
+  Future<void> _pickRailSide() async {
+    final v = await showModalBottomSheet<String>(
+      context: context,
+      // 不设 backgroundColor:跟随环境主题(浅色模式下的可读性,同 _pickFontSize)
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('定位条位置', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            ),
+            for (final opt in _railSideOptions)
+              ListTile(
+                title: Text(opt.$2),
+                trailing: widget.store.workRailSide == opt.$1 ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary) : null,
+                onTap: () => Navigator.pop(ctx, opt.$1),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (v == null || v == widget.store.workRailSide) return;
+    await widget.store.setWorkRailSide(v);
+    if (mounted) setState(() {});
+    // 必须回调:HomeScreen._refresh → WorkScreen 重建,_ChatViewState.build
+    // 重读 store.workRailSide,侧别当帧生效(State 复用,视口不跳)。
+    widget.onChanged();
+  }
+
+  Future<void> _setRailEnabled(bool v) async {
+    await widget.store.setWorkRailEnabled(v);
+    if (mounted) setState(() {});
+    // 同 _pickRailSide：回调让 HomeScreen._refresh 重建 WorkScreen，
+    // _ChatViewState.build 重读 store.workRailEnabled，开关当帧生效。
+    widget.onChanged();
+  }
+
+  Future<void> _setRailSkipCompacted(bool v) async {
+    await widget.store.setWorkRailSkipCompacted(v);
+    if (mounted) setState(() {});
+    widget.onChanged();
   }
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('开启「工作 (Beta)」?'),
-      content: const Text('该功能在测试期,仅作前瞻测试,部分功能不完善,确定要现在开启吗?'),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('暂不开启'),
-        ),
-        TextButton(
-          onPressed: _left > 0 ? null : () => Navigator.pop(context, true),
-          child: Text(_left > 0 ? '确定($_left)' : '确定开启'),
-        ),
-      ],
+    // 总开关关掉时,位置与压缩裁剪都没有意义 → 整组置灰(而非隐藏),
+    // 让用户看得见"还有这些选项,只是被总开关管着"。
+    final enabled = widget.store.workRailEnabled;
+    return Scaffold(
+      appBar: AppBar(title: const Text('定位条设置')),
+      body: ListView(
+        children: [
+          const SectionHeader('显示'),
+          SwitchListTile(
+            secondary: const Icon(Icons.swap_vert),
+            title: const Text('显示定位条'),
+            subtitle: const Text('关闭后对话页不再出现贴边快速定位条,纵向拖动全部交还列表滚动'),
+            value: enabled,
+            onChanged: _setRailEnabled,
+          ),
+          ListTile(
+            enabled: enabled,
+            leading: const Icon(Icons.border_left),
+            title: const Text('定位条位置'),
+            subtitle: const Text('对话页快速定位条贴哪一侧;习惯左侧滑动时选左,否则可选右'),
+            trailing: Text(
+              _railSideLabel(widget.store.workRailSide),
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
+            onTap: enabled ? _pickRailSide : null,
+          ),
+          const SectionHeader('压缩'),
+          SwitchListTile(
+            secondary: const Icon(Icons.compress),
+            title: const Text('压缩前历史不进定位条'),
+            subtitle: Text(
+              enabled
+                  ? '会话被 /compact 压缩后,压缩之前的回合不再生成刻度,避免定位条随反复压缩无限增长'
+                  : '需先开启「显示定位条」',
+            ),
+            value: widget.store.workRailSkipCompacted,
+            // 总开关关闭时本条不可用(子设置没有意义)
+            onChanged: enabled ? _setRailSkipCompacted : null,
+          ),
+        ],
+      ),
     );
   }
 }

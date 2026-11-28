@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import 'api.dart';
 import 'camera_socket.dart';
 
 /// Live connection state, shared so the settings list (which has no socket of
@@ -39,3 +40,12 @@ final ValueNotifier<LensLinkState> globalWorkLink = ValueNotifier<LensLinkState>
 /// must flip live while the settings screen is open (the startup check lands
 /// seconds after the UI is already built).
 final ValueNotifier<bool> globalUpdateAvailable = ValueNotifier<bool>(false);
+
+/// App-wide theme mode — one of LensStore.themeSystem/themeLight/themeDark.
+/// LensApp subscribes via ValueListenableBuilder wrapping MaterialApp (the
+/// app's single theme entry: `theme:` light + `darkTheme:` dark + `themeMode:`
+/// mapped from this value). The display settings subpage dual-writes it after
+/// persisting (`await store.setThemeMode(v); globalThemeMode.value = v;` —
+/// same convention as globalUpdateAvailable). Seeded from prefs in main()
+/// before runApp; a notifier alone can't read the store at top level.
+final ValueNotifier<String> globalThemeMode = ValueNotifier<String>(LensStore.themeSystem);

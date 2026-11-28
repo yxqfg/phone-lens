@@ -101,15 +101,51 @@ Header:`X-LM-Device: <deviceId>`、`X-LM-Token: <deviceToken>`
 
 上行主要类型:
 - `hello {deviceId, token}` → `work_hello`
-- `session_list` / `session_subscribe {sessionId, sinceSeq?}`(缺省/0=全量快照;`sessionId:""` = 退订)
-- `prompt(work_send) {sessionId, text, images[]}`(base64 mediaType+data+name,≤4 张)
+- `session_list` / `session_subscribe {sessionId, sinceSeq?}`(缺省/0=全量快照;`sessionId:""` = 退订)。目标是 **blank 会话**(`session_create` 后从未 turn/start、dsh 尚未落盘)时,宿主跳过 `readSession` 直接回空快照(`kind:"full"`, `headSeq:0`, `done`),否则读取会挂到 60s 超时;`session_list.sessions[].blank` 同语义——App 按桌面 `sessionVisible` 规则,列表页一律隐藏 blank 行(桌面只在它是「当前选中」时可见),聊天页标题显示「新会话」
+- `prompt(work_send) {sessionId, text, images[], files[]}`(images: base64 mediaType+data+name,≤4 张;files: base64 data+name,≤4 个,单文件 32MB —— 1.2.0 起)
+  - **文件不能内联准入**:宿主的 `PromptContentPart` file 分支只接受 `{type:'file', receiptId}`,由 `resolvePromptFileReceipts` 换成 durable `FileAttachmentRef`;直接传 ref 会被拒为 `FILE_NOT_STAGED`。所以 host 对每个文件先调自身的 `fileUploads.uploadStream({sessionId, data, name})` 拿 receipt(该接口自己按 sessionId 解析 agent,冷会话给出可读失败原因),再拼进 prompt。
+  - 落进 journal 的形态:`{type:'file', attachment:{attachmentId, name, bytes}}`。**`FileAttachmentRef` 没有 mediaType**,客户端只能按扩展名推断类型。
+- `attachment_read {sessionId, attachment}`(1.2.0 起,必选):读一条 durable 图片的像素。`attachment` 就是 journal 里那个 `image.attachment` ref 原样回传,host 转宿主的 `sessionController.attachment`(宿主重新校验 id/格式/字节数/尺寸),ack 回 `{attachment, dataBase64}`。不要求会话存活(冷/归档会话也能读自己历史)。这是「历史图片不再变灰」的那一跳 —— dsh 桌面端用同一个方法把 ref 换成 data URL,bridge 此前从未暴露它。
 - `commands_list` / `mention_query {q}` / `interaction_answer {interactionId, ...}` / `session_fork {sessionId, atSeq, title?}` / `session_archive` / `download_request` / `ping`
+  - `commands_list` 的结果**恒含六个内置命令**(goal/plan/feedback/compact/permission/export):宿主把 `commands.list(agent)` 的结果与内置表合并(host 描述优先,缺的补上,按名字排序)。会话未激活时 `list(undefined)` 可能只拿到部分命令,合并是兜底;命令注册表变化时宿主广播 `commands_changed`(300ms 去抖),App 收到后丢弃命令目录缓存并重新拉取。
+  - `mention_query`(1.2.0 起响应可带 `degraded`;可选):文件候选优先 `fileReferences.list(agent)`;会话**未激活**(冷会话 / 刚 fork 的会话,手机订阅有意不激活会话)没有 live agent 时,宿主用会话 cwd **直读文件系统**给出同形状候选(只读、路径 containment + realpath 双重校验、目录在前、名称 zh 排序、上限 12、支持 `dir/name` 下钻),响应 `ack {data:{files, sessions, degraded:"no-agent"}}`。`degraded` 缺席 = 走的是 agent 路径;旧 App 忽略该字段。
+- `pending_interactions_req {reqId, sessionId}`(需求4,host ≥ v1.2.0;可选,旧 App 不发送):显式拉取该会话当前可看的审批/提问卡。仅当本连接已订阅该会话时生效(未订阅回 `ack ok:false`「未订阅该会话」);宿主先重发 `approval_request` 帧序列(过期卡带 `answerable:false`)与一帧 `approval_state`,再回 `ack {reqId, ok:true, data:{count}}`(count = 该会话活卡 + 过期卡总数)
+- `model_catalog_req {reqId, sessionId?}`(sessionId 可选):回 `ack {data:{<模型目录>, current?}}`——带 sessionId 时 data.current 合并该会话当前模型 `{provider, model, reasoningEffort?}`(modelSelection projection 的 next,含未生效的 pending 选择)
+- `permission_catalog_req {reqId, sessionId}`(需求2,host ≥ v1.2.0;可选,旧 App 不发送):拉取权限卡。回 `ack {data:{options:[{value,name,description?}], current, defaultPreset?, writable}}`,current 为 preset key 或 `custom`;`writable:false`(宿主无 presets 服务或会话冷)时 App 渲染只读卡,宿主拒绝任何写入
+- `work_select_permission {reqId, sessionId, permission}`(需求2,host ≥ v1.2.0;可选,旧 App 不发送):切换权限档位。`permission` 必须是 `permission_catalog_req` 返回的 options 里的精确 `value`(宿主白名单校验,禁止透传任意字符串);成功 = 通过桌面同款 `/permission <档位名>` 命令写入(命令日志留痕),回 `ack {data:{...快照, selected}}`;失败场景:未知档位、宿主命令服务不可用、`result.kind:"error"`(桌面文案截 160 字透传)、**会话冷**(未激活)——回 `ack ok:false`「会话尚未激活，请先发送一条消息后再切换权限」,宿主不做自动 resume
+- `session_stats_req {reqId, sessionId}`(1.2.0,host ≥ v1.2.0;可选,旧 App 不发送):拉取会话统计卡。宿主用 `sessionController.projections({sessionId})` 读 dsh 原生会话投影(不激活会话,冷会话走投影缓存),回 `ack {data: WorkSessionStats}`——字段全部可选:`contextPressure{contextWindow, pressureTokens, projectedTokens}` / `tokenUsage{uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}` / `sessionStats{turns, steps, llmMs, toolMs, ttftMs, ttftSteps, decodeMs, decodeTokens}`。**派生口径由 App 计算且必须与桌面一致**:占比 = `(projectedTokens ?? pressureTokens) / contextWindow` 取 `min(100, round)`,命中 = `cacheRead / (uncached + cacheRead + cacheWrite)`(partial hit 不四舍五入成 100),速度 = `decodeTokens / (decodeMs/1000)`。投影缺失(旧 dsh / 未启用 token-meter / 模型未上报 usage)时字段缺席,App 逐组显示「—」,绝不假 0;旧 host 对未知类型静默丢弃,App 6s 超时静默
 
 下行主要类型:
 - `session_snapshot`(含 sessionId;事件 seq>sinceSeq)/ `session_event` / `stream_frame` / `tool` 行 + `changes_summary`
-- `approval_request` / `approval_resolved`(先答先生效,后答撤卡;resolved 按 sessionId 定向)/ `question` / `approval_state {kind, interactionIds[]}`(对账清理用)
+- `approval_request` / `approval_resolved`(先答先生效,后答撤卡;resolved 按 sessionId 定向)/ `question` / `approval_state {pending[], interactionIds[]}`(对账清理用)
 - `session_list` 刷新 / `session_archived` / `session_unarchived {sessionId}` / `session_renamed`
 - `work_devices {devices:[{deviceId, name|deviceName, sessionId|null, cwd|null, online, lastSeenAt}]}`(设备在线列表,subscribe/退订/连接建立/断开/周期广播)
-- `model_changed` / `ack {reqId, ok, data}`(statusFrame 通道)/ `commands_list` 结果 / `mention_query` 结果 / `pong`
+- `model_changed` / `permission_changed {sessionId, permission}`(需求2,host ≥ v1.2.0;本会话档位变更时推给订阅者,手机发起/桌面切换/宿主写入三种来源共用)/ `ack {reqId, ok, data}`(statusFrame 通道)/ `commands_list` 结果 / `mention_query` 结果 / `pong`
+
+权限卡协议真相(需求2):
+- **没有四档枚举**。底层是 SandboxMode(read-only/workspace-write/danger-full-access)+ ApprovalPolicy(ask/never)两个旋钮;四档来自 `@deepseek-ai/dsh-permission-presets` 预设表(三档配置预设 + 实验插件动态挂载的 `auto`),档位清单以 `permission_catalog_req` 的 options 为准,App 不得内置枚举
+- 写路径唯一:`/permission <档位名>` 命令(桌面同款,接受命令即留痕);宿主收 `work_select_permission` 后不调 presets 服务的 set(),而是把白名单校验后的档位名拼进 slash 命令经 CommandRuntime 执行(30s 超时)
+- `permission_changed` 为尽力广播:宿主 tap 会话事件(permission/preset、sandbox/mode、approval/policy)后 120ms 去抖重读快照;漏推时 App 的 `permission_catalog_req` 拉取是兜底路径
+
+审批/提问卡的后进入可见性(需求4,host ≥ v1.2.0):
+- **活卡**(`answerable` 缺省或 true):电脑端 waterfall 发出即镜像进宿主 pending 表,5 分钟内可答;手机此时才订阅/重连,subscribe 尾部会按「快照 → 原帧重发 → approval_state → 立即 poll」顺序补发,不再等 5 秒轮询空窗
+- **过期卡**(`approval_request.answerable:false`):手机 5 分钟应答窗已过、桌面尚未裁决的卡,保留 30 分钟;期间订阅/重连/`pending_interactions_req` 都会原样重发该帧(加 `answerable:false`),内容可看,宿主拒绝作答(`approval_answer`/`question_answer` 回「该请求已超时关闭,请在电脑端处理」);App 必须渲染为只读;桌面裁决(或宿主重启)后该卡不再重发
+- **`approval_state.pending[]` 富化**:`{id, kind?, toolName?, callId?, reason?, displayReason?, questionCount?, answerable?, expiresAt?}`(除 id 外全部可选,旧 App 忽略多余字段)——活卡 `answerable:true` + `expiresAt`(创建+5 分钟),过期卡 `answerable:false` + `expiresAt`(超时后 30 分钟保留期),两表皆空时回退 state().pendingInput 的 kind 镜像行(answerable 缺省);`interactionIds[]` 仍只含活卡 id(对账清理语义不变)
+
+会话快照缓存对账元数据(需求6,host ≥ v1.2.0;全部可选字段,旧 App 忽略):
+- **`session_snapshot_begin {sessionId, reqId?}`**(新下行帧):订阅 ack 之后、快照读取(readSession 可能数秒)之前**立即**下发,App 据此把加载文案切到「电脑端正在读取会话」;`reqId` 回显订阅请求的 reqId;每次订阅恰一帧,后接一帧或多帧 `session_snapshot`
+- **`session_snapshot` 新增可选字段**:
+  - `kind`:`"full"`(无 sinceSeq 或 reset 重放)/`"delta"`(增量)
+  - `headSeq`:host 侧该会话**未过滤**最后 seq(= 全量路径的 `lastSeq`)。App 对账必须用 `>=` 而非等号:下发事件经 filterEvents(上下文注入类)过滤,host 末位可能是被过滤事件,缓存 head 与 headSeq 未必相等
+  - `sinceRequested`:回显订阅请求的 sinceSeq(全量时省略)
+  - `anchor {seq,type,time}`:host 日志中 seq==sinceSeq 的事件(delta 接缝校验锚点,App 核对缓存尾)
+  - `reset:true`:App 必须清空该会话缓存后逐条重放本帧 `events`(anchor 事件已不在日志中,或 App 缓存 head 超过 host headSeq)
+  - `chunkIndex`/`chunkTotal`:>8MB 切帧计数,**1-based**(chunkIndex ∈ [1,chunkTotal]);事件边界切分语义不变
+  - `done`:最后一帧 `true`(App 停止「读取中」状态);readHistory 降级路径 `hasMore:true` 时不置 done(后续还有页)
+  - `eventTotal`/`bytesTotal`:本次基线(seq>sinceSeq 过滤后)总事件数与近似 JSON 长度(降级路径仅当前窗口)
+  - `reqId`:回显订阅请求的 reqId
+- **kind 判定(host 侧,首个命中生效)**:无 sinceSeq → `full`;`sinceSeq > headSeq` → `reset:true` 重放全量(App 缓存比 host 新,日志被截断/重建);`sinceSeq == headSeq` → `delta` 且 events 空(App 已在 head,仅对账);`sinceSeq < headSeq` → `delta`+anchor,找不到 seq==sinceSeq 的事件 → `reset:true` 转全量
+- `lastSeq` 字段语义不变(全量路径 = 未过滤 head),旧 App 兼容
+- **`session_list` 新增可选字段 `archivedSessionIds: string[]`**:host 工作区域状态中当前归档的会话 id 集合(`sessions` 数组本身已不含这些会话);字段缺省 = 归档集探测失败或旧 host,App 按无归档信息处理
 
 完整字段定义以 `packages/phone-lens/src/types.ts` 与 `packages/phone-lens/src/work/bridge.ts` 为准;本节为概要,逐字段文档随迭代补全。

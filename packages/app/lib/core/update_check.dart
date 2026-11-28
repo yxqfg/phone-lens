@@ -6,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../ui/theme_tokens.dart';
+
 /// One update-check result from the public release feeds.
 class UpdateInfo {
   final String currentVersion;
@@ -30,7 +32,7 @@ class UpdateInfo {
 /// report v1.0.0 as newest and kept phones from seeing updates). GitHub keeps
 /// /releases/latest: its "latest" is the newest non-prerelease, no edit trap.
 const _releaseFeeds = [
-  'https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=10&direction=desc',
+  'https://gitee.com/api/v5/repos/qianfengbingtang/phone-lens/releases?per_page=100&direction=desc',
   'https://api.github.com/repos/yxqfg/phone-lens/releases/latest',
 ];
 
@@ -109,6 +111,11 @@ Future<UpdateInfo?> checkForUpdate({http.Client? client}) async {
           if (r is! Map) continue;
           final tag = r['tag_name'];
           if (tag is! String || tag.trim().isEmpty) continue;
+          // stable releases only: GitHub marks prereleases with a flag, and
+          // semver-style tags carry a "-suffix" — a beta must never win the
+          // client-side "newest" comparison (Gitee has no prerelease filter)
+          if (r['prerelease'] == true) continue;
+          if (tag.contains('-')) continue;
           if (bestTag == null || compareVersions(tag, bestTag) > 0) {
             bestTag = tag.trim();
             newest = r as Map<String, dynamic>;
@@ -180,7 +187,9 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo info, {Future<voi
               child: SingleChildScrollView(
                 child: Text(
                   info.changelog,
-                  style: const TextStyle(fontSize: 13, color: Colors.white70, height: 1.5),
+                  // R6(D8):原硬编码 white70 在浅色弹窗上不可见——换 token 按
+                  // 档取色(弹窗底色本身跟随 DialogTheme 双档)。
+                  style: TextStyle(fontSize: 13, color: PLColors.of(ctx).textSecondary, height: 1.5),
                 ),
               ),
             ),

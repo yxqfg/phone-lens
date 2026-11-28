@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 /// One paired receiver (one PC). Each record carries its own device identity
 /// + token issued by that receiver; exactly one record is active at a time.
@@ -132,6 +133,10 @@ class LensApi {
     final info = (body['serverInfo'] as Map<String, dynamic>?) ?? const {};
     final preview = (info['preview'] as Map<String, dynamic>?) ?? const {};
     final limits = (info['limits'] as Map<String, dynamic>?) ?? const {};
+    final token = body['token'] as String?;
+    if (token == null) {
+      throw LensApiError('PAIR_FAILED', '配对响应缺少 token,请重试或刷新配对码');
+    }
     return PairResult(
       PairedServer(
         id: deviceId,
@@ -141,7 +146,7 @@ class LensApi {
         deviceId: deviceId,
         deviceName: deviceName,
         deviceModel: deviceModel,
-        token: body['token'] as String,
+        token: token,
       ),
       PreviewParams(
         (preview['maxWidth'] as num?)?.toInt() ?? 854,
@@ -205,7 +210,14 @@ class LensApi {
         .get(Uri.parse('${server.baseUrl}/status'), headers: server.authHeaders)
         .timeout(const Duration(seconds: 5));
     if (resp.statusCode != 200) {
-      final body = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      // non-JSON error page (reverse proxy 502 HTML, …) must not leak a raw
+      // FormatException — surface a typed STATUS_FAILED like upload() does
+      Map<String, dynamic> body;
+      try {
+        body = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      } catch (_) {
+        throw LensApiError('STATUS_FAILED', 'HTTP ${resp.statusCode}');
+      }
       final err = body['error'] as Map<String, dynamic>?;
       throw LensApiError(err?['code'] as String? ?? 'STATUS_FAILED', err?['message'] as String? ?? 'status failed');
     }
@@ -405,16 +417,74 @@ class LensStore {
   bool get autoSelect => _prefs.getBool(_kAutoSelect) ?? false;
   Future<void> setAutoSelect(bool v) => _prefs.setBool(_kAutoSelect, v);
 
-  /// 「工作(Beta)」opt-in. The work tab mounts live when this flips on (no app
+  /// 「工作(Beta)」开关. The work tab mounts live when this flips on (no app
   /// restart needed — HomeScreen rebuilds on the settings onChanged callback)
   /// and unmounts with it, tearing the work socket down with the tab.
-  bool get workBetaEnabled => _prefs.getBool(_kWorkBeta) ?? false;
+  ///
+  /// 1.2.0 起默认开启:未落盘(=从未手动关过)即视为已启用,启动直接挂载
+  /// 工作页,不再要求先去设置里手动 opt-in;显式关过的用户保持关闭。
+  bool get workBetaEnabled => _prefs.getBool(_kWorkBeta) ?? true;
   Future<void> setWorkBetaEnabled(bool v) => _prefs.setBool(_kWorkBeta, v);
+
 
   static const _kWorkFontSizeScale = 'lens.workFontSizeScale';
   /// 工作标签页专属文字大小缩放比例: 0.85(小) / 1.0(标准/默认) / 1.15(大) / 1.3(超大)
   double get workFontSizeScale => (_prefs.getDouble(_kWorkFontSizeScale) ?? 1.0).clamp(0.7, 1.6);
   Future<void> setWorkFontSizeScale(double v) => _prefs.setDouble(_kWorkFontSizeScale, v);
+
+  // ── 工作标签页定位条左右位置 ──────────────────────────────────────────────
+  // String 枚举（'left'/'right'）保持 prefs 可读，与 themeMode/uploadQuality
+  // 同款约定；未知存储值（未来档位、脏数据）一律退化 left。
+  static const _kWorkRailSide = 'lens.workRailSide';
+  static const workRailSideLeft = 'left';
+  static const workRailSideRight = 'right';
+
+  /// 定位条吸附边：默认左侧；显式选择永久生效，非法值退化 left。
+  String get workRailSide {
+    final v = _prefs.getString(_kWorkRailSide);
+    if (v == workRailSideRight) return workRailSideRight;
+    return workRailSideLeft;
+  }
+
+  /// 白名单写入：非法值按 left 落盘（调用方不必先校验）。
+  Future<void> setWorkRailSide(String v) =>
+      _prefs.setString(_kWorkRailSide, v == workRailSideRight ? workRailSideRight : workRailSideLeft);
+
+  // ── 工作页定位条总开关 & 压缩段裁剪 ────────────────────────────────────────
+  static const _kWorkRailEnabled = 'lens.workRailEnabled';
+  static const _kWorkRailSkipCompacted = 'lens.workRailSkipCompacted';
+
+  /// 定位条总开关：默认开（老用户行为不变）。关掉后对话页不再渲染贴边定位
+  /// 条，连常驻手势命中层一并摘除，纵向拖动全部交还列表滚动。
+  bool get workRailEnabled => _prefs.getBool(_kWorkRailEnabled) ?? true;
+  Future<void> setWorkRailEnabled(bool v) => _prefs.setBool(_kWorkRailEnabled, v);
+
+  /// 压缩前历史不进定位条：默认开。会话被 /compact 压缩后，压缩之前的回合
+  /// 不再生成刻度——那些内容仍在正文里可滚，但定位条不会随反复压缩无限增长。
+  /// 关闭后恢复"全部历史都占刻度"的旧行为。
+  bool get workRailSkipCompacted => _prefs.getBool(_kWorkRailSkipCompacted) ?? true;
+  Future<void> setWorkRailSkipCompacted(bool v) => _prefs.setBool(_kWorkRailSkipCompacted, v);
+
+  // ── theme mode (Settings → 显示; R6 浅色模式三档) ──────────────────────────
+  // String enum ('system'/'light'/'dark') so prefs stay human-readable, same
+  // convention as historyMode/uploadQuality. Unknown stored values (future
+  // tiers, corrupt prefs) degrade to system. MaterialApp reads the live value
+  // through the globalThemeMode notifier (core/global_link.dart), which is
+  // seeded here in main() and dual-written on every change.
+  static const _kThemeMode = 'lens.themeMode';
+  static const themeSystem = 'system';
+  static const themeDark = 'dark';
+  static const themeLight = 'light';
+
+  /// Fresh installs default to system (follow the OS). An explicit choice is
+  /// honoured forever once written; unknown values degrade to system.
+  String get themeMode {
+    final v = _prefs.getString(_kThemeMode);
+    if (v != null && (v == themeDark || v == themeLight || v == themeSystem)) return v;
+    return themeSystem;
+  }
+
+  Future<void> setThemeMode(String v) => _prefs.setString(_kThemeMode, v);
 
   /// Default crop frame = a box of this fraction of the image, centered
   /// (0.5 → the middle half). Configurable from Settings.
@@ -530,12 +600,45 @@ class LensStore {
   /// Register a freshly paired receiver and make it active. Records for the
   /// same host:port are replaced — re-pairing must not pile up dead-token
   /// duplicates of the same PC.
+  ///
+  /// The dedup key is host:port ONLY: every record's deviceId field reuses
+  /// the one global device identity (pair_screen.dart), so the old id-match
+  /// clause wiped the ENTIRE record list on every re-pair. A replacement
+  /// keeps the old record's id (a token refresh must not flip main.dart's
+  /// `ValueKey('view-${server.id}')` nor the stored active pointer); only a
+  /// brand-new host:port mints a fresh unique record id. Legacy blobs whose
+  /// single record carries id == deviceId stay readable as-is (no migration).
   Future<void> addServer(PairedServer s) async {
-    final all = servers()
-      ..removeWhere((x) => x.id == s.id || (x.host == s.host && x.port == s.port));
-    all.add(s);
+    final all = servers();
+    final idx = all.indexWhere((x) => x.host == s.host && x.port == s.port);
+    final PairedServer stored;
+    if (idx >= 0) {
+      stored = PairedServer(
+        id: all[idx].id, // keep the old record id — see doc above
+        name: s.name,
+        host: s.host,
+        port: s.port,
+        deviceId: s.deviceId,
+        deviceName: s.deviceName,
+        deviceModel: s.deviceModel,
+        token: s.token,
+      );
+      all[idx] = stored;
+    } else {
+      stored = PairedServer(
+        id: const Uuid().v4(),
+        name: s.name,
+        host: s.host,
+        port: s.port,
+        deviceId: s.deviceId,
+        deviceName: s.deviceName,
+        deviceModel: s.deviceModel,
+        token: s.token,
+      );
+      all.add(stored);
+    }
     await _prefs.setString(_kServers, jsonEncode(all.map((e) => e.toJson()).toList()));
-    await _prefs.setString(_kActive, s.id);
+    await _prefs.setString(_kActive, stored.id);
   }
 
   Future<void> removeServer(String id) async {
@@ -793,6 +896,54 @@ class LensStore {
       return null;
     }
     return it.localPath;
+  }
+
+  /// 只读查一条下载记录（sync-B）：走 [workDownloads] 的版本键缓存与内存
+  /// 副本，无惰性清除、无删除路径——isWorkFileDownloaded/
+  /// getDownloadedLocalPath 会顺手 removeWorkDownload 死记录，这里刻意不：
+  /// 过期判定是读语义，不应有删除副作用。
+  WorkDownloadItem? getWorkDownload(String workspace, String remotePath) {
+    final list = workDownloads();
+    return list.firstWhereOrNull((x) => x.workspace == workspace && x.remotePath == remotePath);
+  }
+
+  /// 已过期判定（sync-B）：双侧 size 已知且不相等。记录 size 从 v1.1.6 起
+  /// 每条必写真值（work_store downloadFile 的 totalBytes），size==0 仅空
+  /// 文件——按拍板 0=未知保守执行：任一侧未知（记录不存在 / size==0 /
+  /// 远端 size null）一律不标记。零协议改动、不加 mtimeMs、零 JSON 迁移；
+  /// 重新下载必须用户点击触发（不做自动重下、不 prune 记录）。
+  bool isWorkFileStale(String workspace, String remotePath, int? remoteSize) {
+    final it = getWorkDownload(workspace, remotePath);
+    return it != null && it.size > 0 && remoteSize != null && remoteSize != it.size;
+  }
+
+  // ── work session-list group fold memory（B1，跨启动）──────────────────────
+  /// 组键 → 手动展开/收起（bool）。detach 不清、不随会话走——键是
+  /// normPath 组键（WorkStore.normPath），跨启动记忆由本 prefs 键承担。
+  /// 无缓存：读每 attach 一次走 WorkStore 内存副本，写每 tap 一次。
+  static const _kWorkGroupExpand = 'lens.workGroupExpand';
+
+  /// Decoded fold overrides（坏 JSON 退化 {}，照 workDownloads 的 try/catch
+  /// 风格——绝不因脏数据抛异常）。
+  Map<String, bool> get workGroupExpand {
+    final raw = _prefs.getString(_kWorkGroupExpand);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return decoded.map((k, v) => MapEntry(k.toString(), v == true));
+      }
+      return {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// 读-改-写整体 JSON（键空间小，整体覆写足够）。
+  Future<void> setWorkGroupExpanded(String key, bool expanded) async {
+    final current = workGroupExpand;
+    current[key] = expanded;
+    await _prefs.setString(_kWorkGroupExpand, jsonEncode(current));
   }
 
   static Map<String, dynamic>? decode(String? s) {

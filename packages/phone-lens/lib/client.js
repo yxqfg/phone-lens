@@ -765,7 +765,26 @@ window.__ModuleLoader__.load({
 				if (!open || camOn) return;
 				if (!qr) {
 					void refreshQr();
-					return;
+					// First fetch failed (qr still null): backoff-retry so the
+					// panel cannot stay stuck on "加载中…" — 15s/30s/60s capped.
+					// Only re-calls refreshQr (a loopback GET read; no write
+					// endpoint, no auto-notify). Mutually exclusive with the
+					// expire/drift timers below (qr non-null branch only); on
+					// success this effect re-runs on [qr] change and this
+					// cleanup clears the pending retry. Port moves are handled
+					// inside refreshQr (discovery), not here.
+					let attempt = 0;
+					let retryTimer = null;
+					const scheduleRetry = () => {
+						const delay = [15_000, 30_000, 60_000][Math.min(attempt, 2)];
+						attempt += 1;
+						retryTimer = setTimeout(() => {
+							void refreshQr();
+							scheduleRetry();
+						}, delay);
+					};
+					scheduleRetry();
+					return () => clearTimeout(retryTimer);
 				}
 				const remainMs = qr.expiresAt - Date.now();
 				const expireTimer = setTimeout(() => void refreshQr(true), Math.max(remainMs, 0) + 800);

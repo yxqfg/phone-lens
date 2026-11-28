@@ -139,10 +139,12 @@ class CameraSocket {
           if (!identical(ws, _ws)) return;
           _lastServerMsgAt = DateTime.now();
           if (data is! String) return;
-          // malformed text frames (host bug, a proxy in the middle) must not
-          // kill the subscription: an exception thrown from onData would
-          // silently cancel the stream under cancelOnError and leave the link
-          // "connected" with a dead command channel
+          // malformed text frames (host bug, a proxy in the middle) are dropped
+          // right here: a throw from this handler does NOT cancel the
+          // subscription (cancelOnError only covers the stream itself; a
+          // synchronous onData error surfaces as a zone uncaught error — the
+          // link and the command channel keep working, the junk frame and a
+          // log line are the only cost). Catching keeps the log clean.
           Map<String, dynamic> msg;
           try {
             final decoded = jsonDecode(data);
@@ -156,7 +158,11 @@ class CameraSocket {
             return;
           }
           if (msg['type'] == 'capture') {
-            _commands.add(CaptureCommand(msg['captureId'] as String, msg['note'] as String?));
+            // a malformed captureId must not throw the cast inside onData
+            // (zone uncaught error + lost frame) — drop the frame instead
+            final captureId = msg['captureId'] as String?;
+            if (captureId == null) return;
+            _commands.add(CaptureCommand(captureId, msg['note'] as String?));
           } else if (msg['type'] == 'pause_preview') {
             onPreviewState?.call(false);
           } else if (msg['type'] == 'resume_preview') {

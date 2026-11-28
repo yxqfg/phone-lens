@@ -492,19 +492,25 @@ class _CropScreenState extends State<CropScreen> {
       );
       final bytes = Uint8List.fromList(img.encodeJpg(small, quality: 80));
       final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
+      final ui.Image frameImage;
+      try {
+        final frame = await codec.getNextFrame();
+        frameImage = frame.image;
+      } finally {
+        // a failed getNextFrame must not leak the codec
+        codec.dispose();
+      }
       if (!mounted) {
-        frame.image.dispose();
+        frameImage.dispose();
         return;
       }
       if (gen != _pixelGen) {
         // superseded by a tier switch / rotation / next image — drop it
-        frame.image.dispose();
+        frameImage.dispose();
         return;
       }
       final old = _pixelated;
-      setState(() => _pixelated = frame.image);
+      setState(() => _pixelated = frameImage);
       old?.dispose();
     } catch (_) {
       // mosaic preview falls back to a flat placeholder; export still works
@@ -879,6 +885,11 @@ class _CropScreenState extends State<CropScreen> {
   Widget _buildCrop() {
     return LayoutBuilder(
       builder: (context, constraints) {
+        // null-guard BEFORE any math: between image loads (batch advance,
+        // :594 reset) _crop is briefly null and _imgW/_imgH are 0 — the old
+        // `_crop!` threw here and blanked the whole screen
+        final crop = _crop;
+        if (crop == null) return const SizedBox.shrink();
         // leave a margin so the corner handles never sit on the screen edge
         // where Android edge-gestures (back swipe / gesture nav) steal them.
         const pad = 18.0;
@@ -889,7 +900,6 @@ class _CropScreenState extends State<CropScreen> {
         final dw = _imgW * scale;
         final dh = _imgH * scale;
         final imgRect = Rect.fromLTWH((constraints.maxWidth - dw) / 2, (constraints.maxHeight - dh) / 2, dw, dh);
-        final crop = _crop!;
         // content-space crop rect (for gesture hit-testing) — the inverse of
         // the pan/zoom view transform is applied to gesture positions first,
         // so hit-testing runs in the SAME space as before zooming existed
@@ -1113,7 +1123,8 @@ class _CropScreenState extends State<CropScreen> {
 
   void _onPanUpdate(Offset deltaImgScreen, double scale) {
     if (_mode == _none) return;
-    final crop = _crop!;
+    final crop = _crop;
+    if (crop == null) return; // mid-swap (batch advance) — nothing to drag
     // convert screen delta to image px
     final dx = deltaImgScreen.dx / scale;
     final dy = deltaImgScreen.dy / scale;

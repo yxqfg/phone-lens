@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:lens_mate/features/work/work_screen.dart' show workMarkdownForTest;
+import 'package:lens_mate/ui/theme_tokens.dart';
 
 void main() {
   testWidgets('full test message renders with zero errors', (tester) async {
@@ -22,7 +23,7 @@ void main() {
               child: Container(
                 padding: const EdgeInsets.all(12),
                 width: 480,
-                child: workMarkdownForTest(_msg),
+                child: workMarkdownForTest(_msg, Brightness.dark),
               ),
             ),
           ),
@@ -36,6 +37,44 @@ void main() {
       debugPrint('ERR: ${e.exception}');
     }
     expect(errors, isEmpty, reason: 'task-list 之类的内容不得再触发任何渲染异常');
+  });
+
+  // R6 浅色档护栏：同样的全要素内容在 light ambient 主题下渲染。golden 基线
+  // (goldens/markdown_light.png) 由构建门 --update-goldens 统一重录；本用例
+  // 的独立断言是零渲染异常。画布底色取 PLColors 浅色 scaffoldBg（与主题
+  // token 层同源，避免再写死一份十六进制）。
+  testWidgets('full test message renders with zero errors (light theme)', (tester) async {
+    tester.view.physicalSize = const Size(960, 3600);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+    final errors = <FlutterErrorDetails>[];
+    FlutterError.onError = (details) => errors.add(details);
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.light(useMaterial3: true),
+        home: Scaffold(
+          backgroundColor: PLColors.light().scaffoldBg,
+          body: RepaintBoundary(
+            key: key,
+            child: SingleChildScrollView(
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                width: 480,
+                child: workMarkdownForTest(_msg, Brightness.light),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    await expectLater(find.byKey(key), matchesGoldenFile('goldens/markdown_light.png'));
+    debugPrint('errors captured: ${errors.length}');
+    for (final e in errors.take(5)) {
+      debugPrint('ERR: ${e.exception}');
+    }
+    expect(errors, isEmpty, reason: '浅色档 ambient 下同样不得触发任何渲染异常');
   });
 }
 

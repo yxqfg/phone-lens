@@ -26,8 +26,8 @@ $$
               child: SingleChildScrollView(
                 child: Column(
                   children: [
-                    workMarkdownForTest(longInline),
-                    workMarkdownForTest(longBlock),
+                    workMarkdownForTest(longInline, Brightness.dark),
+                    workMarkdownForTest(longBlock, Brightness.dark),
                   ],
                 ),
               ),
@@ -83,7 +83,7 @@ void main() {
           body: SingleChildScrollView(
             child: SizedBox(
               width: 320,
-              child: workMarkdownForTest(markdownText),
+              child: workMarkdownForTest(markdownText, Brightness.dark),
             ),
           ),
         ),

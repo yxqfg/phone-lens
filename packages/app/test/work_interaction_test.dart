@@ -1204,9 +1204,10 @@ void main() {
           reason: 'G8:宽度非法预排失败,调用方退化为现状(postFrame 校正兜底)');
     });
 
-    testWidgets('㊳ _TurnGroupRow 展开区:tool 区 padding 8 恒在 + notes(maxLines 6 截断) + tool 折叠态回调 + FileEditsCard 结构', (tester) async {
-      // notes 8 行文本 → maxLines:6 截 6 行(引擎取整 12×1.4=16.8 → 17.0/行
-      // → 102;预排与渲染同解析器,期望按引擎实值写);tool 1 行(回调 30)
+    testWidgets('㊳ _TurnGroupRow 展开区:tool 区 padding 8 恒在 + notes(展开态不限行) + tool 折叠态回调 + FileEditsCard 结构', (tester) async {
+      // notes 8 行文本 → 展开态 maxLines: null 完整渲染 8 行(引擎取整
+      // 12×1.4=16.8 → 17.0/行 → 136;预排与渲染同解析器,期望按引擎实值写);
+      // tool 1 行(回调 30)
       expect(
         workTurnGroupExpandHeight(
           noteTexts: ['a\nb\nc\nd\ne\nf\ng\nh'],
@@ -1216,8 +1217,8 @@ void main() {
           textScaler: TextScaler.noScaling,
           toolRowHeight: (_) => 30.0,
         ),
-        closeTo(8 + 4 + 102.0 + 19.0 + 30, 0.1),
-        reason: 'G8:notes maxLines:6 截断 + 「工具调用 1 次」标签行(6+11+2,Ahem 11px 单行) + tool 折叠态(需求3 两段式)',
+        closeTo(8 + 4 + 136.0 + 19.0 + 30, 0.1),
+        reason: '展开态:notes 不限行完整渲染 8 行 + 「工具调用 1 次」标签行(6+11+2,Ahem 11px 单行) + tool 折叠态(需求3 两段式)',
       );
       // 需求3:思考小节——「思考 2 段」标签(6+11+2=19) + 2 段(各 4+17,
       // 12px×1.4 单行引擎取整 17);无 tool 行不加工具标签,tool 区 padding 8 恒在。
@@ -1232,7 +1233,7 @@ void main() {
           toolRowHeight: (_) => 30.0,
         ),
         closeTo(8 + (6 + 11 + 2) + 2 * (4 + 17.0), 0.1),
-        reason: '需求3:思考标签行 + 段预排(maxLines 6 同 notes 公式)',
+        reason: '需求3:思考标签行 + 段预排(展开态 maxLines 200,单行时同旧公式)',
       );
       // 全空组:只剩 tool 区 Padding(8,0,8,8) 8px(展开空内容组,ΔH = 结构常数;
       // 需求3:无 reasoning/无 tool 行时不加任何小节标签)

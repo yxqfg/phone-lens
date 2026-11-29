@@ -679,15 +679,19 @@ double? workToolRowCollapsedHeight({
 }
 
 /// G8(B5-3): _TurnGroupRow 展开区高度预排(拍板:FileEditsCard 结构常数 +
-/// notes 12px height 1.4 maxLines:6 + toolRows 折叠态,全部可预排/常数)。
+/// notes 12px height 1.4 不限行 + toolRows 折叠态,全部可预排/常数)。
+/// 展开态语义:用户主动展开即为看全文——notes(正文)完整渲染无行数上限
+/// (null),折叠摘要由组头单行承担;reasoning(思维链)放宽到 maxLines:200
+/// 作极端超长护栏。预排公式与 _TurnGroupRow 展开分支严格同款,否则折叠/
+/// 滚动锚点会错位。
 /// 结构与 _TurnGroupRow build 展开分支逐项对齐:colWidth = 组宽 − border 1×2;
 /// toolRows 区 Padding(8,0,8,8) 恒在;notes 各占 Padding(12,2,12,2) 4px +
-/// 12px 预排(maxLines 6,溢出省略);toolRowHeight 回调由调用方提供(优先
+/// 12px 预排(maxLines: null 不限行,展开态完整渲染);toolRowHeight 回调由调用方提供(优先
 /// _itemHeights 实测,缺省 kWorkToolRowCollapsedEst,与拍板 ~30px 对齐);
 /// fileEdits 非空 = _FileEditsCard 结构展开(头行/文件行/二级按钮,单行高度
 /// 同款 TextPainter 预排)。返回 null = 预排失败。
 /// 需求3:思考小节纳入公式——reasoningTexts 各占 Padding(12,2,12,2) 4px +
-/// 12px 预排(同 notes);「思考 N 段」标签行 = Padding(12,6,12,2) 8px +
+/// 12px 预排(maxLines:200 与渲染同款);「思考 N 段」标签行 = Padding(12,6,12,2) 8px +
 /// 11px 单行预排(仅 reasoningTexts 非空);「工具调用 N 次」标签行同款
 /// (仅 toolRowCount>0)。labelStyle 默认值保持旧 const → 既有单测期望经
 /// 显式传参更新后仍可复算。
@@ -717,14 +721,17 @@ double? workTurnGroupExpandHeight({
       if (lblH == null) return null;
       h += 6.0 + lblH + 2.0; // Padding fromLTRB(12,6,12,2) 垂直 6+2
       for (final t in reasoningTexts) {
-        final bodyH = _workPaintTextHeight(t, noteStyle, colWidth - 24, textScaler, maxLines: 6);
+        // 展开态:reasoning 放宽到 200 行(与渲染同款),防极端超长思维链卡死列表。
+        final bodyH = _workPaintTextHeight(t, noteStyle, colWidth - 24, textScaler, maxLines: 200);
         if (bodyH == null) return null;
         h += 4.0 + bodyH;
       }
     }
     for (final t in noteTexts) {
+      // 展开态:notes(正文)不限行(maxLines: null 与渲染同款)——展开即看全文,
+      // 折叠摘要由组头承担。
       final bodyH = _workPaintTextHeight(
-          t, noteStyle, colWidth - 24, textScaler, maxLines: 6); // 水平 padding 12×2
+          t, noteStyle, colWidth - 24, textScaler, maxLines: null); // 水平 padding 12×2
       if (bodyH == null) return null;
       h += 4.0 + bodyH;
     }
@@ -4731,9 +4738,10 @@ class _TurnGroupRow extends StatelessWidget {
                 child: _FileEditsCard(group: group, work: work, anchoredToggle: anchoredToggle),
               ),
             // 需求3:「思考 N 段」小节——reasoningRows 逐条纯文本(思维链不是
-            // markdown),12px textSecondary 与 notes(textTertiary)区分;每段
-            // maxLines:6 防超长思维链把列表卡死。组的 ValueKey('turnwrap-*')
-            // 不变,展开区结构变化不影响跨 refold 稳定。
+            // markdown),12px textSecondary 与 notes(textTertiary)区分;展开态
+            // 放宽到 maxLines:200 保留省略号(性能护栏:极端超长思维链不至于
+            // 把列表排版卡死,用户仍能看到绝大部分内容)。组的
+            // ValueKey('turnwrap-*') 不变,展开区结构变化不影响跨 refold 稳定。
             if (group.reasoningRows.isNotEmpty) ...[
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
@@ -4754,13 +4762,16 @@ class _TurnGroupRow extends StatelessWidget {
                     alignment: Alignment.centerLeft,
                     child: Text(
                       r.text,
-                      maxLines: 6,
+                      maxLines: 200,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
                     ),
                   ),
                 ),
             ],
+            // 展开态:notes(正文)不限行、不省略——展开就是用户主动要看全文,
+            // 6 行上限只该服务折叠摘要(折叠态本就不渲染 notes)。预排公式
+            // (workTurnGroupExpandHeight)必须同款 maxLines: null。
             for (final n in group.notes)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
@@ -4768,8 +4779,6 @@ class _TurnGroupRow extends StatelessWidget {
                   alignment: Alignment.centerLeft,
                   child: Text(
                     n.text,
-                    maxLines: 6,
-                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, height: 1.4, color: c.textTertiary),
                   ),
                 ),

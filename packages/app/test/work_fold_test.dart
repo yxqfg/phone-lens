@@ -116,7 +116,12 @@ void main() {
     expect(g.endReason, 'completed');
     expect(g.endTime, 1700000000005);
     expect(g.toolRows, hasLength(1));
-    expect(g.notes.map((n) => n.text).toList(), ['中间叙述'], reason: '最后一个非空 note 提升为组外答案');
+    expect(g.notes, isEmpty, reason: '两条纯文本正文都属于回答，全部提升到组外');
+    final assistantRows = work.items.value
+        .where((r) => r.kind == 'assistant')
+        .map((r) => r.text)
+        .toList();
+    expect(assistantRows, ['中间叙述', '最终答案'], reason: '多条无 tool-call 正文按事件序全部提升');
     final last = work.items.value.last;
     expect(last.kind, 'assistant');
     expect(last.text, '最终答案', reason: '答案气泡在组外折叠不吞答案');

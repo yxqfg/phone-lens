@@ -27,6 +27,8 @@ class WorkItem {
     this.requestId,
     this.interrupted = false,
     this.usage,
+    this.step,
+    this.hasToolCall = false,
     this.contextLabel,
     this.images = const [],
     this.files = const [],
@@ -69,6 +71,14 @@ class WorkItem {
   bool interrupted;
   /// assistant rows only: token usage summary, when the event carried one.
   String? usage;
+  /// assistant rows only: the dsh step this message belongs to (`data.step`).
+  /// Null on old hosts / shapes without the field. Kept for diagnostics;
+  /// the answer rule keys off [hasToolCall], not the step number.
+  final int? step;
+  /// assistant rows only: whether the message's `content` carries a tool-call
+  /// block. Text in such a step is process narration ("let me search…"), not
+  /// answer content — [WorkTurnGroup.notes] keeps it folded.
+  final bool hasToolCall;
   /// context rows only: human label of the injected message's source kind.
   String? contextLabel;
   /// user rows: images that rode the message. Optimistic rows carry the real
@@ -133,8 +143,11 @@ class WorkTurnGroup {
   final List<WorkItem> reasoningRows = [];
   /// 思维链总字符数(各段 text 长度和,getter 即时汇总)。
   int get reasoningChars => reasoningRows.fold(0, (n, r) => n + r.text.length);
-  /// Intermediate assistant narration; on turn/end the LAST non-empty one is
-  /// promoted out as the exposed final answer.
+  /// Intermediate assistant narration + final answer text, in event order.
+  /// On turn/end, EVERY note with non-blank text and NO tool-call block is
+  /// promoted out as answer content ([answer]); notes carrying a tool-call
+  /// block are process narration and stay folded here. When no such note
+  /// exists, the legacy rule (last non-empty note) keeps a bubble visible.
   final List<WorkItem> notes = [];
   /// Assistant rows promoted OUT of this group: the promoted answer is
   /// removed from [notes] and emitted as a top-level `kind == 'assistant'`
@@ -2334,10 +2347,12 @@ class WorkStore {
     final commandRows = <String, WorkItem>{};
     // Turn folding: tool calls + intermediate narration fold into a
     // WorkTurnGroup behind a summary line. 问题 4 是窄修，不是桌面
-    // foldedReplies='all' 的完全对齐：普通回合保留旧规则（turn/end 时只
-    // 提升最后一条非空 note，work_fold_test ④）；只有停在阻塞式提问
-    // (ask_user_question — 卡片待答期间 turn/end 不会到) 的回合，才由
-    // _exposePlan 当场全量提升 assistant 正文，避免整段方案被折叠头吞掉。
+    // foldedReplies='all' 的完全对齐：普通回合在 turn/end 时把「所有有正文
+    // 且不含工具调用块的 assistant 消息」提升为答案（带 tool-call 的文本是
+    // 过程叙述，留在组内；一条纯文本都没有时回退「最后一条非空 note」，
+    // work_fold_test ④）；只有停在阻塞式提问 (ask_user_question — 卡片待答
+    // 期间 turn/end 不会到) 的回合，才由 _exposePlan 当场全量提升 assistant
+    // 正文，避免整段方案被折叠头吞掉。
     WorkTurnGroup? current;
     final closedGroups = <WorkTurnGroup>[];
     // Loose rows folded while NO durable group was open (their turn/start
@@ -2373,23 +2388,38 @@ class WorkStore {
       // 延续同一归属，否则整段方案会在回合闭合瞬间折回组内。
       _exposePlan(g);
       final exposed = _planExposed[_turnExpandKey(g.key)] == true;
-      // promote the final answer: the last non-empty note is the turn's
-      // actual reply and must stay an exposed Markdown bubble
-      WorkItem? answer;
+      // 答案口径（2026-11-29 真机数据修正）：回合内**所有**「有正文且不含
+      // 工具调用块」的 assistant 消息都属于回答内容，全部提升到组外；带
+      // tool-call 的文本是过程叙述，留在组内折叠。
+      // 不再采用桌面 latestAnswer 的「只看最后一个 step」：真实长任务里模型
+      // 常「先给结论（step18，9458 字）→ 调工具收尾（step19）→ 再说一句
+      // 结束语（step20，170 字）」，只取最后一步会让收起态只剩结束语，真正
+      // 的结论被折进过程组（手机窄屏尤其致命）。
+      // 两处例外：
+      // 1) exposed（问题 4 全量提升）完全沿用旧路径，此规则不参与；
+      // 2) 一条纯文本回答都没有的回合（纯工具步 / 异常收尾）→ 回退旧规则
+      //    「最后一条非空 note」，宁可保守也不让答案气泡整条消失。
+      final promoted = <WorkItem>[];
       if (!exposed) {
-        for (final n in g.notes.reversed) {
-          if (n.text.isNotEmpty) {
-            answer = n;
-            break;
+        for (final n in g.notes) {
+          if (n.text.trim().isNotEmpty && !n.hasToolCall) promoted.add(n);
+        }
+        if (promoted.isEmpty) {
+          for (final n in g.notes.reversed) {
+            if (n.text.isNotEmpty) {
+              promoted.add(n);
+              break;
+            }
           }
         }
-        if (answer != null) g.notes.remove(answer);
+        g.notes.removeWhere(promoted.contains);
+        g.answer.addAll(promoted);
       }
       rows.add(WorkItem(key: 'turnwrap-${g.key}', kind: 'turnGroup', group: g, seq: g.startSeq));
       if (exposed) {
         rows.addAll(g.answer);
-      } else if (answer != null) {
-        rows.add(answer);
+      } else {
+        rows.addAll(promoted);
       }
       closedGroups.add(g);
     }
@@ -2527,6 +2557,10 @@ class WorkStore {
         case 'assistant/message': {
           final msg = map?['message'] as Map<String, dynamic>?;
           final text = _messageText(msg);
+          // 答案口径只需要一条信息：content 是否含工具调用块。带 tool-call
+          // 的文本是过程叙述（"我这就去查…"），不是回答内容。
+          final step = (map?['step'] as num?)?.toInt();
+          final hasToolCall = _hasToolCallBlock(msg);
           // 需求3:思维链双路——reasoning 块非空即建行(current 归组 / 无组入
           // looseReasoning),永不进 notes/answer(纯思考回合不吞行、不提升)。
           final blocks = _reasoningBlocks(msg);
@@ -2552,6 +2586,8 @@ class WorkStore {
               seq: seq,
               interrupted: map?['interrupted'] == true,
               usage: _usageText(map?['usage']),
+              step: step,
+              hasToolCall: hasToolCall,
               turn: (map?['turn'] as num?)?.toInt(),
             );
             if (current != null) {
@@ -2710,6 +2746,10 @@ class WorkStore {
           // 宽容读取(形状未实测,缺省即默认)。
           final msg = map?['message'] as Map<String, dynamic>?;
           final text = _messageText(msg);
+          // 与 assistant/message 同口径：attempt 也带 step / content 块，
+          // 纯文本 attempt 与正式消息一样属于回答内容。
+          final step = (map?['step'] as num?)?.toInt();
+          final hasToolCall = _hasToolCallBlock(msg);
           final blocks = _reasoningBlocks(msg);
           if (blocks.isNotEmpty) {
             final rrow = WorkItem(
@@ -2733,6 +2773,8 @@ class WorkStore {
               seq: seq,
               interrupted: map?['interrupted'] == true,
               usage: _usageText(map?['usage']),
+              step: step,
+              hasToolCall: hasToolCall,
               turn: (map?['turn'] as num?)?.toInt(),
             );
             if (current != null) {
@@ -3002,11 +3044,12 @@ class WorkStore {
 
   /// 问题 4（窄修，非桌面 foldedReplies='all' 完全对齐）：只有提问阻塞/待答
   /// 的回合才把 assistant 正文行全量提升到组外——回答性文本不折叠，只折
-  /// 工具调用/过程。普通回合仍保留 work_fold_test ④ 的「最后一条非空 note」
-  /// 语义。判定成立或历史上已判定（[_planExposed] 粘性）即生效；只搬
-  /// kind=='assistant' 的 note，agent/error 等过程行留在组内。提升行仍是
-  /// 顶层 assistant WorkItem，排在 turnwrap 之后，界面沿用 _AssistantBubble，
-  /// 无需新渲染分支。
+  /// 工具调用/过程。普通回合由 closeGroup 提升「所有无 tool-call 的正文」
+  /// （一条都没有时回退「最后一条非空 note」，work_fold_test ④）。判定
+  /// 成立或历史上已判定（[_planExposed] 粘性）即生效；只搬 kind=='assistant'
+  /// 的 note，agent/error 等过程行留在组内。提升行仍是顶层 assistant
+  /// WorkItem，排在 turnwrap 之后，界面沿用 _AssistantBubble，无需新渲染
+  /// 分支。
   void _exposePlan(WorkTurnGroup g) {
     final key = _turnExpandKey(g.key);
     if (_planExposed[key] != true && !_pausedOnUser(g)) return;
@@ -3127,6 +3170,22 @@ class WorkStore {
     }
     if (content is String) return content;
     return '';
+  }
+
+  /// assistant 消息的 content 里是否有工具调用块（桌面 latestAnswer 的
+  /// 「不含 tool-call」条件）。原始 content 块的判别字段是 `type`；host /
+  /// 工具侧的写法有 `tool-call`、`toolCall`、`tool_call`、`tool_use` 等，
+  /// 去掉 `-`/`_` 并转小写后统一匹配 `toolcall` / `tooluse`。
+  bool _hasToolCallBlock(dynamic msg) {
+    if (msg is! Map) return false;
+    final content = msg['content'];
+    if (content is! List) return false;
+    for (final b in content) {
+      if (b is! Map) continue;
+      final kind = b['type']?.toString().toLowerCase().replaceAll(RegExp(r'[-_]'), '') ?? '';
+      if (kind == 'toolcall' || kind == 'tooluse') return true;
+    }
+    return false;
   }
 
   /// 需求3:取消息 content 中 type=='reasoning' 块的 text 列表(durable 思维链

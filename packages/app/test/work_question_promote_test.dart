@@ -216,18 +216,23 @@ void main() {
       expect(after.map((r) => r.text).toList(), ['方案一', '方案二', '补充结论']);
     });
 
-    test('P4-③ 普通回合回归：仍只提升最后一条非空 note', () {
+    test('P4-③ 普通回合：带 tool-call 的叙述留组，纯文本正文提升', () {
       work.sendSinkForTest = (_) {};
       work.subscribe('S');
       ingest(1, 'turn/start', {'turn': 1});
       ingest(2, 'tool/call', {'callId': 'c1', 'name': 'read', 'arguments': '{}'});
-      ingest(3, 'assistant/message', note('中间叙述'));
+      ingest(3, 'assistant/message', {
+        'message': {'role': 'assistant', 'content': [
+          {'type': 'text', 'text': '中间叙述'},
+          {'type': 'tool-call', 'toolCallId': 'c1', 'name': 'read', 'arguments': '{}'},
+        ]}
+      });
       ingest(4, 'assistant/message', note('最终答案'));
       ingest(5, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
 
       final g = turnWraps().single.group!;
-      expect(g.notes.map((n) => n.text).toList(), ['中间叙述'], reason: '普通回合的中间叙述仍折叠');
-      expect(g.answer, isEmpty, reason: '未触发问题 4 的全量提升');
+      expect(g.notes.map((n) => n.text).toList(), ['中间叙述'], reason: '带 tool-call 的叙述留在组内');
+      expect(g.answer.map((a) => a.text).toList(), ['最终答案'], reason: '纯文本正文提升到组外');
       expect(work.items.value.last.kind, 'assistant');
       expect(work.items.value.last.text, '最终答案');
     });

@@ -245,6 +245,10 @@ class _HomeScreenState extends State<HomeScreen> {
       body: IndexedStack(index: _tab, children: pages),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
+        // 导航栏只保留图标:标签仍留在 NavigationDestination 里供无障碍
+        // 语义使用,但视觉上隐藏;高度同步压缩,减少底部占位。
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
+        height: 60,
         onDestinationSelected: (i) {
           // publish ONLY through homeTab: the mirror listener sets _tab (one
           // setState per tap instead of two), and tab-aware listeners

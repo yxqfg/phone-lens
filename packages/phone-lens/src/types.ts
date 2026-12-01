@@ -125,7 +125,12 @@ export type CameraControl =
   // stream starts — keeps the host's version gates truthful while the preview
   // is closed (hello only rides _startStream). A version-less copy (PackageInfo
   // unresolved) is legal; the re-announce after it resolves carries the value.
-  | { type: "app_info"; appVersion?: string };
+  | { type: "app_info"; appVersion?: string }
+  // host→phone (App ≥ 1.2.2): the PC-side capture settings changed (or the
+  // phone just connected) — mirror the two independent checkboxes so the
+  // phone's "电脑端收到图片后…" sheet stays in sync. Fire-and-forget, no
+  // receipt; older App builds ignore the unknown type.
+  | { type: "app_settings"; saveToComposer: boolean; saveToFolder: boolean; saveMode?: string; saveDir: string; effectiveSaveDir: string };
 
 /** JSON message on the view websocket. */
 export type ViewServerMessage =
@@ -144,6 +149,12 @@ export type ViewServerMessage =
   | { type: "pending_image"; attachmentId: string; name?: string }
   // folder-only save: the photo bypassed the composer; surface a local hint.
   | { type: "upload_saved"; name?: string; dir: string }
+  // Both destinations unchecked: the photo is stored but neither staged nor
+  // written to a folder — the panel says so instead of staying silent.
+  | { type: "upload_received"; name?: string }
+  // Capture settings changed (this view or the phone): mirror the two
+  // independent checkboxes + folder, so every open panel stays consistent.
+  | { type: "app_settings"; saveToComposer: boolean; saveToFolder: boolean; saveMode?: string; saveDir: string; effectiveSaveDir: string }
   // host→view: a phone completed pairing (POST /pair). The one-time code just
   // burned with it — views rotate the QR immediately instead of waiting for
   // the phone's uplink, so a second scan never hits a dead code.
@@ -254,9 +265,27 @@ export interface WorkCommandInfo {
   hint?: string;
 }
 
+/**
+ * One user-invocable SKILL riding `commands_list`'s ack alongside `commands`.
+ * Skills live in a different dsh registry than commands (SessionSkillCatalog /
+ * `skills.list`, session-addressed and cold-readable) — the desktop composer's
+ * `/` menu merges both sources, which is why it lists far more entries.
+ *
+ * Selecting one is NOT an execution: the host inserts `/name ` as plain text
+ * and `dsh-tool-skill` injects the skill body on the next turn (`agent/pre-step`).
+ * The App therefore sends it as a normal prompt with `asPrompt: true`.
+ */
+export interface WorkSkillInfo {
+  kind: "skill";
+  name: string;
+  description: string;
+  /** dsh SkillEntry.modelInvocable; false = user-only invocation. */
+  modelInvocable: boolean;
+  whenToUse?: string;
+}
+
 /** @-mention candidate: file/dir path or a referenced session. */
-export interface WorkMentionFile {
-  path: string;
+export interface WorkMentionFile {  path: string;
   kind: "file" | "directory";
 }
 export interface WorkMentionSession {
@@ -493,7 +522,13 @@ export type WorkClientMessage =
   // the newly added events instead of the full 40-row window; omitted (older
   // clients) = full window as before. beforeSeq keeps its paging meaning.
   | { type: "history_page"; reqId: string; sessionId: string; beforeSeq?: number; maxMessages?: number; sinceSeq?: number }
-  | { type: "work_send"; reqId: string; sessionId: string; requestId: string; text: string; mode?: "queue" | "steer"; images?: WorkSendImage[]; files?: WorkSendFile[] }
+  | { type: "work_send"; reqId: string; sessionId: string; requestId: string; text: string; mode?: "queue" | "steer"; images?: WorkSendImage[]; files?: WorkSendFile[];
+      // true = send the text as a normal prompt even if it starts with "/".
+      // Used by the App when the user picked a SKILL from the slash menu:
+      // skills are prompt text (dsh-tool-skill injects the body on the next
+      // turn), not commands — routing them through commands.execute() would
+      // fail with "未知命令". Omitted/false keeps the old command semantics.
+      asPrompt?: boolean }
   | { type: "work_cancel"; reqId: string; sessionId: string }
   // sessionId (optional): when present the ack's data.current carries the
   // session's effective model selection ({provider, model, reasoningEffort?},
@@ -521,6 +556,12 @@ export type WorkClientMessage =
   | { type: "mention_query"; reqId: string; sessionId: string; query: string }
   | { type: "file_list"; reqId: string; sessionId: string; path: string }
   | { type: "file_read"; reqId: string; sessionId: string; path: string; offsetBytes?: number; lengthBytes?: number }
+  // 1.2.2: recursive filename search under the session cwd. Powers the file
+  // sheet's search bar AND the "download all / update stale" batches: an empty
+  // query walks the whole workspace (bounded by limit/truncated) so the App can
+  // diff every file against its download index in one round-trip. Results are
+  // files only (directories are traversal nodes, not actionable rows).
+  | { type: "file_search"; reqId: string; sessionId: string; query: string; path?: string; limit?: number }
   // ---- 1.2.0: durable attachment byte read -------------------------------
   // A durable user/message carries image blocks as `{type:'image',
   // attachment:{attachmentId,mediaType,bytes,width,height,name}}` — metadata
@@ -558,7 +599,14 @@ export type WorkClientMessage =
   // the same identifier carried by WorkWorkspaceRow.workspaceId above.
   // Client-triggered only: the App fires this from an explicit group-header
   // button click PLUS a confirm dialog, never automatically (AGENTS.md #22).
-  | { type: "work_delete_workspace"; reqId: string; workspaceId: string };
+  | { type: "work_delete_workspace"; reqId: string; workspaceId: string }
+  // rename a workspace REGISTRY entry from the phone — parity with the desktop
+  // context menu "重命名工作区" (workspaceController.rename, title only).
+  // The registry row is the same entity WorkWorkspaceRow projects; this never
+  // renames a session. Validation mirrors dsh: trim + non-blank + exact-unique
+  // across workspaces (dsh has no length/charset limit — do not invent one).
+  // Fired from an explicit long-press on the group header, never automatically.
+  | { type: "work_rename_workspace"; reqId: string; workspaceId: string; title: string };
 
 /** One selectable permission tier inside the permission card (需求2). */
 export interface WorkPermissionOption {

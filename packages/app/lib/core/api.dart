@@ -224,6 +224,69 @@ class LensApi {
     return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
   }
 
+  /// Host-side capture delivery settings — the PC panel's "电脑端收到图片后…".
+  /// Two independent checkboxes plus the folder target.
+  Future<HostCaptureSettings> appSettings(PairedServer server) async {
+    final resp = await _http
+        .get(Uri.parse('${server.baseUrl}/app-settings'), headers: server.authHeaders)
+        .timeout(const Duration(seconds: 5));
+    if (resp.statusCode != 200) {
+      throw LensApiError('SETTINGS_FAILED', 'HTTP ${resp.statusCode}');
+    }
+    return HostCaptureSettings.fromJson(
+      jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
+  /// Write one or both checkboxes (and/or the folder) on the host.
+  Future<HostCaptureSettings> updateAppSettings(
+    PairedServer server, {
+    bool? saveToComposer,
+    bool? saveToFolder,
+    String? saveDir,
+  }) async {
+    final resp = await _http
+        .post(
+          Uri.parse('${server.baseUrl}/app-settings'),
+          headers: {'content-type': 'application/json', ...server.authHeaders},
+          body: jsonEncode({
+            if (saveToComposer != null) 'saveToComposer': saveToComposer,
+            if (saveToFolder != null) 'saveToFolder': saveToFolder,
+            // Legacy wire field: an older host (pre-双勾选) ignores the two
+            // booleans but still applies this derived tri-state.
+            if (saveToComposer != null && saveToFolder != null)
+              'saveMode': saveToComposer && saveToFolder
+                  ? 'both'
+                  : saveToFolder
+                      ? 'folder'
+                      : 'composer',
+            if (saveDir != null) 'saveDir': saveDir,
+          }),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (resp.statusCode != 200) {
+      throw LensApiError('SETTINGS_FAILED', 'HTTP ${resp.statusCode}');
+    }
+    return HostCaptureSettings.fromJson(
+      jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
+  /// Browse host directories (/fs/dirs) for the mirrored folder picker.
+  Future<HostDirListing> listDirs(PairedServer server, String path) async {
+    final uri = Uri.parse('${server.baseUrl}/fs/dirs')
+        .replace(queryParameters: {'path': path});
+    final resp = await _http
+        .get(uri, headers: server.authHeaders)
+        .timeout(const Duration(seconds: 6));
+    if (resp.statusCode != 200) {
+      throw LensApiError('DIRS_FAILED', 'HTTP ${resp.statusCode}');
+    }
+    return HostDirListing.fromJson(
+      jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>,
+    );
+  }
+
   /// Reachability probe: true only when the receiver answers an AUTHED
   /// request — a stored token that the receiver no longer recognizes
   /// (devices.json reset) must not read as "available" for auto-switch.
@@ -274,6 +337,76 @@ class LensApiError implements Exception {
   LensApiError(this.code, this.message);
   @override
   String toString() => '[$code] $message';
+}
+
+/// Host-side "电脑端收到图片后…" settings, mirrored into the phone sheet.
+class HostCaptureSettings {
+  final bool saveToComposer;
+  final bool saveToFolder;
+  final String saveDir;
+  final String effectiveSaveDir;
+  const HostCaptureSettings({
+    required this.saveToComposer,
+    required this.saveToFolder,
+    required this.saveDir,
+    required this.effectiveSaveDir,
+  });
+
+  factory HostCaptureSettings.fromJson(Map<String, dynamic> j) {
+    // Older hosts only send the legacy tri-state; derive the two flags.
+    final mode = j['saveMode'] as String?;
+    return HostCaptureSettings(
+      saveToComposer: j['saveToComposer'] is bool
+          ? j['saveToComposer'] as bool
+          : mode != 'folder',
+      saveToFolder: j['saveToFolder'] is bool
+          ? j['saveToFolder'] as bool
+          : mode != 'composer',
+      saveDir: (j['saveDir'] as String?) ?? '',
+      effectiveSaveDir: (j['effectiveSaveDir'] as String?) ?? '',
+    );
+  }
+
+  HostCaptureSettings copyWith({
+    bool? saveToComposer,
+    bool? saveToFolder,
+    String? saveDir,
+    String? effectiveSaveDir,
+  }) =>
+      HostCaptureSettings(
+        saveToComposer: saveToComposer ?? this.saveToComposer,
+        saveToFolder: saveToFolder ?? this.saveToFolder,
+        saveDir: saveDir ?? this.saveDir,
+        effectiveSaveDir: effectiveSaveDir ?? this.effectiveSaveDir,
+      );
+}
+
+/// One GET /fs/dirs listing: the current dir, its parent, drive roots and the
+/// sub-directory names inside it.
+class HostDirListing {
+  final String path;
+  final String? parent;
+  final String home;
+  final List<String> roots;
+  final List<String> dirs;
+  final String? error;
+  const HostDirListing({
+    required this.path,
+    required this.parent,
+    required this.home,
+    required this.roots,
+    required this.dirs,
+    this.error,
+  });
+
+  factory HostDirListing.fromJson(Map<String, dynamic> j) => HostDirListing(
+        path: (j['path'] as String?) ?? '',
+        parent: j['parent'] as String?,
+        home: (j['home'] as String?) ?? '',
+        roots: (j['roots'] as List?)?.whereType<String>().toList() ?? const [],
+        dirs: (j['dirs'] as List?)?.whereType<String>().toList() ?? const [],
+        error: j['error'] as String?,
+      );
 }
 
 /// Shared long-lived API client for the app's permanent consumers
@@ -487,8 +620,8 @@ class LensStore {
   Future<void> setThemeMode(String v) => _prefs.setString(_kThemeMode, v);
 
   /// Default crop frame = a box of this fraction of the image, centered
-  /// (0.5 → the middle half). Configurable from Settings.
-  double get defaultCropRatio => (_prefs.getDouble(_kCropRatio) ?? 0.5).clamp(0.2, 0.9);
+  /// (0.9 → the outer 90%, leaving a light margin). Configurable from Settings.
+  double get defaultCropRatio => (_prefs.getDouble(_kCropRatio) ?? 0.9).clamp(0.2, 0.9);
   Future<void> setDefaultCropRatio(double v) => _prefs.setDouble(_kCropRatio, v.clamp(0.2, 0.9));
 
   /// Crop-frame corner-handle size in px (visual + grab radius).
@@ -907,14 +1040,23 @@ class LensStore {
     return list.firstWhereOrNull((x) => x.workspace == workspace && x.remotePath == remotePath);
   }
 
-  /// 已过期判定（sync-B）：双侧 size 已知且不相等。记录 size 从 v1.1.6 起
-  /// 每条必写真值（work_store downloadFile 的 totalBytes），size==0 仅空
-  /// 文件——按拍板 0=未知保守执行：任一侧未知（记录不存在 / size==0 /
-  /// 远端 size null）一律不标记。零协议改动、不加 mtimeMs、零 JSON 迁移；
+  /// 已过期判定（1.2.2 起双口径）：远端 size 或 mtime 与下载记录不一致。
+  ///
+  /// size：双侧已知且不相等。记录 size 从 v1.1.6 起每条必写真值
+  /// （work_store downloadFile 的 totalBytes），size==0 仅空文件——按拍板
+  /// 0=未知保守执行：任一侧未知（记录不存在 / size==0 / 远端 size null）
+  /// 一律不标记。
+  /// mtime（1.2.2）：host file_list/file_search 起回 mtimeMs，下载时一并
+  /// 记录；只有「记录与远端 both known」才比较——旧记录（无 remoteMtimeMs）
+  /// 与旧 host（不回 mtime）都会退化为 size-only，零 JSON 迁移、零误报。
+  /// 同大小改写就靠这条检出（批量「增量更新」只挑 stale 项，不重复下载）。
   /// 重新下载必须用户点击触发（不做自动重下、不 prune 记录）。
-  bool isWorkFileStale(String workspace, String remotePath, int? remoteSize) {
+  bool isWorkFileStale(String workspace, String remotePath, int? remoteSize, {int? remoteMtimeMs}) {
     final it = getWorkDownload(workspace, remotePath);
-    return it != null && it.size > 0 && remoteSize != null && remoteSize != it.size;
+    if (it == null) return false;
+    final sizeDiff = it.size > 0 && remoteSize != null && remoteSize != it.size;
+    final mtimeDiff = it.remoteMtimeMs != null && remoteMtimeMs != null && remoteMtimeMs != it.remoteMtimeMs;
+    return sizeDiff || mtimeDiff;
   }
 
   // ── work session-list group fold memory（B1，跨启动）──────────────────────
@@ -966,6 +1108,9 @@ class WorkDownloadItem {
   final String fileName;
   final int size;
   final int downloadedAt;
+  /// 远端文件 mtime（ms），1.2.2 起随下载记录写入。旧记录/旧 host 为 null
+  /// ——[LensStore.isWorkFileStale] 只在双侧已知时才用它判定，不产生误报。
+  final int? remoteMtimeMs;
 
   WorkDownloadItem({
     required this.id,
@@ -975,6 +1120,7 @@ class WorkDownloadItem {
     required this.fileName,
     required this.size,
     required this.downloadedAt,
+    this.remoteMtimeMs,
   });
 
   Map<String, dynamic> toJson() => {
@@ -985,6 +1131,7 @@ class WorkDownloadItem {
         'fileName': fileName,
         'size': size,
         'downloadedAt': downloadedAt,
+        if (remoteMtimeMs != null) 'remoteMtimeMs': remoteMtimeMs,
       };
 
   factory WorkDownloadItem.fromJson(Map<String, dynamic> json) => WorkDownloadItem(
@@ -995,6 +1142,7 @@ class WorkDownloadItem {
         fileName: json['fileName'] as String? ?? '',
         size: (json['size'] as num?)?.toInt() ?? 0,
         downloadedAt: (json['downloadedAt'] as num?)?.toInt() ?? 0,
+        remoteMtimeMs: (json['remoteMtimeMs'] as num?)?.toInt(),
       );
 }
 

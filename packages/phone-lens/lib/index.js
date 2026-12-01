@@ -310,7 +310,8 @@ var AppSettingsStore = class {
 		this.file = file;
 		this.defaultSaveDir = defaultSaveDir;
 		this.data = {
-			saveMode: "composer",
+			saveToComposer: true,
+			saveToFolder: false,
 			saveDir: "",
 			modelToolsEnabled: true,
 			modelToolsConfirmFree: false,
@@ -322,7 +323,15 @@ var AppSettingsStore = class {
 		if (!existsSync(this.file)) return;
 		try {
 			const raw = JSON.parse(readFileSync(this.file, "utf8"));
-			if (SAVE_MODES.includes(raw.saveMode)) this.data.saveMode = raw.saveMode;
+			const hasComposer = typeof raw.saveToComposer === "boolean";
+			const hasFolder = typeof raw.saveToFolder === "boolean";
+			if (hasComposer) this.data.saveToComposer = raw.saveToComposer;
+			if (hasFolder) this.data.saveToFolder = raw.saveToFolder;
+			if (!hasComposer && !hasFolder && SAVE_MODES.includes(raw.saveMode)) {
+				const mode = raw.saveMode;
+				this.data.saveToComposer = mode !== "folder";
+				this.data.saveToFolder = mode !== "composer";
+			}
 			if (typeof raw.saveDir === "string") this.data.saveDir = raw.saveDir;
 			if (typeof raw.modelToolsEnabled === "boolean") this.data.modelToolsEnabled = raw.modelToolsEnabled;
 			if (typeof raw.modelToolsConfirmFree === "boolean") this.data.modelToolsConfirmFree = raw.modelToolsConfirmFree;
@@ -336,8 +345,19 @@ var AppSettingsStore = class {
 	effectiveSaveDir() {
 		return this.data.saveDir.trim() || this.defaultSaveDir;
 	}
+	/** Tri-state projection for the legacy HTTP field (older Web UI pages). */
+	legacySaveMode() {
+		if (this.data.saveToComposer && this.data.saveToFolder) return "both";
+		if (this.data.saveToFolder) return "folder";
+		return "composer";
+	}
 	set(patch) {
-		if (patch.saveMode && SAVE_MODES.includes(patch.saveMode)) this.data.saveMode = patch.saveMode;
+		if (typeof patch.saveToComposer === "boolean") this.data.saveToComposer = patch.saveToComposer;
+		if (typeof patch.saveToFolder === "boolean") this.data.saveToFolder = patch.saveToFolder;
+		if (patch.saveMode && SAVE_MODES.includes(patch.saveMode) && typeof patch.saveToComposer !== "boolean" && typeof patch.saveToFolder !== "boolean") {
+			this.data.saveToComposer = patch.saveMode !== "folder";
+			this.data.saveToFolder = patch.saveMode !== "composer";
+		}
 		if (typeof patch.saveDir === "string") this.data.saveDir = patch.saveDir.replace(/^["']|["']$/g, "").trim();
 		if (typeof patch.modelToolsEnabled === "boolean") this.data.modelToolsEnabled = patch.modelToolsEnabled;
 		if (typeof patch.modelToolsConfirmFree === "boolean") this.data.modelToolsConfirmFree = patch.modelToolsConfirmFree;
@@ -1257,7 +1277,7 @@ async function handle(deps, req, res, ctx) {
 		if (!loop) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "update check is loopback-only");
 		return sendJson(res, 200, await checkHostUpdate(), cors);
 	}
-	const loopbackSurface = path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json" || path === "/app-settings";
+	const loopbackSurface = path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json";
 	if (loopbackSurface && (!loop || !isLoopbackOrigin(req))) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "preview surface is loopback-only");
 	if (method === "GET" && (path === "/" || path === "/view.html")) {
 		res.writeHead(200, {
@@ -1419,8 +1439,8 @@ async function handle(deps, req, res, ctx) {
 			return sendJson(res, 200, directBody);
 		}
 		const st = deps.appSettings.get();
-		const wantFolder = st.saveMode !== "composer";
-		const wantComposer = st.saveMode !== "folder";
+		const wantFolder = st.saveToFolder;
+		const wantComposer = st.saveToComposer || !st.saveToComposer && !st.saveToFolder;
 		let savedDir = null;
 		if (wantFolder) {
 			const dir = deps.appSettings.effectiveSaveDir();
@@ -1449,7 +1469,8 @@ async function handle(deps, req, res, ctx) {
 				log("warn", `folder save failed (${String(error)}) — falling back to composer staging`);
 			}
 		}
-		if (wantComposer || !savedDir) {
+		const staged = wantComposer || wantFolder && !savedDir;
+		if (staged) {
 			const pendingPath = resolveUnder(deps.pendingDir, pendingFileName(admitted.ref.attachmentId));
 			try {
 				if (!pendingPath) throw new Error("resolved path escapes the pending directory");
@@ -1464,12 +1485,22 @@ async function handle(deps, req, res, ctx) {
 				attachmentId: admitted.ref.attachmentId,
 				name
 			});
-		} else hub.broadcastToViews({
+		} else if (savedDir) hub.broadcastToViews({
 			type: "upload_saved",
 			name,
 			dir: savedDir
 		});
+		else hub.broadcastToViews({
+			type: "upload_received",
+			name
+		});
 		{
+			let deliverReason;
+			if (savedDir && wantComposer) deliverReason = "saved-and-staged";
+			else if (savedDir) deliverReason = "saved-to-folder";
+			else if (wantComposer) deliverReason = "staged-in-composer";
+			else if (staged) deliverReason = "folder-failed-staged";
+			else deliverReason = "received-only";
 			const replayBody = {
 				ok: true,
 				attachmentId: admitted.ref.attachmentId,
@@ -1477,7 +1508,7 @@ async function handle(deps, req, res, ctx) {
 				height: admitted.ref.height,
 				bytes: admitted.ref.bytes,
 				storage: admitted.storage,
-				deliverReason: savedDir ? wantComposer ? "saved-and-staged" : "saved-to-folder" : "staged-in-composer"
+				deliverReason
 			};
 			rememberReplay(ctx, replayDeviceId, uploadId, replayBody);
 			return sendJson(res, 200, replayBody);
@@ -1528,7 +1559,9 @@ async function handle(deps, req, res, ctx) {
 	if (method === "GET" && path === "/app-settings") {
 		const st = deps.appSettings.get();
 		return sendJson(res, 200, {
-			saveMode: st.saveMode,
+			saveToComposer: st.saveToComposer,
+			saveToFolder: st.saveToFolder,
+			saveMode: deps.appSettings.legacySaveMode(),
 			saveDir: st.saveDir,
 			effectiveSaveDir: deps.appSettings.effectiveSaveDir(),
 			modelToolsEnabled: st.modelToolsEnabled,
@@ -1537,7 +1570,7 @@ async function handle(deps, req, res, ctx) {
 		}, cors);
 	}
 	if (method === "GET" && path === "/fs/dirs") {
-		if (!loop || !isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "folder browsing is loopback-only");
+		if (!isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.BAD_REQUEST, "cross-origin folder browsing refused");
 		return sendJson(res, 200, await listDirs(url.searchParams.get("path") ?? ""), cors);
 	}
 	if (method === "POST" && path === "/app-settings") {
@@ -1545,6 +1578,8 @@ async function handle(deps, req, res, ctx) {
 		const body = await readJsonBody(req, 4096);
 		if (!body) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "invalid JSON body");
 		const patch = {};
+		if (typeof body.saveToComposer === "boolean") patch.saveToComposer = body.saveToComposer;
+		if (typeof body.saveToFolder === "boolean") patch.saveToFolder = body.saveToFolder;
 		if (typeof body.saveMode === "string" && SAVE_MODES.includes(body.saveMode)) patch.saveMode = body.saveMode;
 		if (typeof body.saveDir === "string") patch.saveDir = body.saveDir;
 		if (typeof body.modelToolsEnabled === "boolean") patch.modelToolsEnabled = body.modelToolsEnabled;
@@ -1552,9 +1587,21 @@ async function handle(deps, req, res, ctx) {
 		if (typeof body.workBetaEnabled === "boolean") patch.workBetaEnabled = body.workBetaEnabled;
 		const st = deps.appSettings.set(patch);
 		if (typeof patch.workBetaEnabled === "boolean") deps.workBridge.setEnabled(patch.workBetaEnabled);
-		log("info", `app settings updated: mode=${st.saveMode} dir=${st.saveDir ? JSON.stringify(st.saveDir) : "(default)"} modelTools=${st.modelToolsEnabled}/${st.modelToolsConfirmFree} workBeta=${st.workBetaEnabled}`);
+		const broadcast = {
+			type: "app_settings",
+			saveToComposer: st.saveToComposer,
+			saveToFolder: st.saveToFolder,
+			saveMode: deps.appSettings.legacySaveMode(),
+			saveDir: st.saveDir,
+			effectiveSaveDir: deps.appSettings.effectiveSaveDir()
+		};
+		hub.broadcastToViews(broadcast);
+		hub.broadcastToDevices(broadcast);
+		log("info", `app settings updated: inject=${st.saveToComposer} folder=${st.saveToFolder} dir=${st.saveDir ? JSON.stringify(st.saveDir) : "(default)"} modelTools=${st.modelToolsEnabled}/${st.modelToolsConfirmFree} workBeta=${st.workBetaEnabled}`);
 		return sendJson(res, 200, {
-			saveMode: st.saveMode,
+			saveToComposer: st.saveToComposer,
+			saveToFolder: st.saveToFolder,
+			saveMode: deps.appSettings.legacySaveMode(),
 			saveDir: st.saveDir,
 			effectiveSaveDir: deps.appSettings.effectiveSaveDir(),
 			modelToolsEnabled: st.modelToolsEnabled,
@@ -2864,6 +2911,11 @@ var ViewHub = class {
 		const text = JSON.stringify(msg);
 		for (const view of this.views) if (view.readyState === view.OPEN) view.send(text);
 	}
+	/** Send one control message to EVERY live phone uplink (settings mirror). */
+	broadcastToDevices(msg) {
+		const text = JSON.stringify(msg);
+		for (const cam of this.cameras.values()) if (cam.ws.readyState === cam.ws.OPEN) cam.ws.send(text);
+	}
 	stats() {
 		const active = this.activeCam();
 		return {
@@ -2917,6 +2969,47 @@ function filterEvents(events) {
 	if (!Array.isArray(events)) return [];
 	return events.filter((e) => !isContextInjectionEvent(e));
 }
+/**
+* Containment test for the file routes. On Windows the comparison must ignore
+* case: models routinely print `c:\users\...` while `resolve(cwd)` keeps the
+* on-disk casing, so a case-sensitive startsWith would refuse a file that is
+* plainly inside the workspace. (realpath() returns the real casing on both
+* sides, but the literal pre-check runs before that.)
+*/
+function isInsideDir(base, abs) {
+	if (abs === base) return true;
+	const norm = (p) => process.platform === "win32" ? p.toLowerCase() : p;
+	return norm(abs).startsWith(norm(base) + sep);
+}
+/**
+* Directory names the recursive file search never descends into. These are
+* VCS/tooling trees: including them would drown real results in vendored code
+* and make the "download all" batch pull half a build directory over the LAN.
+* Match is by exact directory name at any depth.
+*/
+const FILE_SEARCH_IGNORED = new Set([
+	".git",
+	".svn",
+	".hg",
+	"node_modules",
+	"dist",
+	"build",
+	"out",
+	"target",
+	".next",
+	".nuxt",
+	".cache",
+	".turbo",
+	".gradle",
+	".idea",
+	".vscode",
+	".venv",
+	"venv",
+	"__pycache__",
+	".dsh",
+	".pytest_cache",
+	".mypy_cache"
+]);
 /**
 * First-party command identities + their zh/en spellings (mirrors the host's
 * dsh-commands builtin table). The HOST's execute() only resolves canonical
@@ -3365,6 +3458,9 @@ var WorkBridge = class WorkBridge {
 			this.log("warn", `work tap ${TOOL_RESULT_EVENT} unavailable: ${String(error)}`);
 		}
 		on("commands/change", () => {
+			for (const c of this.clients) this.sendTo(c, { type: "commands_changed" });
+		});
+		for (const event of ["skills/change", "agent-preset/selected"]) on(event, () => {
 			for (const c of this.clients) this.sendTo(c, { type: "commands_changed" });
 		});
 		try {
@@ -4175,6 +4271,9 @@ var WorkBridge = class WorkBridge {
 			case "work_delete_workspace":
 				this.handleWorkDeleteWorkspace(client, msg);
 				return;
+			case "work_rename_workspace":
+				this.handleWorkRenameWorkspace(client, msg);
+				return;
 			case "history_page":
 				this.handleHistoryPage(client, msg);
 				return;
@@ -4207,6 +4306,9 @@ var WorkBridge = class WorkBridge {
 				return;
 			case "file_list":
 				this.handleFileList(client, msg);
+				return;
+			case "file_search":
+				this.handleFileSearch(client, msg);
 				return;
 			case "file_read":
 				this.handleFileRead(client, msg);
@@ -4458,6 +4560,37 @@ var WorkBridge = class WorkBridge {
 				this.ack(client, msg.reqId, true, void 0, { workspaceId: msg.workspaceId });
 				return;
 			}
+			case "work_rename_workspace": {
+				const title = typeof msg.title === "string" ? msg.title.trim() : "";
+				if (!title) {
+					this.ack(client, msg.reqId, false, "工作区名称不能为空");
+					return;
+				}
+				const target = this.mockWorkspaces.find((r) => r.workspaceId === msg.workspaceId);
+				if (!target) {
+					this.ack(client, msg.reqId, false, "工作区不存在");
+					return;
+				}
+				if (this.mockWorkspaces.some((r) => r.workspaceId !== msg.workspaceId && (r.title ?? "") === title)) {
+					this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+					return;
+				}
+				this.mockWorkspaces = this.mockWorkspaces.map((r) => r.workspaceId === msg.workspaceId ? {
+					...r,
+					title
+				} : r);
+				this.broadcast({
+					type: "session_list",
+					sessions: this.mockSessions,
+					workspaces: this.mockWorkspaces,
+					archivedSessionIds: []
+				});
+				this.ack(client, msg.reqId, true, void 0, {
+					workspaceId: msg.workspaceId,
+					title
+				});
+				return;
+			}
 			case "session_subscribe": {
 				client.sessionId = msg.sessionId || null;
 				this.pushDeviceList();
@@ -4646,7 +4779,7 @@ var WorkBridge = class WorkBridge {
 				return;
 			case "work_send": {
 				const sid = msg.sessionId;
-				if (typeof msg.text === "string" && msg.text.trimStart().startsWith("/")) {
+				if (msg.asPrompt !== true && typeof msg.text === "string" && msg.text.trimStart().startsWith("/")) {
 					const token = msg.text.trim().slice(1).split(/\s/, 1)[0] ?? "";
 					const cid = "mock-cmd-" + Date.now();
 					this.forward(sid, {
@@ -4860,38 +4993,51 @@ var WorkBridge = class WorkBridge {
 				return;
 			}
 			case "commands_list":
-				this.ack(client, msg.reqId, true, void 0, { commands: [
-					{
-						name: "goal",
-						description: "Set or review the session goal",
-						aliases: ["goal", "目标"]
-					},
-					{
-						name: "plan",
-						description: "Enter plan mode",
-						aliases: ["plan", "计划"]
-					},
-					{
-						name: "feedback",
-						description: "Send feedback about the harness",
-						aliases: ["feedback", "反馈"]
-					},
-					{
-						name: "compact",
-						description: "Compact the session context",
-						aliases: ["compact", "压缩"]
-					},
-					{
-						name: "permission",
-						description: "Switch permission presets",
-						aliases: ["permission", "权限"]
-					},
-					{
-						name: "export",
-						description: "Export the session log",
-						aliases: ["export", "导出"]
-					}
-				] });
+				this.ack(client, msg.reqId, true, void 0, {
+					commands: [
+						{
+							name: "goal",
+							description: "Set or review the session goal",
+							aliases: ["goal", "目标"]
+						},
+						{
+							name: "plan",
+							description: "Enter plan mode",
+							aliases: ["plan", "计划"]
+						},
+						{
+							name: "feedback",
+							description: "Send feedback about the harness",
+							aliases: ["feedback", "反馈"]
+						},
+						{
+							name: "compact",
+							description: "Compact the session context",
+							aliases: ["compact", "压缩"]
+						},
+						{
+							name: "permission",
+							description: "Switch permission presets",
+							aliases: ["permission", "权限"]
+						},
+						{
+							name: "export",
+							description: "Export the session log",
+							aliases: ["export", "导出"]
+						}
+					],
+					skills: [{
+						kind: "skill",
+						name: "english-phrase",
+						description: "英语笔记本(仅用户可调用)",
+						modelInvocable: false
+					}, {
+						kind: "skill",
+						name: "code-review",
+						description: "Review the current diff for issues",
+						modelInvocable: true
+					}]
+				});
 				return;
 			case "mention_query": {
 				const q = String(msg.query ?? "");
@@ -5085,6 +5231,56 @@ var WorkBridge = class WorkBridge {
 						...e,
 						name: dir === "" ? e.name : e.name
 					}))
+				});
+				return;
+			}
+			case "file_search": {
+				const q = (msg.query ?? "").trim().toLowerCase();
+				const mockRows = [
+					{
+						path: "lib",
+						name: "lib",
+						type: "directory"
+					},
+					{
+						path: "assets",
+						name: "assets",
+						type: "directory"
+					},
+					{
+						path: "README.md",
+						name: "README.md",
+						type: "file",
+						size: 2048,
+						mtimeMs: Date.now()
+					},
+					{
+						path: "lib/login.dart",
+						name: "login.dart",
+						type: "file",
+						size: 12340,
+						mtimeMs: Date.now()
+					},
+					{
+						path: "lib/main.dart",
+						name: "main.dart",
+						type: "file",
+						size: 8832,
+						mtimeMs: Date.now()
+					},
+					{
+						path: "assets/logo.png",
+						name: "logo.png",
+						type: "file",
+						size: 4096,
+						mtimeMs: Date.now()
+					}
+				];
+				this.ack(client, msg.reqId, true, void 0, {
+					path: msg.path ?? ".",
+					entries: q ? mockRows.filter((e) => e.name.toLowerCase().includes(q)) : mockRows.filter((e) => e.type === "file"),
+					truncated: false,
+					scanned: mockRows.length
 				});
 				return;
 			}
@@ -5528,7 +5724,17 @@ var WorkBridge = class WorkBridge {
 		const files = (Array.isArray(msg.files) ? msg.files : []).filter((f) => !!f && typeof f.data === "string" && f.data.length > 0 && typeof f.name === "string");
 		if (!text.trim() && images.length === 0 && files.length === 0) return this.ack(client, msg.reqId, false, "消息为空");
 		const trimmed = text.trimStart();
-		if (trimmed.startsWith("/")) return this.handleSendCommand(client, msg, requestId, trimmed);
+		const asPrompt = msg.asPrompt === true;
+		if (!asPrompt && trimmed.startsWith("/")) return this.handleSendCommand(client, msg, requestId, trimmed);
+		return this.handleSendPrompt(client, msg, requestId, text, images, files);
+	}
+	/**
+	* The prompt half of handleSend (text + images + staged files → prompt()).
+	* Split out so the command path can fall back to it when a `/token` turns
+	* out to be a SKILL rather than a command — both entry points must produce
+	* byte-identical prompt behavior.
+	*/
+	async handleSendPrompt(client, msg, requestId, text, images, files) {
 		const sc = await this.awaitController();
 		if (!sc || typeof sc.prompt !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
 		const mode = msg.mode === "steer" ? "steer" : "queue";
@@ -5596,8 +5802,18 @@ var WorkBridge = class WorkBridge {
 		const commands = this.commandsService();
 		const token = trimmed.slice(1).split(/\s/, 1)[0] ?? "";
 		if (!token) return this.ack(client, msg.reqId, false, "命令为空(输入 / 查看可用命令)");
+		const asSkillPrompt = async () => {
+			if (!await this.isUserInvocableSkill(msg.sessionId, token)) return false;
+			const imgs = (Array.isArray(msg.images) ? msg.images : []).filter((i) => !!i && typeof i.mediaType === "string" && typeof i.data === "string" && i.data.length > 0);
+			const fls = (Array.isArray(msg.files) ? msg.files : []).filter((f) => !!f && typeof f.data === "string" && f.data.length > 0 && typeof f.name === "string");
+			await this.handleSendPrompt(client, msg, requestId, typeof msg.text === "string" ? msg.text : "", imgs, fls);
+			return true;
+		};
 		const agent = this.resolveAgent(msg.sessionId);
-		if (!commands || typeof commands.execute !== "function" || !agent) return this.ack(client, msg.reqId, false, "宿主命令服务不可用(会话可能已结束)", { requestId });
+		if (!commands || typeof commands.execute !== "function" || !agent) {
+			if (await asSkillPrompt()) return;
+			return this.ack(client, msg.reqId, false, "宿主命令服务不可用(会话可能已结束)", { requestId });
+		}
 		let descriptors = [];
 		if (typeof commands.list === "function") try {
 			const listed = await commands.list(agent);
@@ -5606,7 +5822,10 @@ var WorkBridge = class WorkBridge {
 			this.logOnce(`commands.list failed: ${String(error).slice(0, 160)}`);
 		}
 		const cmd = resolveCommandToken(token, descriptors);
-		if (!cmd || typeof cmd.name !== "string") return this.ack(client, msg.reqId, false, `未知命令: /${token}(输入 / 查看可用命令)`, { requestId });
+		if (!cmd || typeof cmd.name !== "string") {
+			if (await asSkillPrompt()) return;
+			return this.ack(client, msg.reqId, false, `未知命令: /${token}(输入 / 查看可用命令)`, { requestId });
+		}
 		const rawInput = trimmed.slice(1 + token.length);
 		const line = `/${cmd.name}${rawInput}`;
 		try {
@@ -5668,6 +5887,7 @@ var WorkBridge = class WorkBridge {
 	/** Slash-command directory for the phone composer's popup. */
 	async handleCommandsList(client, msg) {
 		const svc = this.commandsService();
+		const skillsTask = this.listSkills(msg.sessionId ?? "");
 		let descriptors = [];
 		if (svc && typeof svc.list === "function") {
 			const agent = this.resolveAgent(msg.sessionId ?? "");
@@ -5678,6 +5898,7 @@ var WorkBridge = class WorkBridge {
 				this.logOnce(`commands.list failed: ${String(error).slice(0, 160)}`);
 			}
 		}
+		const { skills, skillsError } = await skillsTask;
 		const commands = descriptors.filter((d) => typeof d?.name === "string" && d.name).map((d) => ({
 			name: String(d.name),
 			description: typeof d?.description === "string" ? d.description : void 0,
@@ -5692,7 +5913,68 @@ var WorkBridge = class WorkBridge {
 		}
 		commands.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
 		const payload = commands.length > 0 ? commands : FALLBACK_COMMANDS;
-		return this.ack(client, msg.reqId, true, void 0, { commands: payload });
+		return this.ack(client, msg.reqId, true, void 0, {
+			commands: payload,
+			...skillsError ? {
+				skills: [],
+				skillsError
+			} : { skills }
+		});
+	}
+	/**
+	* User-invocable skills for one session (desktop `/` parity).
+	*
+	* Three outcomes on purpose:
+	* - `{ skills: [...] }` — authoritative for this session right now;
+	* - `{ skills: [], skillsError: "no-service" }` — this dsh build has no
+	*   SessionSkillCatalog (older host), so skills can never appear;
+	* - `{ skills: [], skillsError: "list-failed" }` — blank/unprojected
+	*   session or a transient host error; retry on the next `/` open.
+	*/
+	async listSkills(sessionId) {
+		const svc = this.skillCatalogService();
+		if (!svc) return {
+			skills: [],
+			skillsError: "no-service"
+		};
+		try {
+			const value = await svc.list({ sessionId }, AbortSignal.timeout(4e3));
+			const rows = Array.isArray(value?.skills) ? value.skills : [];
+			const skills = rows.filter((s) => typeof s?.name === "string" && s.name).map((s) => ({
+				kind: "skill",
+				name: String(s.name),
+				description: typeof s.description === "string" ? s.description : "",
+				modelInvocable: s.modelInvocable !== false,
+				whenToUse: typeof s.whenToUse === "string" && s.whenToUse ? s.whenToUse : void 0
+			}));
+			return { skills };
+		} catch (error) {
+			this.logOnce(`skills.list failed: ${String(error).slice(0, 160)}`);
+			return {
+				skills: [],
+				skillsError: "list-failed"
+			};
+		}
+	}
+	skillCatalogService() {
+		try {
+			const svc = this.ctx.get?.("sessionSkillCatalog");
+			return svc && typeof svc.list === "function" ? svc : null;
+		} catch {
+			return null;
+		}
+	}
+	/** Exact-name match against the session's user-invocable skill catalog. */
+	async isUserInvocableSkill(sessionId, token) {
+		const svc = this.skillCatalogService();
+		if (!svc) return false;
+		try {
+			const value = await svc.list({ sessionId }, AbortSignal.timeout(4e3));
+			const rows = Array.isArray(value?.skills) ? value.skills : [];
+			return rows.some((s) => typeof s?.name === "string" && s.name === token);
+		} catch {
+			return false;
+		}
 	}
 	/** @-mention candidates: cwd files/dirs + referenced sessions, in parallel. */
 	async handleMentionQuery(client, msg) {
@@ -6013,6 +6295,61 @@ var WorkBridge = class WorkBridge {
 		const detail = String(firstError ?? "unknown error");
 		this.log("warn", `work delete workspace failed: ${detail.slice(0, 200)}`);
 		return this.ack(client, msg.reqId, false, `删除工作区失败: ${detail.slice(0, 140)}`);
+	}
+	/**
+	* Rename one workspace REGISTRY row (title only) — the phone's long-press
+	* parity with the desktop context menu "重命名工作区". dsh owns validation:
+	* `workspaceController.rename({workspaceId,title})` trims, rejects blank and
+	* raises `workspace/name-conflict` on an exact duplicate. We MUST NOT invent
+	* extra length/charset rules here — the desktop accepts those titles.
+	* Fired only by an explicit user action (long-press + dialog), never
+	* automatically (AGENTS.md #22).
+	*/
+	async handleWorkRenameWorkspace(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		const workspaceId = typeof msg.workspaceId === "string" ? msg.workspaceId.trim() : "";
+		if (!workspaceId) return this.ack(client, msg.reqId, false, "缺少 workspaceId");
+		const title = typeof msg.title === "string" ? msg.title.trim() : "";
+		if (!title) return this.ack(client, msg.reqId, false, "工作区名称不能为空");
+		const svc = this.workspaceServiceCandidates().find((c) => typeof c?.rename === "function");
+		if (!svc) {
+			this.logOnce("work calibration: workspace rename service unavailable");
+			return this.ack(client, msg.reqId, false, "宿主无工作区重命名服务");
+		}
+		const settle = (returned) => {
+			this.log("info", `work rename workspace → ${workspaceId.slice(0, 32)} (${returned.slice(0, 40)})`);
+			this.scheduleSessionListRefresh();
+			return this.ack(client, msg.reqId, true, void 0, {
+				workspaceId,
+				title: returned
+			});
+		};
+		const settledTitle = (result, fallback) => {
+			const candidate = typeof result?.workspace?.title === "string" ? result.workspace.title : typeof result?.title === "string" ? result.title : "";
+			const trimmed = candidate.trim();
+			return trimmed || fallback;
+		};
+		try {
+			const result = await svc.rename({
+				workspaceId,
+				title
+			}, AbortSignal.timeout(15e3));
+			return settle(settledTitle(result, title));
+		} catch (error) {
+			const code = typeof error?.code === "string" ? error.code : "";
+			if (code === "workspace/name-conflict") return this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+			if (code === "gateway/bad-request") return this.ack(client, msg.reqId, false, "工作区名称不能为空");
+			try {
+				const legacy = await svc.rename(workspaceId, title, AbortSignal.timeout(15e3));
+				return settle(settledTitle(legacy, title));
+			} catch (legacyError) {
+				const detail = String(legacyError ?? error ?? "unknown error");
+				this.log("warn", `work rename workspace failed: ${detail.slice(0, 200)}`);
+				if (/name-conflict|already exists|已存在/i.test(detail)) return this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+				if (/not-?found|不存在/i.test(detail)) return this.ack(client, msg.reqId, false, "工作区不存在");
+				return this.ack(client, msg.reqId, false, `重命名工作区失败: ${detail.slice(0, 140)}`);
+			}
+		}
 	}
 	async handleModelCatalog(client, msg) {
 		const sc = await this.awaitController();
@@ -6345,7 +6682,7 @@ var WorkBridge = class WorkBridge {
 		const rel = typeof msg.path === "string" && msg.path.trim() && msg.path.trim() !== "." ? msg.path.trim() : ".";
 		const base = resolve(cwd);
 		const abs = resolve(cwd, rel);
-		if (abs !== base && !abs.startsWith(base + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
 		let realBase;
 		let real;
 		try {
@@ -6354,18 +6691,22 @@ var WorkBridge = class WorkBridge {
 		} catch {
 			return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
 		}
-		if (real !== realBase && !real.startsWith(realBase + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
 		try {
 			const entries = await readdir(abs, { withFileTypes: true });
 			const rows = await Promise.all(entries.filter((e) => e.name !== "." && e.name !== "..").map(async (e) => {
 				let size;
+				let mtimeMs;
 				if (e.isFile()) try {
-					size = (await stat(resolve(abs, e.name))).size;
+					const st = await stat(resolve(abs, e.name));
+					size = st.size;
+					mtimeMs = st.mtimeMs;
 				} catch {}
 				return {
 					name: e.name,
 					type: e.isDirectory() ? "directory" : e.isFile() ? "file" : "other",
-					...size !== void 0 ? { size } : {}
+					...size !== void 0 ? { size } : {},
+					...mtimeMs !== void 0 ? { mtimeMs } : {}
 				};
 			}));
 			rows.sort((a, b) => a.type === b.type ? a.name.localeCompare(b.name, "zh") : a.type === "directory" ? -1 : 1);
@@ -6378,14 +6719,25 @@ var WorkBridge = class WorkBridge {
 			return this.ack(client, msg.reqId, false, `目录读取失败: ${String(error).slice(0, 120)}`);
 		}
 	}
-	async handleFileRead(client, msg) {
-		const cwd = this.cwdCache.get(msg.sessionId);
+	/**
+	* 1.2.2: recursive file search / full workspace listing.
+	*
+	* The App's file sheet only knows single-level `file_list`; its search bar
+	* and the "download all / update stale" buttons need every file under the
+	* workspace in one round-trip. Same containment contract as file_list
+	* (resolve → literal prefix → realpath → prefix, fail closed), then a bounded
+	* BFS: ignored trees (VCS/build), symlinks, depth 12, 20k visited nodes and
+	* `limit` rows (default 200, max 2000). `truncated` tells the App whether the
+	* result is partial so batch actions can say so instead of silently missing
+	* files.
+	*/
+	async handleFileSearch(client, msg) {
+		const cwd = await this.resolveSessionCwd(msg.sessionId);
 		if (!cwd) return this.ack(client, msg.reqId, false, "尚未确定该会话的工作目录(请先进入会话)");
-		const rel = typeof msg.path === "string" && msg.path.trim() ? msg.path.trim() : "";
-		if (!rel) return this.ack(client, msg.reqId, false, "缺少文件路径");
+		const rel = typeof msg.path === "string" && msg.path.trim() && msg.path.trim() !== "." ? msg.path.trim() : ".";
 		const base = resolve(cwd);
 		const abs = resolve(cwd, rel);
-		if (abs !== base && !abs.startsWith(base + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
 		let realBase;
 		let real;
 		try {
@@ -6394,7 +6746,141 @@ var WorkBridge = class WorkBridge {
 		} catch {
 			return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
 		}
-		if (real !== realBase && !real.startsWith(realBase + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		const query = typeof msg.query === "string" ? msg.query.trim().toLowerCase() : "";
+		const limit = Number.isInteger(msg.limit) && msg.limit > 0 ? Math.min(msg.limit, 2e3) : 200;
+		const MAX_VISITED = 2e4;
+		const MAX_DEPTH = 12;
+		const rows = [];
+		let visited = 0;
+		let truncated = false;
+		const queue = [{
+			abs,
+			rel: rel === "." ? "" : rel.replace(/\\/g, "/"),
+			depth: 0
+		}];
+		try {
+			while (queue.length > 0) {
+				if (rows.length >= limit || visited >= MAX_VISITED) {
+					truncated = true;
+					break;
+				}
+				const cur = queue.shift();
+				let entries;
+				try {
+					entries = await readdir(cur.abs, { withFileTypes: true });
+				} catch {
+					continue;
+				}
+				entries.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+				for (const e of entries) {
+					if (visited++ >= MAX_VISITED) {
+						truncated = true;
+						break;
+					}
+					if (e.name === "." || e.name === "..") continue;
+					const childRel = cur.rel ? `${cur.rel}/${e.name}` : e.name;
+					if (e.isDirectory()) {
+						if (FILE_SEARCH_IGNORED.has(e.name)) continue;
+						if (query && e.name.toLowerCase().includes(query)) {
+							rows.push({
+								path: childRel,
+								name: e.name,
+								type: "directory"
+							});
+							if (rows.length >= limit) {
+								truncated = true;
+								break;
+							}
+						}
+						if (cur.depth + 1 > MAX_DEPTH) {
+							truncated = true;
+							continue;
+						}
+						queue.push({
+							abs: resolve(cur.abs, e.name),
+							rel: childRel,
+							depth: cur.depth + 1
+						});
+						continue;
+					}
+					if (!e.isFile()) continue;
+					if (query && !e.name.toLowerCase().includes(query)) continue;
+					let size;
+					let mtimeMs;
+					try {
+						const st = await stat(resolve(cur.abs, e.name));
+						size = st.size;
+						mtimeMs = st.mtimeMs;
+					} catch {}
+					rows.push({
+						path: childRel,
+						name: e.name,
+						type: "file",
+						...size !== void 0 ? { size } : {},
+						...mtimeMs !== void 0 ? { mtimeMs } : {}
+					});
+					if (rows.length >= limit) {
+						truncated = true;
+						break;
+					}
+				}
+			}
+			rows.sort((a, b) => a.path.localeCompare(b.path, "zh"));
+			return this.ack(client, msg.reqId, true, void 0, {
+				path: rel,
+				entries: rows,
+				truncated,
+				scanned: visited
+			});
+		} catch (error) {
+			return this.ack(client, msg.reqId, false, `文件搜索失败: ${String(error).slice(0, 120)}`);
+		}
+	}
+	/**
+	* cwd for a file read, lazily backfilled from `readSession` when the cache
+	* is still empty — e.g. the phone opens a cached (cold) session and the
+	* Markdown image requests arrive before any snapshot has run. Without this,
+	* the first read always failed with "尚未确定该会话的工作目录".
+	*/
+	async resolveSessionCwd(sessionId) {
+		const cached$2 = this.cwdCache.get(sessionId);
+		if (cached$2) return cached$2;
+		const sq = this.sessionQueryService();
+		if (!sq || typeof sq.readSession !== "function") return null;
+		try {
+			const reading = Promise.resolve(sq.readSession(sessionId));
+			reading.catch(() => {});
+			const full = await Promise.race([reading, new Promise((_, reject) => {
+				const timer = setTimeout(() => reject(new Error("readSession timed out after 15000ms")), 15e3);
+				const unref = timer.unref;
+				if (typeof unref === "function") unref.call(timer);
+			})]);
+			const cwd = full?.session?.cwd;
+			if (typeof cwd === "string" && cwd) {
+				this.cwdCache.set(sessionId, cwd);
+				return cwd;
+			}
+		} catch {}
+		return null;
+	}
+	async handleFileRead(client, msg) {
+		const cwd = await this.resolveSessionCwd(msg.sessionId);
+		if (!cwd) return this.ack(client, msg.reqId, false, "尚未确定该会话的工作目录(请先进入会话)");
+		const rel = typeof msg.path === "string" && msg.path.trim() ? msg.path.trim() : "";
+		if (!rel) return this.ack(client, msg.reqId, false, "缺少文件路径");
+		const base = resolve(cwd);
+		const abs = resolve(cwd, rel);
+		if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+		let realBase;
+		let real;
+		try {
+			realBase = await realpath(base);
+			real = await realpath(abs);
+		} catch {
+			return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
+		}
+		if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
 		const offset = Number.isInteger(msg.offsetBytes) && msg.offsetBytes >= 0 ? msg.offsetBytes : 0;
 		const length = Number.isInteger(msg.lengthBytes) && msg.lengthBytes > 0 ? Math.min(msg.lengthBytes, 512 * 1024) : 512 * 1024;
 		try {
@@ -6410,6 +6896,7 @@ var WorkBridge = class WorkBridge {
 					offset,
 					bytesRead,
 					totalSize: st.size,
+					mtimeMs: st.mtimeMs,
 					eof: offset + bytesRead >= st.size,
 					dataBase64: data
 				});
@@ -6534,7 +7021,7 @@ var PhoneLens = class extends Service {
 		};
 		const pairing = new PairingStore(config.pairing.codeTtlMs);
 		const devices = new DeviceStore(dataDir);
-		const appSettings = new AppSettingsStore(join(dataDir, "settings.json"), join(dataDir, "saved"));
+		const appSettings = new AppSettingsStore(join(dataDir, "settings.json"), process.cwd());
 		const hub = new ViewHub(config, (level, msg) => log(level, msg));
 		const targets = new TargetTracker(config);
 		const workBridge = new WorkBridge(ctx, appSettings, log, () => {

@@ -64,8 +64,10 @@ export default class PhoneLens extends Service {
 
     const pairing = new PairingStore(config.pairing.codeTtlMs);
     const devices = new DeviceStore(dataDir);
-    // user-selected capture mode + folder target (web UI settings panel)
-    const appSettings = new AppSettingsStore(join(dataDir, "settings.json"), join(dataDir, "saved"));
+    // user-selected capture mode + folder target (web UI settings panel).
+    // Built-in default folder = the host's working directory (工作目录), so a
+    // first-time "存至文件夹" lands where the user started dsh (2026-12-02).
+    const appSettings = new AppSettingsStore(join(dataDir, "settings.json"), process.cwd());
     const hub = new ViewHub(config, (level, msg) => log(level, msg));
     const targets = new TargetTracker(config);
     // 「工作(Beta)」bridge: inert until the settings switch is flipped — the

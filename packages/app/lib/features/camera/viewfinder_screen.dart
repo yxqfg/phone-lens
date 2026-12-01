@@ -20,6 +20,7 @@ import '../../core/routes.dart';
 import '../../core/global_link.dart';
 import '../../core/upload_queue.dart';
 import '../../ui/background_art.dart';
+import '../../ui/theme_tokens.dart';
 // A组断点契约（只读引用）：isWideLayout(width, height) — 宽>高 或 width>=600。
 // 该文件由 A 组新建，构建门统一验证签名。
 import '../../ui/breakpoints.dart';
@@ -98,6 +99,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   bool _lensSwitching = false;
   bool _sending = false;
   bool _cropBeforeSend = false;
+  // ── host capture settings ("电脑端收到图片后…" sheet) ──────────────────────
+  // Last value mirrored from the host: the sheet opens on this snapshot while
+  // a fresh GET runs, and WS broadcasts keep it current after phone/PC edits.
+  HostCaptureSettings? _hostCapture;
   int _lastSendAt = 0;
 
   CameraSocket? _socket;
@@ -190,7 +195,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (!mounted) return;
     if (homeTab.value == 0) {
       if (cameraReadyCheck) return;
-      _initCamera();
+      _scheduleInitCamera();
       return;
     }
     // Leaving the viewfinder for ANY other tab voids an armed work-capture:
@@ -260,7 +265,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // SETTINGS tab is invisible work that stuttered the pop transition
     // (the "ghost frame" jank), on fast phones too.
     _socket?.kick();
-    if (homeTab.value == 0) _initCamera();
+    if (homeTab.value == 0) _scheduleInitCamera();
   }
 
   @override
@@ -275,7 +280,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       // the viewfinder is actually the visible tab (same gating as
       // didPopNext); returning to the tab later reopens it.
       _socket?.kick();
-      if (homeTab.value == 0) _initCamera();
+      if (homeTab.value == 0) _scheduleInitCamera();
     }
   }
 
@@ -291,13 +296,42 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   bool _cameraInitBusy = false;
   bool _cameraInitPending = false;
-  /// Re-arms on every successful open; consumed by the one-shot init retry.
-  bool _cameraInitRetry = true;
+  /// Ownership token of the in-flight init: every real open takes a new one,
+  /// and only the owner may clear [_cameraInitBusy] / commit a controller.
+  /// The watchdog bumps it to orphan an init that hung past recognition.
+  int _cameraInitToken = 0;
+  /// When the in-flight init started (watchdog's stuck detector).
+  DateTime? _cameraInitStartedAt;
+  /// Consecutive failed opens — drives the bounded backoff retry.
+  int _cameraOpenAttempts = 0;
+  Timer? _cameraOpenRetry;
+  /// Coalesces PASSIVE reopens (tab return / route pop / app resume): the
+  /// camera is released without awaiting, and reopening inside that window
+  /// races the Camera2 teardown into ERROR_CAMERA_IN_USE — the exact hang
+  /// this screen used to require an App restart for.
+  Timer? _cameraOpenDebounce;
   // Camera epoch: bumped by every release; an init whose epoch is superseded
   // must dispose its controller instead of assigning it (covers "release ran
   // while initialize() was in flight" — camera under a covering route).
   int _cameraGen = 0;
   Future<void>? _cameraDisposing;
+  /// Bounds on EVERY camera-platform await. The Camera2 plugin can leave
+  /// these Futures pending FOREVER: on a failed open (camera in use,
+  /// disconnected, configure failed) the native side sends only an ERROR
+  /// event, while `CameraController.initialize()` waits for the INITIALIZED
+  /// event that never arrives (camera 0.11.4 camera_controller.dart:371).
+  /// `dispose()` then awaits that same future (:918), so one unbounded await
+  /// here poisons `_cameraInitBusy` and the viewfinder spins forever with no
+  /// error and no retry — the only escape was killing the App.
+  static const _availableCamerasTimeout = Duration(seconds: 4);
+  static const _cameraInitTimeout = Duration(seconds: 6);
+  static const _cameraStreamRestoreTimeout = Duration(seconds: 3);
+  static const _cameraStopStreamTimeout = Duration(seconds: 1);
+  static const _cameraDisposeTimeout = Duration(seconds: 2);
+  // 20s = the worst-case total of the bounded waits above before commit
+  // (dispose 2s + release 3s + availableCameras 4s + initialize 6s) plus
+  // margin, so the watchdog only fires on a really unexpected hang.
+  static const _cameraInitStuckAfter = Duration(seconds: 20);
   /// True when the stream delivers plugin-encoded JPEG frames directly
   /// (color-correct by construction — no hand-rolled YUV assembly).
   bool _jpegStreamMode = false;
@@ -314,15 +348,33 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       _cameraInitPending = true; // re-run after the in-flight one settles
       return;
     }
+    final token = ++_cameraInitToken;
     _cameraInitBusy = true;
+    _cameraInitStartedAt = DateTime.now();
+    _cameraOpenRetry?.cancel();
+    _cameraOpenRetry = null;
+    // a new attempt supersedes whatever error the last one surfaced — the
+    // spinner is the honest state while this open is in flight
+    if (_cameraError != null) setState(() => _cameraError = null);
     try {
       // let any dispose from a previous release finish BEFORE opening the
-      // next controller — parallel open/close can raise CAMERA_IN_USE
-      await _cameraDisposing;
+      // next controller — parallel open/close can raise CAMERA_IN_USE. That
+      // dispose can itself be the hung one (the plugin awaits the same
+      // initialize future), so bound the wait and then DROP the reference:
+      // keeping a poisoned future would block every later open for the rest
+      // of the page's life.
+      final disposing = _cameraDisposing;
+      if (disposing != null) {
+        try {
+          await disposing.timeout(_cameraDisposeTimeout);
+        } catch (_) {}
+        if (identical(_cameraDisposing, disposing)) _cameraDisposing = null;
+      }
       await _releaseCamera();
+      if (!mounted || token != _cameraInitToken) return;
       final gen = _cameraGen;
       try {
-        final cameras = await availableCameras();
+        final cameras = await availableCameras().timeout(_availableCamerasTimeout);
         // cache the directions for the toggle's visibility + the host lens
         // query; prefer the user/host-chosen direction, fall back to anything
         final dirs = cameras.map((c) => c.lensDirection).toSet();
@@ -344,39 +396,71 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
           enableAudio: false,
           imageFormatGroup: ImageFormatGroup.yuv420,
         );
-        await controller.initialize();
+        // Bounded open + error-event check. The Camera2 plugin reports a
+        // failed open (camera in use / disconnected / configure failed) as an
+        // ERROR event only, while initialize() waits for the INITIALIZED
+        // event — so it can hang forever without throwing. Never let that
+        // reach the caller unguarded.
+        try {
+          await controller.initialize().timeout(_cameraInitTimeout);
+        } on TimeoutException {
+          _abandonController(controller);
+          throw CameraException('CameraInitTimeout', '相机打开超时(可能被其他应用占用)');
+        } catch (_) {
+          _abandonController(controller);
+          rethrow;
+        }
+        final initError = controller.value.errorDescription;
+        if (initError != null) {
+          // errorDescription can land around the same time initialize()
+          // returns — a controller carrying it is unusable.
+          _abandonController(controller);
+          throw CameraException('CameraInitError', initError);
+        }
         final jpeg = false;
         if (!mounted || gen != _cameraGen) {
-          await controller.dispose();
+          _abandonController(controller);
           return;
         }
-        // resume the preview stream if it was live before the camera went away
-        if (_streaming) {
-          try {
-            await controller.startImageStream(_onCameraImage);
-          } catch (_) {}
-          // the stream start is a real async gap — re-check that neither a
-          // release (gen bump) nor an idle shutdown happened meanwhile, or a
-          // backgrounded/host-parked phone would end up "ready" with a live
-          // stream under the black veil
-          if (!mounted || gen != _cameraGen || _autoClosed) {
-            await controller.dispose();
-            return;
-          }
-        }
+        // Commit the controller BEFORE touching the stream or zoom/flash: the
+        // local preview only needs the controller, so a failed stream restore
+        // must not leave the viewfinder blank while the camera is actually up.
         setState(() {
           _camera = controller;
           _cameraReady = true;
           _cameraError = null;
           _jpegStreamMode = jpeg;
-          _cameraInitRetry = true; // a successful open re-arms the one-shot heal
+          _cameraOpenAttempts = 0; // a successful open heals the backoff
         });
         debugPrint('[lens-mate] camera stream mode: yuv420(hand-assembled) — jpeg stream delivers no frames on this device');
         _touchCamera(); // camera (re)opened = idle clock restarts
+        // resume the preview stream if it was live before the camera went
+        // away. A host-paused phone must NOT resume by itself (multi-device
+        // rule) — and its stale _streaming=true must be cleared, or the
+        // later resume_preview's _startStream would bail as "already on".
+        if (_streaming && !_hostPaused) {
+          try {
+            await controller
+                .startImageStream(_onCameraImage)
+                .timeout(_cameraStreamRestoreTimeout);
+          } catch (e) {
+            debugPrint('[lens-mate] preview stream restore failed: $e');
+            if (mounted) setState(() => _streaming = false);
+          }
+          // the stream start is a real async gap — re-check that neither a
+          // release (gen bump) nor an idle shutdown happened meanwhile, or a
+          // backgrounded phone would end up "ready" under the black veil
+          if (!mounted || gen != _cameraGen || _autoClosed) {
+            await _releaseCamera();
+            return;
+          }
+        } else if (_streaming) {
+          if (mounted) setState(() => _streaming = false);
+        }
         // zoom range is per-device AND per-session: re-read after every open
         // (re-applies the remembered ratio so release/init cycles keep zoom)
-        await _applyZoomAfterInit(controller);
-        await _applyFlash(controller);
+        await _applyZoomAfterInit(controller).timeout(_cameraDisposeTimeout, onTimeout: () {});
+        await _applyFlash(controller).timeout(_cameraDisposeTimeout, onTimeout: () {});
         // preview streaming defaults ON — it's a framing aid, not a video
         // upload; users turn it off explicitly when they want to.
         // A host-paused phone must NOT resume by itself (multi-device rule),
@@ -385,36 +469,51 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         if (!_streaming && !_hostPaused && !_userStopped) _toggleStream();
       } catch (e) {
         debugPrint('[lens-mate] camera init failed: $e');
-        if (mounted) setState(() => _cameraError = '相机初始化失败,请检查相机权限未被占用后重试');
-        // One-shot self-heal for the pairing→viewfinder hand-off: the QR
-        // scanner's CameraX unbind races our re-open for the same back camera
-        // (first launch pairs, then swaps to this screen). One delayed retry;
-        // a second consecutive failure is a real problem worth the error UI.
-        if (mounted && _cameraInitRetry && !_autoClosed && !_userStopped) {
-          _cameraInitRetry = false;
-          Future.delayed(const Duration(milliseconds: 1500), () {
-            // skip while backgrounded: Android forbids background camera opens,
-            // the attempt would just burn the one-shot retry and flash a
-            // misleading error (the resumed-path init recovers on return)
-            if (mounted &&
-                !cameraReadyCheck &&
-                !_autoClosed &&
-                homeTab.value == 0 &&
-                WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-              _initCamera();
-            }
+        if (!mounted) return;
+        _cameraOpenAttempts++;
+        final givingUp = _cameraOpenAttempts >= 3;
+        setState(() => _cameraError = givingUp
+            ? '相机初始化失败,请检查相机权限未被占用后重试'
+            : '相机暂时无响应,正在重新打开…');
+        // Bounded backoff self-heal. The common cause is a release→reopen
+        // race (the previous CameraDevice was not fully released yet), which
+        // usually clears within a second or two. After the third failure stop
+        // looping and let the error UI's 重试 button take over.
+        if (!givingUp &&
+            !_autoClosed &&
+            !_userStopped &&
+            homeTab.value == 0 &&
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+          final delayMs = _cameraOpenAttempts == 1 ? 300 : 800;
+          _cameraOpenRetry?.cancel();
+          _cameraOpenRetry = Timer(Duration(milliseconds: delayMs), () {
+            if (mounted && !cameraReadyCheck && !_autoClosed) _initCamera();
           });
         }
       }
     } finally {
-      _cameraInitBusy = false;
-      if (_cameraInitPending) {
-        _cameraInitPending = false;
-        // R3-03: the microtask runs after this frame — an unmounted State
-        // must not re-enter _initCamera (its setState would throw)
-        if (mounted) scheduleMicrotask(_initCamera);
+      // Only the CURRENT attempt owns the busy flag / queued rerun — a
+      // superseded (watchdog-orphaned) init must not clobber its successor.
+      if (token == _cameraInitToken) {
+        _cameraInitBusy = false;
+        _cameraInitStartedAt = null;
+        if (_cameraInitPending) {
+          _cameraInitPending = false;
+          // R3-03: the microtask runs after this frame — an unmounted State
+          // must not re-enter _initCamera (its setState would throw)
+          if (mounted) scheduleMicrotask(_initCamera);
+        }
       }
     }
+  }
+
+  /// Drop a controller we never committed. Its [CameraController.dispose]
+  /// awaits the plugin's initialize future — exactly the future that may be
+  /// pending forever — so awaiting it here would hang the caller a SECOND
+  /// time. Fire-and-forget only; the next controller creation closes the
+  /// native camera anyway (CameraApiImpl.create() calls camera.close()).
+  void _abandonController(CameraController c) {
+    unawaited(c.dispose().timeout(const Duration(seconds: 5)).catchError((_) {}));
   }
 
   /// Dispose the controller (stops any image stream); `_streaming` survives
@@ -431,9 +530,64 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         _zoomMin = null;
       });
     }
-    final f = cam?.dispose();
-    if (f != null) _cameraDisposing = f;
-    await f;
+    if (cam == null) return;
+    // Stop the frame pump FIRST and with a bound: Camera2's stop/start share
+    // one stream slot, and an overlapping pair can cancel the NEW controller's
+    // subscription (flutter/flutter#114862 — isStreamingImages stays true with
+    // no frames). Best-effort: a tainted session must never block the release.
+    try {
+      await cam.stopImageStream().timeout(_cameraStopStreamTimeout);
+    } catch (_) {}
+    final f = cam.dispose();
+    _cameraDisposing = f;
+    try {
+      await f.timeout(_cameraDisposeTimeout);
+    } catch (_) {
+      // pending forever on a poisoned initialize future — the reference is
+      // dropped below so it cannot block the next open (see _initCamera)
+    } finally {
+      if (identical(_cameraDisposing, f)) _cameraDisposing = null;
+    }
+  }
+
+  /// Passive reopen, coalesced. Leaving the viewfinder releases the camera
+  /// fire-and-forget; reopening immediately can race the Camera2 unbind into
+  /// ERROR_CAMERA_IN_USE, whose error-only report makes initialize() hang
+  /// forever. A short delay lets the unbind settle and collapses bursts of
+  /// tab flips into one open. Explicit actions (shutter / 启动预览 / host
+  /// resume) still call [_initCamera] directly.
+  void _scheduleInitCamera() {
+    if (!mounted) return;
+    _cameraOpenDebounce?.cancel();
+    _cameraOpenDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted) _initCamera();
+    });
+  }
+
+  /// Safety net for any camera await we could not bound: if the link is up
+  /// and the camera never becomes ready, an init that has been "busy" for
+  /// [_cameraInitStuckAfter] is force-orphaned and restarted. Without this,
+  /// one unexpected hang reproduces the exact bug that required killing the
+  /// App (permanent spinner, every retry swallowed by the busy lock).
+  void _cameraWatchdog() {
+    if (!mounted || _autoClosed || cameraReadyCheck) return;
+    if (_link != LensLinkState.connected) return;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+    if (!_cameraInitBusy) return;
+    final started = _cameraInitStartedAt;
+    if (started == null || DateTime.now().difference(started) < _cameraInitStuckAfter) {
+      return;
+    }
+    debugPrint('[lens-mate] camera init stuck >${_cameraInitStuckAfter.inSeconds}s — force restart');
+    // Orphan the in-flight attempt: it may never return, and if it ever does
+    // its token is stale, so it can neither commit a controller nor clear the
+    // busy flag of the attempt that replaced it.
+    _cameraInitToken++;
+    _cameraInitBusy = false;
+    _cameraInitPending = false;
+    _cameraInitStartedAt = null;
+    _cameraGen++;
+    _initCamera();
   }
 
   // ── idle auto-off ──────────────────────────────────────────────────────────
@@ -468,25 +622,36 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// a remote shutter must self-heal that). Re-opens the camera, then the
   /// caller proceeds.
   Future<bool> _reviveFromAutoClose() async {
-    // another init is mid-flight (passive re-open race): _initCamera would
-    // merely queue a pending re-run and return NOW — judge readiness only
-    // after the in-flight init (and its queued re-run) settled, or a remote
-    // shutter arriving during a tab-switch reports a fake failure
-    for (var i = 0; i < 50 && _cameraInitBusy; i++) {
+    // Another init may be mid-flight (passive re-open race). Wait a BOUNDED
+    // moment for the common case; a stuck init must not swallow the tap —
+    // the watchdog force-restarts it, and we surface a real error below
+    // instead of returning false silently.
+    for (var i = 0; i < 20 && _cameraInitBusy; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    if (!_autoClosed) {
-      if (!cameraReadyCheck) {
-        await _initCamera();
-        _touchCamera();
-      }
-      return cameraReadyCheck;
+    final wasAutoClosed = _autoClosed;
+    if (_autoClosed) {
+      _autoClosed = false;
+      _closedByHost = false;
+      if (mounted) setState(() {});
     }
-    _autoClosed = false;
-    _closedByHost = false;
-    if (mounted) setState(() {});
-    await _initCamera(); // _userStopped still true → no auto stream here
-    _touchCamera();
+    if (!cameraReadyCheck && !_cameraInitBusy) {
+      await _initCamera(); // _userStopped still true → no auto stream here
+      _touchCamera();
+    }
+    if (!cameraReadyCheck && mounted) {
+      // Never strand the user on a silent spinner: revive failed. An
+      // idle-parked camera keeps its black veil (truthful, and the veil says
+      // how to retry); anything else gets the error UI + its 重试 button.
+      setState(() {
+        if (wasAutoClosed && !_cameraInitBusy) {
+          _autoClosed = true;
+          _closedByHost = false;
+        } else {
+          _cameraError ??= '相机暂时无法打开,请点重试或稍后再试';
+        }
+      });
+    }
     return cameraReadyCheck;
   }
 
@@ -549,6 +714,17 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     socket.onZoomControl = (factor, step, reqId) => _onHostZoom(factor, step, reqId);
     socket.onLensControl = (lens, reqId) => _onHostLens(lens, reqId);
     socket.onTorchControl = (on, reqId) => _onHostTorch(on, reqId);
+    // Host-side capture settings changed (PC panel or a second phone): keep
+    // the local mirror current so the sheet opens with the latest values.
+    socket.onAppSettings = (composer, folder, saveDir, effective) {
+      final st = HostCaptureSettings(
+        saveToComposer: composer,
+        saveToFolder: folder,
+        saveDir: saveDir,
+        effectiveSaveDir: effective,
+      );
+      if (mounted) setState(() => _hostCapture = st);
+    };
     // cancel the PREVIOUS socket's subscription before taking the new one:
     // an overwritten-but-live subscription leaks when the old close() stalls
     _cmdSub?.cancel();
@@ -561,6 +737,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _fpsTimer?.cancel();
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
+      // runs on every tab: an init stuck while the user chats in the work tab
+      // must heal before they come back
+      _cameraWatchdog();
       // IndexedStack keeps this screen alive on every tab: while the
       // viewfinder is NOT the visible tab, skip the per-second whole-screen
       // rebuild and the logcat line entirely (invisible work = jank on the
@@ -740,6 +919,13 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
           // NOTE: a parked camera_idle is consumed by _shoot's own finally now
           // (every shoot path funnels through it); nothing to do here anymore
         }
+      }).catchError((Object e) {
+        // A revive that throws must not leave _sending latched — that would
+        // silently disable BOTH the local shutter and remote captures until
+        // the App is restarted.
+        debugPrint('[lens-mate] remote capture revive failed: $e');
+        _socket?.reportCapture(cmd.captureId, 'failed', 'camera unavailable');
+        if (mounted) setState(() => _sending = false);
       });
       return;
     }
@@ -982,16 +1168,18 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     final camera = _camera;
     if (camera == null || !camera.value.isInitialized) return;
     if (_streaming) return;
-    _userStopped = false;
     setState(() => _streaming = true);
     try {
-      await camera.startImageStream(_onCameraImage);
+      await camera.startImageStream(_onCameraImage).timeout(_cameraStreamRestoreTimeout);
     } catch (e) {
       debugPrint('[lens-mate] startImageStream failed: $e');
       if (mounted) setState(() => _streaming = false);
       _toast('预览启动失败,请重试');
       return;
     }
+    // only a SUCCESSFUL start clears the explicit-stop intent — a failed one
+    // must not re-arm passive auto-stream on the next camera open
+    _userStopped = false;
     // announce the SENSOR frame shape + rotation so PC-side canvases can
     // draw it upright (rotation is a display-side concern now)
     _announceStream();
@@ -1004,7 +1192,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // in flight would otherwise double-stop and throw
     if (mounted) setState(() => _streaming = false);
     try {
-      await camera.stopImageStream();
+      // Camera2's platform stop has no timeout on its own — bound it, or a
+      // hung stop blocks _autoCloseCamera and every later release
+      await camera.stopImageStream().timeout(_cameraStopStreamTimeout);
     } catch (e) {
       debugPrint('[lens-mate] stopImageStream failed: $e');
     }
@@ -1425,7 +1615,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _socket?.close();
     _encoder.stop();
     _zoom.dispose();
-    _camera?.dispose();
+    _cameraOpenRetry?.cancel();
+    _cameraOpenDebounce?.cancel();
+    final cam = _camera;
+    _camera = null;
+    if (cam != null) _abandonController(cam);
     // NOTE: _api is the shared long-lived client — closing it here would
     // kill the upload queue's in-flight requests. Never dispose it.
     super.dispose();
@@ -1939,23 +2133,51 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// devices; shows a spinner while the release/re-init cycle runs.
   Widget _lensButton() {
     if (_availableDirections.length < 2) return const SizedBox.shrink();
-    final switching = _lensSwitching;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(18),
-        onTap: switching ? null : () => _switchLens(_lensPref == CameraLensDirection.front ? CameraLensDirection.back : CameraLensDirection.front),
-        child: Container(
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.black54,
-            border: Border.all(color: Colors.white24),
+    return _cameraCircleButton(
+      icon: Icons.cameraswitch_outlined,
+      onTap: _lensSwitching
+          ? null
+          : () => _switchLens(_lensPref == CameraLensDirection.front ? CameraLensDirection.back : CameraLensDirection.front),
+      child: _lensSwitching
+          ? const Padding(
+              padding: EdgeInsets.all(9),
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+            )
+          : null,
+    );
+  }
+
+  /// Shared 40×40 hit box + 36×36 circle used by EVERY top-right camera
+  /// button — one geometry for all, so the column is pixel-aligned and the
+  /// gaps stay uniform.
+  Widget _cameraCircleButton({
+    required IconData icon,
+    VoidCallback? onTap,
+    bool active = false,
+    Widget? child,
+  }) {
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          child: Center(
+            child: Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.black54,
+                border: Border.all(color: active ? Colors.amber : Colors.white24),
+              ),
+              child: Center(
+                child: child ?? Icon(icon, size: 18, color: active ? Colors.amber : Colors.white),
+              ),
+            ),
           ),
-          child: switching
-              ? const Padding(padding: EdgeInsets.all(9), child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-              : const Icon(Icons.cameraswitch_outlined, size: 18, color: Colors.white),
         ),
       ),
     );
@@ -1981,28 +2203,63 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   /// Top-right flash toggle: off → auto → torch. Torch lights up amber.
   Widget _flashButton() {
-    final torch = _flash == FlashMode.torch;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(18),
-        onTap: _cycleFlash,
-        child: Container(
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.black54,
-            border: Border.all(color: torch ? Colors.amber : Colors.white24),
-          ),
-          child: Icon(
-            switch (_flash) { FlashMode.torch => Icons.flash_on, FlashMode.auto => Icons.flash_auto, _ => Icons.flash_off },
-            size: 18,
-            color: torch ? Colors.amber : Colors.white,
-          ),
-        ),
+    return _cameraCircleButton(
+      icon: switch (_flash) { FlashMode.torch => Icons.flash_on, FlashMode.auto => Icons.flash_auto, _ => Icons.flash_off },
+      active: _flash == FlashMode.torch,
+      onTap: _cycleFlash,
+    );
+  }
+
+  /// Top-right entry for the mirrored host settings ("电脑端收到图片后…").
+  Widget _hostSettingsButton() {
+    return _cameraCircleButton(
+      icon: Icons.folder_outlined,
+      onTap: _openHostCaptureSheet,
+    );
+  }
+
+  Future<void> _openHostCaptureSheet() async {
+    final server = _server;
+    if (server == null) return;
+    _touchCamera();
+    var snapshot = _hostCapture;
+    try {
+      final fresh = await _api.appSettings(server);
+      snapshot = fresh;
+      if (mounted) setState(() => _hostCapture = fresh);
+    } catch (_) {
+      // old/offline host: open with the cached mirror; the sheet explains why
+      // a tap may fail to persist.
+    }
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _HostCaptureSheet(
+        api: _api,
+        server: server,
+        initial: snapshot,
+        onChanged: (st) {
+          if (mounted) setState(() => _hostCapture = st);
+        },
       ),
     );
+    // 强制至少投递一项:弹层关闭时若两项都未选,自动恢复「注入本对话」。
+    final after = _hostCapture;
+    if (after != null && !after.saveToComposer && !after.saveToFolder) {
+      try {
+        final fixed = await _api.updateAppSettings(
+          server,
+          saveToComposer: true,
+          saveToFolder: false,
+          saveDir: after.saveDir,
+        );
+        if (mounted) setState(() => _hostCapture = fixed);
+      } catch (_) {
+        // host 不可达时由上传路由兜底(两项都未选按注入处理)
+      }
+    }
   }
 
   /// Zoom ratio pill — hidden while at 1.0x (nothing to report), appears on
@@ -2093,7 +2350,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                   _queueBadgeContent(),
                   const SizedBox(height: 8),
                   _flashButton(),
-                  _lensButton(),
+                  const SizedBox(height: 8),
+                  if (_availableDirections.length >= 2) ...[
+                    _lensButton(),
+                    const SizedBox(height: 8),
+                  ],
+                  _hostSettingsButton(),
                   _zoomPill(),
                 ],
               ),
@@ -2110,7 +2372,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                 _queueBadgeContent(),
                 const SizedBox(height: 8),
                 _flashButton(),
-                _lensButton(),
+                const SizedBox(height: 8),
+                if (_availableDirections.length >= 2) ...[
+                  _lensButton(),
+                  const SizedBox(height: 8),
+                ],
+                _hostSettingsButton(),
                 _zoomPill(),
               ],
             ),
@@ -2190,6 +2457,8 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
             rotate: rotate,
             icon: _cropBeforeSend ? Icons.crop : Icons.crop_free,
             label: _cropBeforeSend ? '裁剪:开' : '裁剪:关',
+            // 开启态用相机橙提醒(与闪光灯/对焦锁同一色语),关闭态保持原样
+            active: _cropBeforeSend,
             onTap: () => setState(() => _cropBeforeSend = !_cropBeforeSend),
           ),
           if (gap != null) gap,
@@ -2236,16 +2505,19 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     );
   }
 
-  Widget _chromeButton({required IconData icon, required String label, VoidCallback? onTap, bool compact = false, bool rotate = false}) {
+  Widget _chromeButton({required IconData icon, required String label, VoidCallback? onTap, bool compact = false, bool rotate = false, bool active = false}) {
+    // 相机 chrome 固定黑底,active 用与闪光灯/对焦锁一致的相机橙(0xFFFFB74D),
+    // 不随浅色主题变暗;非 active 完全保持原来的白/白 70。
+    const activeColor = Color(0xFFFFB74D);
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         IconButton(
           onPressed: onTap,
           visualDensity: compact ? VisualDensity.compact : null,
-          icon: Icon(icon, color: Colors.white, size: compact ? 20 : 26),
+          icon: Icon(icon, color: active ? activeColor : Colors.white, size: compact ? 20 : 26),
         ),
-        Text(label, style: TextStyle(fontSize: compact ? 10 : 11, color: Colors.white70)),
+        Text(label, style: TextStyle(fontSize: compact ? 10 : 11, color: active ? activeColor : Colors.white70)),
       ],
     );
     return Opacity(
@@ -2339,6 +2611,517 @@ class _TopToastState extends State<TopToast> {
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Bottom sheet mirroring the host's "电脑端收到图片后…" capture settings.
+/// Two INDEPENDENT checkboxes: 注入本对话 / 存至文件夹 (both may be on or
+/// off). Toggling one writes straight through to the host, which broadcasts
+/// the result to every view and phone. "存至文件夹" reveals the folder row;
+/// its picker browses the HOST's filesystem through GET /fs/dirs.
+class _HostCaptureSheet extends StatefulWidget {
+  final LensApi api;
+  final PairedServer server;
+  final HostCaptureSettings? initial;
+  final ValueChanged<HostCaptureSettings> onChanged;
+  const _HostCaptureSheet({
+    required this.api,
+    required this.server,
+    required this.initial,
+    required this.onChanged,
+  });
+
+  @override
+  State<_HostCaptureSheet> createState() => _HostCaptureSheetState();
+}
+
+class _HostCaptureSheetState extends State<_HostCaptureSheet> {
+  HostCaptureSettings? _st;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _st = widget.initial;
+    if (_st == null) _reload();
+  }
+
+  Future<void> _reload() async {
+    try {
+      final st = await widget.api.appSettings(widget.server);
+      if (!mounted) return;
+      setState(() => _st = st);
+      widget.onChanged(st);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = '读取电脑端设置失败,请确认设备已连接');
+    }
+  }
+
+  Future<void> _save(HostCaptureSettings next) async {
+    if (_busy) return;
+    final prev = _st;
+    setState(() {
+      _st = next;
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final saved = await widget.api.updateAppSettings(
+        widget.server,
+        saveToComposer: next.saveToComposer,
+        saveToFolder: next.saveToFolder,
+        saveDir: next.saveDir,
+      );
+      if (!mounted) return;
+      setState(() {
+        _st = saved;
+        _busy = false;
+      });
+      widget.onChanged(saved);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _st = prev;
+        _busy = false;
+        _error = '保存失败,请检查电脑端连接后重试';
+      });
+    }
+  }
+
+  Future<void> _pickFolder() async {
+    final st = _st;
+    if (st == null) return;
+    final start = st.effectiveSaveDir.isNotEmpty ? st.effectiveSaveDir : st.saveDir;
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _HostDirPicker(
+        api: widget.api,
+        server: widget.server,
+        initialPath: start,
+      ),
+    );
+    if (picked != null) {
+      await _save(st.copyWith(saveDir: picked, effectiveSaveDir: picked));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    final st = _st;
+    final inject = st?.saveToComposer ?? false;
+    final folder = st?.saveToFolder ?? false;
+    final path = st == null
+        ? ''
+        : (st.effectiveSaveDir.isNotEmpty ? st.effectiveSaveDir : st.saveDir);
+    return SafeArea(
+      top: false,
+      child: Container(
+        decoration: BoxDecoration(
+          color: c.containerBg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          border: Border(top: BorderSide(color: c.divider)),
+        ),
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: c.textDisabled,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: c.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(Icons.desktop_windows_outlined, color: c.accent, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('电脑端收到图片后…',
+                          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: c.textPrimary)),
+                      const SizedBox(height: 2),
+                      Text('修改会立即同步到电脑端,两项可同时勾选',
+                          style: TextStyle(fontSize: 12, color: c.textTertiary)),
+                    ],
+                  ),
+                ),
+                if (_busy)
+                  const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+              ],
+            ),
+            const SizedBox(height: 16),
+            if (st == null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 22),
+                child: Center(
+                  child: Text(
+                    _error ?? '正在读取电脑端设置…',
+                    style: TextStyle(
+                      color: _error == null ? c.textSecondary : c.danger,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              )
+            else ...[
+              _optionCard(
+                icon: Icons.chat_bubble_outline,
+                title: '注入本对话',
+                desc: '放入电脑端输入框待发送',
+                on: inject,
+                color: c.accent,
+                onTap: () => _save(st.copyWith(saveToComposer: !inject)),
+              ),
+              const SizedBox(height: 10),
+              _optionCard(
+                icon: Icons.folder_outlined,
+                title: '存至文件夹',
+                desc: '把照片保存到电脑上的指定文件夹',
+                on: folder,
+                color: c.warning,
+                onTap: () => _save(st.copyWith(saveToFolder: !folder)),
+              ),
+              if (folder) ...[
+                const SizedBox(height: 12),
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: _pickFolder,
+                  child: Container(
+                    padding: const EdgeInsets.all(13),
+                    decoration: BoxDecoration(
+                      color: c.scaffoldBg,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: c.divider),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.folder_open, color: c.warning, size: 20),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('保存位置', style: TextStyle(fontSize: 11, color: c.textTertiary)),
+                              const SizedBox(height: 3),
+                              Text(
+                                path.isEmpty ? '默认目录(工作目录)' : path,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12.5, color: c.textPrimary, height: 1.35),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Icon(Icons.chevron_right, color: c.textTertiary, size: 20),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text('首次打开选择器时从电脑端的工作目录开始',
+                    style: TextStyle(fontSize: 11, color: c.textTertiary, height: 1.5)),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(_error!, style: TextStyle(fontSize: 11.5, color: c.danger)),
+              ],
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _optionCard({
+    required IconData icon,
+    required String title,
+    required String desc,
+    required bool on,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    final c = PLColors.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: _busy ? null : onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.all(13),
+        decoration: BoxDecoration(
+          color: on ? color.withValues(alpha: 0.10) : c.scaffoldBg,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: on ? color : c.divider, width: on ? 1.4 : 1),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: on ? color.withValues(alpha: 0.16) : c.containerBg,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Icon(icon, size: 19, color: on ? color : c.textSecondary),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: c.textPrimary)),
+                  const SizedBox(height: 3),
+                  Text(desc, style: TextStyle(fontSize: 11.5, color: c.textSecondary, height: 1.35)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              width: 23,
+              height: 23,
+              decoration: BoxDecoration(
+                color: on ? color : Colors.transparent,
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: on ? color : c.textTertiary, width: 1.5),
+              ),
+              child: on ? const Icon(Icons.check, size: 16, color: Colors.white) : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Host-filesystem folder browser (GET /fs/dirs): drive roots, "home", drill
+/// down into sub-directories, go up one level, then confirm the current dir.
+class _HostDirPicker extends StatefulWidget {
+  final LensApi api;
+  final PairedServer server;
+  final String initialPath;
+  const _HostDirPicker({
+    required this.api,
+    required this.server,
+    required this.initialPath,
+  });
+
+  @override
+  State<_HostDirPicker> createState() => _HostDirPickerState();
+}
+
+class _HostDirPickerState extends State<_HostDirPicker> {
+  HostDirListing? _listing;
+  bool _loading = true;
+  String? _error;
+  String _path = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _path = widget.initialPath.trim();
+    _load(_path);
+  }
+
+  Future<void> _load(String path) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final l = await widget.api.listDirs(widget.server, path);
+      if (!mounted) return;
+      setState(() {
+        _listing = l;
+        _path = l.path;
+        _loading = false;
+        _error = l.error;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '无法读取电脑目录,请确认设备已连接';
+      });
+    }
+  }
+
+  static String _join(String base, String name) {
+    if (base.isEmpty) return name;
+    final sep = base.contains('\\') ? '\\' : '/';
+    return base.endsWith('\\') || base.endsWith('/') ? '$base$name' : '$base$sep$name';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    final l = _listing;
+    return SafeArea(
+      top: false,
+      child: Container(
+        height: MediaQuery.sizeOf(context).height * 0.72,
+        decoration: BoxDecoration(
+          color: c.containerBg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+          border: Border(top: BorderSide(color: c.divider)),
+        ),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: c.textDisabled,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Icon(Icons.folder_open, color: c.warning, size: 21),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Text('选择保存文件夹',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: c.textPrimary)),
+                ),
+                if (l != null && l.parent != null)
+                  IconButton(
+                    tooltip: '上一级',
+                    icon: Icon(Icons.arrow_upward, size: 19, color: c.textSecondary),
+                    onPressed: () => _load(l.parent!),
+                  ),
+                IconButton(
+                  tooltip: '关闭',
+                  icon: Icon(Icons.close, size: 19, color: c.textSecondary),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _path.isEmpty ? '主目录' : _path,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: c.textTertiary, height: 1.4),
+            ),
+            const SizedBox(height: 10),
+            if (l != null && (l.roots.isNotEmpty || l.home.isNotEmpty))
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final r in l.roots)
+                    ActionChip(
+                      label: Text(r, style: TextStyle(fontSize: 11, color: c.textSecondary)),
+                      onPressed: () => _load(r),
+                      backgroundColor: c.scaffoldBg,
+                      side: BorderSide(color: c.divider),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  if (l.home.isNotEmpty)
+                    ActionChip(
+                      avatar: Icon(Icons.home_outlined, size: 14, color: c.textSecondary),
+                      label: Text('主目录', style: TextStyle(fontSize: 11, color: c.textSecondary)),
+                      onPressed: () => _load(l.home),
+                      backgroundColor: c.scaffoldBg,
+                      side: BorderSide(color: c.divider),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                ],
+              ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: Container(
+                decoration: BoxDecoration(
+                  color: c.scaffoldBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: c.divider),
+                ),
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                    : _error != null
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(
+                                _error!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 12, color: c.danger, height: 1.5),
+                              ),
+                            ),
+                          )
+                        : l == null || l.dirs.isEmpty
+                            ? Center(
+                                child: Text('此文件夹下没有子文件夹',
+                                    style: TextStyle(fontSize: 12, color: c.textTertiary)),
+                              )
+                            : ListView.separated(
+                                padding: const EdgeInsets.symmetric(vertical: 4),
+                                itemCount: l.dirs.length,
+                                separatorBuilder: (_, __) => Divider(height: 1, color: c.divider),
+                                itemBuilder: (_, i) {
+                                  final name = l.dirs[i];
+                                  return ListTile(
+                                    dense: true,
+                                    leading: Icon(Icons.folder_outlined, size: 19, color: c.warning),
+                                    title: Text(name,
+                                        style: TextStyle(fontSize: 13, color: c.textPrimary)),
+                                    trailing:
+                                        Icon(Icons.chevron_right, size: 18, color: c.textTertiary),
+                                    onTap: () => _load(_join(l.path, name)),
+                                  );
+                                },
+                              ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('取消'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: _loading || _error != null ? null : () => Navigator.pop(context, _path),
+                    child: const Text('选择此文件夹'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );

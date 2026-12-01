@@ -992,6 +992,14 @@ export class ViewHub {
     }
   }
 
+  /** Send one control message to EVERY live phone uplink (settings mirror). */
+  broadcastToDevices(msg: CameraControl): void {
+    const text = JSON.stringify(msg);
+    for (const cam of this.cameras.values()) {
+      if (cam.ws.readyState === cam.ws.OPEN) cam.ws.send(text);
+    }
+  }
+
   stats(): { connected: boolean; fps: number; lastFrameAt: number; views: number; devices: number } {
     const active = this.activeCam();
     return {

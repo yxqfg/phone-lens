@@ -8,7 +8,6 @@ import '../pair/pair_screen.dart';
 import '../work/work_store.dart';
 import '../../ui/theme_tokens.dart';
 import 'settings_screen.dart' show SectionHeader;
-import 'storage_settings_page.dart';
 
 /// The settings screen collapsed into a few entry points; each page here
 /// keeps the original tiles and behaviour verbatim, just regrouped.
@@ -238,6 +237,97 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
     3000: '3 秒',
   };
 
+  /// 上传画质选项：(存储值, 档位名, 说明)。说明保持一行、只讲关键差异。
+  static const _uploadQualityOptions = <(String, String, String)>[
+    (LensStore.qualityHigh, '原图', '原始尺寸'),
+    (LensStore.qualityMedium, '高', '2048px,细节最全;传输慢、费用高'),
+    (LensStore.qualityLow, '中(默认)', '1280px,覆盖多数需求'),
+    (LensStore.qualityVeryLow, '低', '960px,省流量'),
+    (LensStore.qualityUltraLow, '极低', '320px,细节不可辨'),
+  ];
+
+  /// 推流画质选项：(存储值, 档位名, 说明)。
+  static const _previewQualityOptions = <(String, String, String)>[
+    (LensStore.previewQualityUltraLow, '极低', '320P 8fps'),
+    (LensStore.previewQualityLow, '低', '480P 10fps'),
+    (LensStore.previewQualityMedium, '中(默认)', '640P 10fps'),
+    (LensStore.previewQualityHigh, '高', '720P 10fps'),
+  ];
+
+  (String, String, String) get _uploadQualityEntry => _uploadQualityOptions.firstWhere(
+        (e) => e.$1 == widget.store.uploadQuality,
+        orElse: () => _uploadQualityOptions[2],
+      );
+
+  (String, String, String) get _previewQualityEntry => _previewQualityOptions.firstWhere(
+        (e) => e.$1 == widget.store.previewQuality,
+        orElse: () => _previewQualityOptions[2],
+      );
+
+  String get _uploadQualityLabel => _uploadQualityEntry.$2;
+  String get _uploadQualityHint => _uploadQualityEntry.$3;
+  String get _previewQualityLabel => _previewQualityEntry.$2;
+  String get _previewQualityHint => _previewQualityEntry.$3;
+
+  /// 通用底部弹窗单选：标题 + 每项的档位名/说明，说明文本不丢失。
+  Future<String?> _pickQuality({
+    required String title,
+    required List<(String, String, String)> options,
+    required String current,
+  }) {
+    return showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+              ),
+              for (final e in options)
+                ListTile(
+                  leading: Icon(
+                    current == e.$1 ? Icons.check_circle : Icons.radio_button_unchecked,
+                    color: current == e.$1 ? Theme.of(ctx).colorScheme.primary : null,
+                  ),
+                  title: Text(e.$2, style: const TextStyle(fontWeight: FontWeight.w500)),
+                  subtitle: Text(e.$3),
+                  onTap: () => Navigator.pop(ctx, e.$1),
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickUploadQuality() async {
+    final v = await _pickQuality(
+      title: '上传画质',
+      options: _uploadQualityOptions,
+      current: widget.store.uploadQuality,
+    );
+    if (v == null || v == widget.store.uploadQuality) return;
+    await widget.store.setUploadQuality(v);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _pickPreviewQuality() async {
+    final v = await _pickQuality(
+      title: '推流画质',
+      options: _previewQualityOptions,
+      current: widget.store.previewQuality,
+    );
+    if (v == null || v == widget.store.previewQuality) return;
+    await widget.store.setPreviewQuality(v);
+    if (mounted) setState(() {});
+  }
+
   String get _wakeFocusLabel =>
       _wakeFocusOptions[widget.store.wakeFocusDelayMs] ?? '${widget.store.wakeFocusDelayMs} 毫秒';
 
@@ -314,14 +404,14 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           ListTile(
             leading: const Icon(Icons.timer_outlined),
             title: const Text('空闲自动关闭相机'),
-            subtitle: const Text('长时间无拍摄时自动关闭摄像头与预览(降温省电);点拍摄键或「启动预览」立即恢复'),
+            subtitle: const Text('长时间无拍摄自动关闭相机;点拍摄键或「启动预览」恢复'),
             trailing: Text(_idleLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
             onTap: _pickIdleTimeout,
           ),
           const SectionHeader('画面'),
           SwitchListTile(
             title: const Text('取景对焦'),
-            subtitle: const Text('开启后可在取景画面点击对焦、长按锁定对焦；关闭则使用相机自动对焦'),
+            subtitle: const Text('点击对焦、长按锁定;关闭则用自动对焦'),
             value: widget.store.focusEnabled,
             onChanged: (v) async {
               await widget.store.setFocusEnabled(v);
@@ -330,7 +420,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           ),
           SwitchListTile(
             title: const Text('拍照提醒'),
-            subtitle: const Text('电脑端(含对话内模型)请求本机拍照上传时,弹出消息条并震动提醒'),
+            subtitle: const Text('电脑端请求拍照时弹出提醒并震动'),
             value: widget.store.remoteCaptureAlert,
             onChanged: (v) async {
               await widget.store.setRemoteCaptureAlert(v);
@@ -339,7 +429,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           ),
           ListTile(
             title: const Text('唤醒后对焦等待'),
-            subtitle: const Text('摄像头从休眠被远程请求唤醒后,先等待自动对焦收敛再拍,避免糊片;0 为直接拍'),
+            subtitle: const Text('远程唤醒后等对焦收敛再拍,避免糊片;0 为直接拍'),
             trailing: Text(_wakeFocusLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
             onTap: _pickWakeFocusDelay,
           ),
@@ -347,52 +437,43 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           _buildCropRatioTile(),
           _buildHandleSizeTile(),
           const SectionHeader('上传画质'),
-          for (final entry in const [
-            (LensStore.qualityHigh, '原图', '原始尺寸'),
-            (LensStore.qualityMedium, '高', '2048px 超精细细节,注意图片过大不仅影响传输速率,模型厂商收费可能因此较贵'),
-            (LensStore.qualityLow, '中(默认)', '1280px 覆盖多数需求'),
-            (LensStore.qualityVeryLow, '低', '960px 覆盖常规需求,文档常规字体可辨认'),
-            (LensStore.qualityUltraLow, '极低', '320px 细节完全不可辨认'),
-          ])
-            RadioListTile<String>(
-              value: entry.$1,
-              // ignore: deprecated_member_use
-              groupValue: widget.store.uploadQuality,
-              title: Text(entry.$2),
-              subtitle: Text(entry.$3),
-              // ignore: deprecated_member_use
-              onChanged: (v) async {
-                if (v == null) return;
-                await widget.store.setUploadQuality(v);
-                if (mounted) setState(() {});
-              },
-            ),
+          ListTile(
+            leading: const Icon(Icons.photo_size_select_large),
+            title: const Text('上传画质'),
+            subtitle: Text(_uploadQualityHint),
+            trailing: Text(_uploadQualityLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            onTap: _pickUploadQuality,
+          ),
           const SectionHeader('推流画质'),
-          for (final entry in const [
-            (LensStore.previewQualityUltraLow, '极低', '320P 8fps'),
-            (LensStore.previewQualityLow, '低', '480P 10fps'),
-            (LensStore.previewQualityMedium, '中(默认)', '640P 10fps'),
-            (LensStore.previewQualityHigh, '高', '720P 10fps'),
-          ])
-            RadioListTile<String>(
-              value: entry.$1,
-              // ignore: deprecated_member_use
-              groupValue: widget.store.previewQuality,
-              title: Text(entry.$2),
-              subtitle: Text(entry.$3),
-              // ignore: deprecated_member_use
-              onChanged: (v) async {
-                if (v == null) return;
-                await widget.store.setPreviewQuality(v);
-                if (mounted) setState(() {});
-              },
-            ),
+          ListTile(
+            leading: const Icon(Icons.live_tv),
+            title: const Text('推流画质'),
+            subtitle: Text(_previewQualityHint),
+            trailing: Text(_previewQualityLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            onTap: _pickPreviewQuality,
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text(
-              '仅影响电脑端实时取景;照片画质由上传画质决定,切换立即生效。',
+              '仅影响电脑端实时取景,不影响照片画质。',
               style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 12),
             ),
+          ),
+          // 发送历史从设置一级入口移入「拍摄与上传」,作为其子设置
+          // (2026-12-02 用户要求)。
+          const SectionHeader('发送历史'),
+          ListTile(
+            leading: const Icon(Icons.history),
+            title: const Text('发送历史'),
+            subtitle: Text('当前:${historyModeLabel(widget.store.historyMode)}'),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            onTap: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => HistorySettingsPage(store: widget.store)),
+              );
+              // 返回后刷新「当前:…」副标题(子页里可能改过保留方式)
+              if (mounted) setState(() {});
+            },
           ),
         ],
       ),
@@ -406,7 +487,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
         ListTile(
           leading: const Icon(Icons.crop),
           title: const Text('默认裁剪范围'),
-          subtitle: Text('进入裁剪页面时,默认框选图片中心区域的 ${(ratio * 100).round()}%'),
+          subtitle: Text('进入裁剪时默认框选的区域比例(${(ratio * 100).round()}%)'),
           trailing: Text('${(ratio * 100).round()}%', style: TextStyle(color: PLColors.of(context).textSecondary)),
         ),
         Padding(
@@ -434,7 +515,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
         ListTile(
           leading: const Icon(Icons.open_with),
           title: const Text('裁剪手柄大小'),
-          subtitle: const Text('裁剪框四角控制手柄的显示尺寸与交互命中半径'),
+          subtitle: const Text('四角手柄的显示尺寸与触控范围'),
           trailing: Text('${hs.round()}px', style: TextStyle(color: PLColors.of(context).textSecondary)),
         ),
         Padding(
@@ -781,19 +862,8 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
               ),
             ),
           ),
-          // 存储管理归到工作子设置里(它的清理对象是工作缓存/下载等本机数据,
-          // 用户 2026-11-28 要求不放设置主页)。
-          ListTile(
-            leading: const Icon(Icons.storage_outlined),
-            title: const Text('存储管理'),
-            subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => StorageSettingsPage(store: widget.store, onChanged: widget.onChanged),
-              ),
-            ),
-          ),
+          // 存储管理已提升为主设置一级入口(2026-11-30 用户要求),
+          // 这里不再保留入口,避免两处重复。
         ],
       ),
     );

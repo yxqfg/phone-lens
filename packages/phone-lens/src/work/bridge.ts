@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
 import { readdir, realpath, stat as fsStat, open } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import type { WebSocket } from "ws";
 import type { AppSettingsStore } from "../store/settings.js";
-import type { WorkClientMessage, WorkServerMessage, WorkCommandInfo, WorkDeviceRow, WorkMentionFile, WorkMentionSession, WorkSessionStats, WorkSessionSummary, WorkQuestionItem, WorkStreamFrame, WorkWorkspaceRow, PermissionSnapshot, WorkPermissionOption } from "../types.js";
+import type { WorkClientMessage, WorkServerMessage, WorkCommandInfo, WorkSkillInfo, WorkDeviceRow, WorkMentionFile, WorkMentionSession, WorkSessionStats, WorkSessionSummary, WorkQuestionItem, WorkStreamFrame, WorkWorkspaceRow, PermissionSnapshot, WorkPermissionOption } from "../types.js";
 
 /**
  * 「工作(Beta)」bridge: mirrors dsh sessions to the phone over /ws/work and
@@ -65,6 +66,31 @@ function filterEvents(events: any[]): any[] {
   if (!Array.isArray(events)) return [];
   return events.filter(e => !isContextInjectionEvent(e));
 }
+
+/**
+ * Containment test for the file routes. On Windows the comparison must ignore
+ * case: models routinely print `c:\users\...` while `resolve(cwd)` keeps the
+ * on-disk casing, so a case-sensitive startsWith would refuse a file that is
+ * plainly inside the workspace. (realpath() returns the real casing on both
+ * sides, but the literal pre-check runs before that.)
+ */
+function isInsideDir(base: string, abs: string): boolean {
+  if (abs === base) return true;
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  return norm(abs).startsWith(norm(base) + sep);
+}
+
+/**
+ * Directory names the recursive file search never descends into. These are
+ * VCS/tooling trees: including them would drown real results in vendored code
+ * and make the "download all" batch pull half a build directory over the LAN.
+ * Match is by exact directory name at any depth.
+ */
+const FILE_SEARCH_IGNORED = new Set([
+  ".git", ".svn", ".hg", "node_modules", "dist", "build", "out", "target",
+  ".next", ".nuxt", ".cache", ".turbo", ".gradle", ".idea", ".vscode",
+  ".venv", "venv", "__pycache__", ".dsh", ".pytest_cache", ".mypy_cache",
+]);
 
 /**
  * First-party command identities + their zh/en spellings (mirrors the host's
@@ -560,6 +586,16 @@ export class WorkBridge {
     on("commands/change", () => {
       for (const c of this.clients) this.sendTo(c, { type: "commands_changed" } satisfies WorkServerMessage);
     });
+    // skill catalog changed (plugin dropped a SKILL.md, preset switched): the
+    // desktop's "/" menu lists skills through the same input-trigger surface,
+    // so the phone must invalidate its cached slash catalog too. Reusing
+    // `commands_changed` keeps the wire unchanged — old Apps just clear their
+    // command cache (harmless), new Apps clear commands + skills together.
+    for (const event of ["skills/change", "agent-preset/selected"]) {
+      on(event, () => {
+        for (const c of this.clients) this.sendTo(c, { type: "commands_changed" } satisfies WorkServerMessage);
+      });
+    }
     // 需求2 permission card live updates: preset switches land as THREE
     // session events in a burst (permission/preset + sandbox/mode +
     // approval/policy — dsh-permission-presets lib/index.js:92-98) and the
@@ -1535,6 +1571,9 @@ export class WorkBridge {
       case "work_delete_workspace":
         void this.handleWorkDeleteWorkspace(client, msg);
         return;
+      case "work_rename_workspace":
+        void this.handleWorkRenameWorkspace(client, msg);
+        return;
       case "history_page":
         void this.handleHistoryPage(client, msg);
         return;
@@ -1571,6 +1610,9 @@ export class WorkBridge {
         return;
       case "file_list":
         void this.handleFileList(client, msg);
+        return;
+      case "file_search":
+        void this.handleFileSearch(client, msg);
         return;
       case "file_read":
         void this.handleFileRead(client, msg);
@@ -1797,6 +1839,30 @@ export class WorkBridge {
         this.ack(client, msg.reqId, true, undefined, { workspaceId: msg.workspaceId });
         return;
       }
+      case "work_rename_workspace": {
+        // mock parity: same validation as the real handler (trim, non-blank,
+        // exact-unique). Keeps dev.js smoke able to exercise the dialog.
+        const title = typeof msg.title === "string" ? msg.title.trim() : "";
+        if (!title) {
+          this.ack(client, msg.reqId, false, "工作区名称不能为空");
+          return;
+        }
+        const target = this.mockWorkspaces.find((r) => r.workspaceId === msg.workspaceId);
+        if (!target) {
+          this.ack(client, msg.reqId, false, "工作区不存在");
+          return;
+        }
+        if (this.mockWorkspaces.some((r) => r.workspaceId !== msg.workspaceId && (r.title ?? "") === title)) {
+          this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+          return;
+        }
+        this.mockWorkspaces = this.mockWorkspaces.map((r) =>
+          r.workspaceId === msg.workspaceId ? { ...r, title } : r,
+        );
+        this.broadcast({ type: "session_list", sessions: this.mockSessions, workspaces: this.mockWorkspaces, archivedSessionIds: [] });
+        this.ack(client, msg.reqId, true, undefined, { workspaceId: msg.workspaceId, title });
+        return;
+      }
       case "session_subscribe": {
         // keep the mock branch in lockstep with handleSubscribe: presence
         // push on subscribe/unsubscribe (P3 — dev.js smoke must see the
@@ -1856,7 +1922,9 @@ export class WorkBridge {
         return;
       case "work_send": {
         const sid = msg.sessionId;
-        if (typeof msg.text === "string" && msg.text.trimStart().startsWith("/")) {
+        // asPrompt (skill picked from the slash menu) skips the command branch:
+        // the text is an ordinary prompt even though it starts with "/".
+        if ((msg as any).asPrompt !== true && typeof msg.text === "string" && msg.text.trimStart().startsWith("/")) {
           // mock command: journal events + ack carrying the fabricated result
           const token = msg.text.trim().slice(1).split(/\s/, 1)[0] ?? "";
           const cid = "mock-cmd-" + Date.now();
@@ -1941,6 +2009,11 @@ export class WorkBridge {
             { name: "compact", description: "Compact the session context", aliases: ["compact", "压缩"] },
             { name: "permission", description: "Switch permission presets", aliases: ["permission", "权限"] },
             { name: "export", description: "Export the session log", aliases: ["export", "导出"] },
+          ],
+          // mock parity with the real ack: skills ride alongside commands
+          skills: [
+            { kind: "skill", name: "english-phrase", description: "英语笔记本(仅用户可调用)", modelInvocable: false },
+            { kind: "skill", name: "code-review", description: "Review the current diff for issues", modelInvocable: true },
           ],
         });
         return;
@@ -2040,6 +2113,28 @@ export class WorkBridge {
             { name: "README.md", type: "file", size: 2048 },
             { name: "main.dart", type: "file", size: 12340 },
           ].map((e) => ({ ...e, name: dir === "" ? e.name : e.name })),
+        });
+        return;
+      }
+      case "file_search": {
+        // mock parity: the sheet's search bar and batch actions work against
+        // the standalone receiver too
+        const q = (msg.query ?? "").trim().toLowerCase();
+        const mockRows = [
+          { path: "lib", name: "lib", type: "directory" },
+          { path: "assets", name: "assets", type: "directory" },
+          { path: "README.md", name: "README.md", type: "file", size: 2048, mtimeMs: Date.now() },
+          { path: "lib/login.dart", name: "login.dart", type: "file", size: 12340, mtimeMs: Date.now() },
+          { path: "lib/main.dart", name: "main.dart", type: "file", size: 8832, mtimeMs: Date.now() },
+          { path: "assets/logo.png", name: "logo.png", type: "file", size: 4096, mtimeMs: Date.now() },
+        ];
+        this.ack(client, msg.reqId, true, undefined, {
+          path: msg.path ?? ".",
+          entries: q
+            ? mockRows.filter((e) => e.name.toLowerCase().includes(q))
+            : mockRows.filter((e) => e.type === "file"),
+          truncated: false,
+          scanned: mockRows.length,
         });
         return;
       }
@@ -2561,8 +2656,29 @@ export class WorkBridge {
     // intercept the line and dispatch through the host's CommandRuntime (which
     // logs command/run|command/done into the session journal), and an unknown
     // name is an error rather than a degraded prompt — same semantics as dsh.
+    // EXCEPT when the client explicitly marks the text as a prompt: the App
+    // does that for SKILLS picked from the slash menu (they are prompt text,
+    // injected by dsh-tool-skill on the next turn — see dsh-client-ui-skill).
     const trimmed = text.trimStart();
-    if (trimmed.startsWith("/")) return this.handleSendCommand(client, msg, requestId, trimmed);
+    const asPrompt = (msg as any).asPrompt === true;
+    if (!asPrompt && trimmed.startsWith("/")) return this.handleSendCommand(client, msg, requestId, trimmed);
+    return this.handleSendPrompt(client, msg, requestId, text, images, files);
+  }
+
+  /**
+   * The prompt half of handleSend (text + images + staged files → prompt()).
+   * Split out so the command path can fall back to it when a `/token` turns
+   * out to be a SKILL rather than a command — both entry points must produce
+   * byte-identical prompt behavior.
+   */
+  private async handleSendPrompt(
+    client: WorkClient,
+    msg: Extract<WorkClientMessage, { type: "work_send" }>,
+    requestId: string,
+    text: string,
+    images: Array<{ mediaType: string; data: string; name?: string }>,
+    files: Array<{ data: string; name: string }>,
+  ): Promise<void> {
     const sc = await this.awaitController();
     if (!sc || typeof sc.prompt !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
     // requestId doubles as the idempotency key: the host dedupes prompts by
@@ -2631,8 +2747,27 @@ export class WorkBridge {
     const commands = this.commandsService();
     const token = trimmed.slice(1).split(/\s/, 1)[0] ?? "";
     if (!token) return this.ack(client, msg.reqId, false, "命令为空(输入 / 查看可用命令)");
+    // Local helper: rebuild the prompt payload for the skill fallback below.
+    // (Skills are prompt text, so they must go through the exact same path as
+    // a normal send — text + images + staged files.)
+    const asSkillPrompt = async (): Promise<boolean> => {
+      if (!(await this.isUserInvocableSkill(msg.sessionId, token))) return false;
+      const imgs = (Array.isArray((msg as any).images) ? (msg as any).images : []).filter(
+        (i: any): i is { mediaType: string; data: string; name?: string } =>
+          !!i && typeof i.mediaType === "string" && typeof i.data === "string" && i.data.length > 0,
+      );
+      const fls = (Array.isArray((msg as any).files) ? (msg as any).files : []).filter(
+        (f: any): f is { data: string; name: string } =>
+          !!f && typeof f.data === "string" && f.data.length > 0 && typeof f.name === "string",
+      );
+      await this.handleSendPrompt(client, msg, requestId, typeof msg.text === "string" ? msg.text : "", imgs, fls);
+      return true;
+    };
     const agent = this.resolveAgent(msg.sessionId);
     if (!commands || typeof commands.execute !== "function" || !agent) {
+      // No live agent (cold/fork session) → commands are unavailable, but a
+      // skill is still just a prompt: let it through instead of erroring.
+      if (await asSkillPrompt()) return;
       return this.ack(client, msg.reqId, false, "宿主命令服务不可用(会话可能已结束)", { requestId });
     }
     let descriptors: any[] = [];
@@ -2646,6 +2781,10 @@ export class WorkBridge {
     }
     const cmd = resolveCommandToken(token, descriptors);
     if (!cmd || typeof cmd.name !== "string") {
+      // Not a command — the desktop's "/" surface also lists SKILLS from the
+      // skill catalog. A hand-typed (or live-catalog-missed) skill name must
+      // still send as a prompt instead of failing with "未知命令".
+      if (await asSkillPrompt()) return;
       return this.ack(client, msg.reqId, false, `未知命令: /${token}(输入 / 查看可用命令)`, { requestId });
     }
     const rawInput = trimmed.slice(1 + token.length);
@@ -2713,6 +2852,13 @@ export class WorkBridge {
   /** Slash-command directory for the phone composer's popup. */
   private async handleCommandsList(client: WorkClient, msg: Extract<WorkClientMessage, { type: "commands_list" }>): Promise<void> {
     const svc = this.commandsService();
+    // Skills ride the SAME ack but come from a different dsh service:
+    // SessionSkillCatalog (session-addressed, cold-readable — it does not
+    // activate an agent). This is exactly the second "/" source the desktop
+    // composer merges; commands.list alone can never return them.
+    // Started BEFORE the commands read so the two registry reads overlap —
+    // skills have their own 4s budget and must not serialize the popup.
+    const skillsTask = this.listSkills(msg.sessionId ?? "");
     let descriptors: any[] = [];
     if (svc && typeof svc.list === "function") {
       const agent = this.resolveAgent(msg.sessionId ?? "");
@@ -2723,6 +2869,7 @@ export class WorkBridge {
         this.logOnce(`commands.list failed: ${String(error).slice(0, 160)}`);
       }
     }
+    const { skills, skillsError } = await skillsTask;
     const commands: WorkCommandInfo[] = descriptors
       .filter((d) => typeof d?.name === "string" && d.name)
       .map((d) => ({
@@ -2748,7 +2895,68 @@ export class WorkBridge {
     // no registry read (service missing or cold session): name-only fallback
     // so the phone popup still lists the six first-party commands
     const payload = commands.length > 0 ? commands : FALLBACK_COMMANDS;
-    return this.ack(client, msg.reqId, true, undefined, { commands: payload });
+    return this.ack(client, msg.reqId, true, undefined, {
+      commands: payload,
+      // `skills` present (even empty) = current host answered; ABSENT = old
+      // host that has no skill support at all. `skillsError` means "could not
+      // tell right now" — the App must NOT cache that as an authoritative
+      // empty list (same rule as the partial-commands fix in 1.2.0).
+      ...(skillsError ? { skills: [], skillsError } : { skills }),
+    });
+  }
+
+  /**
+   * User-invocable skills for one session (desktop `/` parity).
+   *
+   * Three outcomes on purpose:
+   * - `{ skills: [...] }` — authoritative for this session right now;
+   * - `{ skills: [], skillsError: "no-service" }` — this dsh build has no
+   *   SessionSkillCatalog (older host), so skills can never appear;
+   * - `{ skills: [], skillsError: "list-failed" }` — blank/unprojected
+   *   session or a transient host error; retry on the next `/` open.
+   */
+  private async listSkills(sessionId: string): Promise<{ skills: WorkSkillInfo[]; skillsError?: string }> {
+    const svc = this.skillCatalogService();
+    if (!svc) return { skills: [], skillsError: "no-service" };
+    try {
+      const value = (await svc.list({ sessionId }, AbortSignal.timeout(4_000))) as any;
+      const rows = Array.isArray(value?.skills) ? value.skills : [];
+      const skills: WorkSkillInfo[] = rows
+        .filter((s: any) => typeof s?.name === "string" && s.name)
+        .map((s: any) => ({
+          kind: "skill" as const,
+          name: String(s.name),
+          description: typeof s.description === "string" ? s.description : "",
+          modelInvocable: s.modelInvocable !== false,
+          whenToUse: typeof s.whenToUse === "string" && s.whenToUse ? s.whenToUse : undefined,
+        }));
+      return { skills };
+    } catch (error) {
+      this.logOnce(`skills.list failed: ${String(error).slice(0, 160)}`);
+      return { skills: [], skillsError: "list-failed" };
+    }
+  }
+
+  private skillCatalogService(): any | null {
+    try {
+      const svc = (this.ctx as Record<string, any>).get?.("sessionSkillCatalog");
+      return svc && typeof svc.list === "function" ? svc : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Exact-name match against the session's user-invocable skill catalog. */
+  private async isUserInvocableSkill(sessionId: string, token: string): Promise<boolean> {
+    const svc = this.skillCatalogService();
+    if (!svc) return false;
+    try {
+      const value = (await svc.list({ sessionId }, AbortSignal.timeout(4_000))) as any;
+      const rows = Array.isArray(value?.skills) ? value.skills : [];
+      return rows.some((s: any) => typeof s?.name === "string" && s.name === token);
+    } catch {
+      return false;
+    }
   }
 
   /** @-mention candidates: cwd files/dirs + referenced sessions, in parallel. */
@@ -3127,6 +3335,70 @@ export class WorkBridge {
     return this.ack(client, msg.reqId, false, `删除工作区失败: ${detail.slice(0, 140)}`);
   }
 
+  /**
+   * Rename one workspace REGISTRY row (title only) — the phone's long-press
+   * parity with the desktop context menu "重命名工作区". dsh owns validation:
+   * `workspaceController.rename({workspaceId,title})` trims, rejects blank and
+   * raises `workspace/name-conflict` on an exact duplicate. We MUST NOT invent
+   * extra length/charset rules here — the desktop accepts those titles.
+   * Fired only by an explicit user action (long-press + dialog), never
+   * automatically (AGENTS.md #22).
+   */
+  private async handleWorkRenameWorkspace(client: WorkClient, msg: Extract<WorkClientMessage, { type: "work_rename_workspace" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+    const workspaceId = typeof msg.workspaceId === "string" ? msg.workspaceId.trim() : "";
+    if (!workspaceId) return this.ack(client, msg.reqId, false, "缺少 workspaceId");
+    const title = typeof msg.title === "string" ? msg.title.trim() : "";
+    if (!title) return this.ack(client, msg.reqId, false, "工作区名称不能为空");
+    const svc = this.workspaceServiceCandidates().find((c) => typeof c?.rename === "function");
+    if (!svc) {
+      this.logOnce("work calibration: workspace rename service unavailable");
+      return this.ack(client, msg.reqId, false, "宿主无工作区重命名服务");
+    }
+    const settle = (returned: string) => {
+      this.log("info", `work rename workspace → ${workspaceId.slice(0, 32)} (${returned.slice(0, 40)})`);
+      this.scheduleSessionListRefresh();
+      return this.ack(client, msg.reqId, true, undefined, { workspaceId, title: returned });
+    };
+    const settledTitle = (result: any, fallback: string): string => {
+      const candidate = typeof result?.workspace?.title === "string"
+        ? result.workspace.title
+        : (typeof result?.title === "string" ? result.title : "");
+      const trimmed = candidate.trim();
+      return trimmed || fallback;
+    };
+    // controller shape: { workspaceId, title } → WorkspaceValue projection.
+    try {
+      const result = (await svc.rename({ workspaceId, title }, AbortSignal.timeout(15_000))) as any;
+      return settle(settledTitle(result, title));
+    } catch (error: any) {
+      // Semantic rejections (duplicate/blank/not-found) must NOT fall through
+      // to the registry shape — that call would happily accept a duplicate.
+      const code = typeof error?.code === "string" ? error.code : "";
+      if (code === "workspace/name-conflict") {
+        return this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+      }
+      if (code === "gateway/bad-request") {
+        return this.ack(client, msg.reqId, false, "工作区名称不能为空");
+      }
+      // registry shape: (workspaceId, title) → record | boolean.
+      try {
+        const legacy = (await svc.rename(workspaceId, title, AbortSignal.timeout(15_000))) as any;
+        return settle(settledTitle(legacy, title));
+      } catch (legacyError: any) {
+        const detail = String(legacyError ?? error ?? "unknown error");
+        this.log("warn", `work rename workspace failed: ${detail.slice(0, 200)}`);
+        if (/name-conflict|already exists|已存在/i.test(detail)) {
+          return this.ack(client, msg.reqId, false, `已存在名为“${title}”的工作区。`);
+        }
+        if (/not-?found|不存在/i.test(detail)) {
+          return this.ack(client, msg.reqId, false, "工作区不存在");
+        }
+        return this.ack(client, msg.reqId, false, `重命名工作区失败: ${detail.slice(0, 140)}`);
+      }
+    }
+  }
+
   private async handleModelCatalog(client: WorkClient, msg: Extract<WorkClientMessage, { type: "model_catalog_req" }>): Promise<void> {
     const sc = await this.awaitController();
     if (!sc || typeof sc.modelCatalog !== "function") return this.ack(client, msg.reqId, false, "宿主模型服务不可用");
@@ -3481,7 +3753,7 @@ export class WorkBridge {
     const rel = typeof msg.path === "string" && msg.path.trim() && msg.path.trim() !== "." ? msg.path.trim() : ".";
     const base = resolve(cwd);
     const abs = resolve(cwd, rel);
-    if (abs !== base && !abs.startsWith(base + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+    if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
     // R6-08: the literal-prefix check above cannot see through symlinks —
     // realpath BOTH sides into the real filesystem space before the same
     // containment check, so a link inside the workspace pointing outside is
@@ -3494,7 +3766,7 @@ export class WorkBridge {
     } catch {
       return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
     }
-    if (real !== realBase && !real.startsWith(realBase + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+    if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
     try {
       const entries = await readdir(abs, { withFileTypes: true });
       const rows = await Promise.all(
@@ -3502,12 +3774,23 @@ export class WorkBridge {
           .filter((e) => e.name !== "." && e.name !== "..")
           .map(async (e) => {
             let size: number | undefined;
+            let mtimeMs: number | undefined;
             if (e.isFile()) {
               try {
-                size = (await fsStat(resolve(abs, e.name))).size;
+                // one stat serves both fields — no extra IO. mtimeMs lets the
+                // App tell a same-size rewrite apart from an unchanged file
+                // (size-only staleness misses small in-place edits).
+                const st = await fsStat(resolve(abs, e.name));
+                size = st.size;
+                mtimeMs = st.mtimeMs;
               } catch {}
             }
-            return { name: e.name, type: e.isDirectory() ? "directory" : e.isFile() ? "file" : "other", ...(size !== undefined ? { size } : {}) };
+            return {
+              name: e.name,
+              type: e.isDirectory() ? "directory" : e.isFile() ? "file" : "other",
+              ...(size !== undefined ? { size } : {}),
+              ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+            };
           }),
       );
       // directories first, then names — mirrors the desktop file panel
@@ -3518,14 +3801,174 @@ export class WorkBridge {
     }
   }
 
+  /**
+   * 1.2.2: recursive file search / full workspace listing.
+   *
+   * The App's file sheet only knows single-level `file_list`; its search bar
+   * and the "download all / update stale" buttons need every file under the
+   * workspace in one round-trip. Same containment contract as file_list
+   * (resolve → literal prefix → realpath → prefix, fail closed), then a bounded
+   * BFS: ignored trees (VCS/build), symlinks, depth 12, 20k visited nodes and
+   * `limit` rows (default 200, max 2000). `truncated` tells the App whether the
+   * result is partial so batch actions can say so instead of silently missing
+   * files.
+   */
+  private async handleFileSearch(client: WorkClient, msg: Extract<WorkClientMessage, { type: "file_search" }>): Promise<void> {
+    const cwd = await this.resolveSessionCwd(msg.sessionId);
+    if (!cwd) return this.ack(client, msg.reqId, false, "尚未确定该会话的工作目录(请先进入会话)");
+    const rel = typeof msg.path === "string" && msg.path.trim() && msg.path.trim() !== "." ? msg.path.trim() : ".";
+    const base = resolve(cwd);
+    const abs = resolve(cwd, rel);
+    if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+    let realBase: string;
+    let real: string;
+    try {
+      realBase = await realpath(base);
+      real = await realpath(abs);
+    } catch {
+      return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
+    }
+    if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+
+    const query = typeof msg.query === "string" ? msg.query.trim().toLowerCase() : "";
+    const limit = Number.isInteger(msg.limit) && msg.limit! > 0 ? Math.min(msg.limit!, 2000) : 200;
+    const MAX_VISITED = 20_000;
+    const MAX_DEPTH = 12;
+    const rows: Array<{
+      path: string;
+      name: string;
+      type: "file" | "directory";
+      size?: number;
+      mtimeMs?: number;
+    }> = [];
+    let visited = 0;
+    let truncated = false;
+    // BFS from the requested subtree; rel prefixes stay POSIX-style (the App's
+    // download index keys on forward slashes).
+    const queue: Array<{ abs: string; rel: string; depth: number }> = [
+      { abs, rel: rel === "." ? "" : rel.replace(/\\/g, "/"), depth: 0 },
+    ];
+    try {
+      while (queue.length > 0) {
+        if (rows.length >= limit || visited >= MAX_VISITED) {
+          truncated = true;
+          break;
+        }
+        const cur = queue.shift()!;
+        let entries: Dirent[];
+        try {
+          entries = await readdir(cur.abs, { withFileTypes: true });
+        } catch {
+          continue; // unreadable dir (permissions/race) is skipped, not fatal
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+        for (const e of entries) {
+          if (visited++ >= MAX_VISITED) {
+            truncated = true;
+            break;
+          }
+          if (e.name === "." || e.name === "..") continue;
+          const childRel = cur.rel ? `${cur.rel}/${e.name}` : e.name;
+          if (e.isDirectory()) {
+            if (FILE_SEARCH_IGNORED.has(e.name)) continue;
+            // Folder names are searchable too — the sheet renders them as rows
+            // the user can walk into. An empty query is the batch-scan call
+            // (files only), so "download all" never mistakes a directory for a
+            // file. Matching folders still get descended into, so searching a
+            // folder name also surfaces what is inside it.
+            if (query && e.name.toLowerCase().includes(query)) {
+              rows.push({ path: childRel, name: e.name, type: "directory" });
+              if (rows.length >= limit) {
+                truncated = true;
+                break;
+              }
+            }
+            if (cur.depth + 1 > MAX_DEPTH) {
+              truncated = true;
+              continue;
+            }
+            queue.push({ abs: resolve(cur.abs, e.name), rel: childRel, depth: cur.depth + 1 });
+            continue;
+          }
+          // regular files only: symlinks are neither isFile() nor isDirectory()
+          // here, so a link to an outside target is never listed or fetched.
+          if (!e.isFile()) continue;
+          if (query && !e.name.toLowerCase().includes(query)) continue;
+          let size: number | undefined;
+          let mtimeMs: number | undefined;
+          try {
+            const st = await fsStat(resolve(cur.abs, e.name));
+            size = st.size;
+            mtimeMs = st.mtimeMs;
+          } catch {}
+          rows.push({
+            path: childRel,
+            name: e.name,
+            type: "file",
+            ...(size !== undefined ? { size } : {}),
+            ...(mtimeMs !== undefined ? { mtimeMs } : {}),
+          });
+          if (rows.length >= limit) {
+            truncated = true;
+            break;
+          }
+        }
+      }
+      rows.sort((a, b) => a.path.localeCompare(b.path, "zh"));
+      return this.ack(client, msg.reqId, true, undefined, {
+        path: rel,
+        entries: rows,
+        truncated,
+        // how the walk ended tells the sheet's batch actions whether "download
+        // all" really saw everything
+        scanned: visited,
+      });
+    } catch (error) {
+      return this.ack(client, msg.reqId, false, `文件搜索失败: ${String(error).slice(0, 120)}`);
+    }
+  }
+
+  /**
+   * cwd for a file read, lazily backfilled from `readSession` when the cache
+   * is still empty — e.g. the phone opens a cached (cold) session and the
+   * Markdown image requests arrive before any snapshot has run. Without this,
+   * the first read always failed with "尚未确定该会话的工作目录".
+   */
+  private async resolveSessionCwd(sessionId: string): Promise<string | null> {
+    const cached = this.cwdCache.get(sessionId);
+    if (cached) return cached;
+    const sq = this.sessionQueryService();
+    if (!sq || typeof sq.readSession !== "function") return null;
+    try {
+      const reading: Promise<unknown> = Promise.resolve(sq.readSession(sessionId));
+      reading.catch(() => {});
+      const full = (await Promise.race([
+        reading,
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error("readSession timed out after 15000ms")), 15_000);
+          const unref = (timer as unknown as { unref?: () => void }).unref;
+          if (typeof unref === "function") unref.call(timer);
+        }),
+      ])) as Record<string, any>;
+      const cwd = full?.session?.cwd;
+      if (typeof cwd === "string" && cwd) {
+        this.cwdCache.set(sessionId, cwd);
+        return cwd;
+      }
+    } catch {
+      // readSession unavailable/timed out — same failure as an unknown cwd
+    }
+    return null;
+  }
+
   private async handleFileRead(client: WorkClient, msg: Extract<WorkClientMessage, { type: "file_read" }>): Promise<void> {
-    const cwd = this.cwdCache.get(msg.sessionId);
+    const cwd = await this.resolveSessionCwd(msg.sessionId);
     if (!cwd) return this.ack(client, msg.reqId, false, "尚未确定该会话的工作目录(请先进入会话)");
     const rel = typeof msg.path === "string" && msg.path.trim() ? msg.path.trim() : "";
     if (!rel) return this.ack(client, msg.reqId, false, "缺少文件路径");
     const base = resolve(cwd);
     const abs = resolve(cwd, rel);
-    if (abs !== base && !abs.startsWith(base + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+    if (!isInsideDir(base, abs)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
     // R6-08: same symlink-aware containment as handleFileList — realpath both
     // sides, refuse on any failure (fail closed).
     let realBase: string;
@@ -3536,7 +3979,7 @@ export class WorkBridge {
     } catch {
       return this.ack(client, msg.reqId, false, "路径不存在或无法解析");
     }
-    if (real !== realBase && !real.startsWith(realBase + sep)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
+    if (!isInsideDir(realBase, real)) return this.ack(client, msg.reqId, false, "路径越出会话工作目录");
     const offset = Number.isInteger(msg.offsetBytes) && msg.offsetBytes! >= 0 ? msg.offsetBytes! : 0;
     const length = Number.isInteger(msg.lengthBytes) && msg.lengthBytes! > 0 ? Math.min(msg.lengthBytes!, 512 * 1024) : 512 * 1024;
     try {
@@ -3552,6 +3995,7 @@ export class WorkBridge {
           offset,
           bytesRead,
           totalSize: st.size,
+          mtimeMs: st.mtimeMs,
           eof: offset + bytesRead >= st.size,
           dataBase64: data,
         });

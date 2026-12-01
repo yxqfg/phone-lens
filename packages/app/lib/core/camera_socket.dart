@@ -92,6 +92,16 @@ class CameraSocket {
   /// via [reportTorch].
   void Function(bool? on, String? reqId)? onTorchControl;
 
+  /// Host-side capture settings changed (PC panel or another phone) — mirror
+  /// the two independent checkboxes + folder into the phone sheet. Older
+  /// hosts never send it, so the callback simply stays uncalled.
+  void Function(
+    bool saveToComposer,
+    bool saveToFolder,
+    String saveDir,
+    String effectiveSaveDir,
+  )? onAppSettings;
+
   void _setState(LensLinkState s) {
     _state = s;
     _states.add(s);
@@ -181,6 +191,15 @@ class CameraSocket {
             onLensControl?.call(msg['lens'] as String?, msg['reqId'] as String?);
           } else if (msg['type'] == 'camera_torch') {
             onTorchControl?.call(msg['on'] as bool?, msg['reqId'] as String?);
+          } else if (msg['type'] == 'app_settings') {
+            final composer = msg['saveToComposer'];
+            final folder = msg['saveToFolder'];
+            onAppSettings?.call(
+              composer is bool ? composer : true,
+              folder is bool ? folder : false,
+              (msg['saveDir'] as String?) ?? '',
+              (msg['effectiveSaveDir'] as String?) ?? '',
+            );
           }
         },
         onDone: () {

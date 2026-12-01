@@ -333,7 +333,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // request carrying a non-loopback Origin header (a hostile web page that
   // dialed 127.0.0.1 directly; the Host shield cannot catch it) is refused
   // too. No Origin header (App/curl) is unaffected.
-  const loopbackSurface = path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json" || path === "/app-settings";
+  const loopbackSurface = path === "/" || path === "/view.html" || path === "/qr.json" || path === "/qr.png" || path === "/app-qr.json";
   if (loopbackSurface && (!loop || !isLoopbackOrigin(req))) {
     return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "preview surface is loopback-only");
   }
@@ -505,8 +505,10 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     //   folder   → additionally/only write the file to the user's folder
     // A failed folder write never loses the photo — it falls back to staging.
     const st = deps.appSettings.get();
-    const wantFolder = st.saveMode !== "composer";
-    const wantComposer = st.saveMode !== "folder";
+    const wantFolder = st.saveToFolder;
+    // 强制至少投递一项:两个都未选(退出兜底未及执行,如 App 被杀)时按
+    // 「注入本对话」处理,照片不会掉进没有任何入口的「仅接收」态。
+    const wantComposer = st.saveToComposer || (!st.saveToComposer && !st.saveToFolder);
     let savedDir: string | null = null;
     if (wantFolder) {
       const dir = deps.appSettings.effectiveSaveDir();
@@ -543,7 +545,11 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     // not injected straight into the model — the browser client fetches this
     // staging copy and drops it into the composer draft; the user types text
     // and hits send. So no agent.followup here.
-    if (wantComposer || !savedDir) {
+    // A folder-only save that FAILED still stages, so a write error never
+    // loses the photo; both flags off = received into the attachment store
+    // only (the user explicitly asked for neither destination).
+    const staged = wantComposer || (wantFolder && !savedDir);
+    if (staged) {
       const pendingPath = resolveUnder(deps.pendingDir, pendingFileName(admitted.ref.attachmentId));
       try {
         if (!pendingPath) throw new Error("resolved path escapes the pending directory");
@@ -556,10 +562,15 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       // (TTL sweep moved to the unconditional prune right after admit)
       hub.broadcastToViews({ type: "pending_image", attachmentId: admitted.ref.attachmentId, name });
       // no direct delivery; the client owns placing it in the composer
-    } else {
+    } else if (savedDir) {
       // folder-only save: bypass the composer; surface a local UI hint on the
       // view — never a chat message (the tool does not speak for the user).
       hub.broadcastToViews({ type: "upload_saved", name, dir: savedDir });
+    } else {
+      // Neither destination selected: the photo lives in the attachment store
+      // but is not staged and not written to a folder. Tell the view so the
+      // PC-side panel is not silently unresponsive.
+      hub.broadcastToViews({ type: "upload_received", name });
     }
 
     // Idempotency bookkeeping for queued-upload retries. uploadId serves only
@@ -567,6 +578,12 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     // (sha refs, probed dimensions, literal enums) and IS the 200 body — one
     // object for both, so they can never drift apart.
     {
+      let deliverReason: string;
+      if (savedDir && wantComposer) deliverReason = "saved-and-staged";
+      else if (savedDir) deliverReason = "saved-to-folder";
+      else if (wantComposer) deliverReason = "staged-in-composer";
+      else if (staged) deliverReason = "folder-failed-staged";
+      else deliverReason = "received-only";
       const replayBody = {
         ok: true,
         attachmentId: admitted.ref.attachmentId,
@@ -574,7 +591,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
         height: admitted.ref.height,
         bytes: admitted.ref.bytes,
         storage: admitted.storage,
-        deliverReason: savedDir ? (wantComposer ? "saved-and-staged" : "saved-to-folder") : "staged-in-composer",
+        deliverReason,
       };
       rememberReplay(ctx, replayDeviceId, uploadId, replayBody);
       return sendJson(res, 200, replayBody);
@@ -618,19 +635,29 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     return sendJson(res, 200, { targets: targets.list(), default: targets.resolve()?.sessionId ?? null }, cors);
   }
 
-  // Web UI settings: capture mode (composer / folder / both) + target folder.
-  // Loopback-only; the settings live on the host because the folder save runs here.
+  // Capture settings: two independent checkboxes (注入本对话 / 存至文件夹) +
+  // target folder. Loopback (Web UI) OR an authenticated paired phone may read
+  // and write them, so the phone can mirror and remote-control the PC panel.
   if (method === "GET" && path === "/app-settings") {
     const st = deps.appSettings.get();
-    return sendJson(res, 200, { saveMode: st.saveMode, saveDir: st.saveDir, effectiveSaveDir: deps.appSettings.effectiveSaveDir(), modelToolsEnabled: st.modelToolsEnabled, modelToolsConfirmFree: st.modelToolsConfirmFree, workBetaEnabled: st.workBetaEnabled }, cors);
+    return sendJson(res, 200, {
+      saveToComposer: st.saveToComposer,
+      saveToFolder: st.saveToFolder,
+      saveMode: deps.appSettings.legacySaveMode(),
+      saveDir: st.saveDir,
+      effectiveSaveDir: deps.appSettings.effectiveSaveDir(),
+      modelToolsEnabled: st.modelToolsEnabled,
+      modelToolsConfirmFree: st.modelToolsConfirmFree,
+      workBetaEnabled: st.workBetaEnabled,
+    }, cors);
   }
   // Save-folder picker backend: lists DIRECTORIES under a path for the web
-  // UI's browser-style folder dialog. The browser cannot learn absolute
-  // paths of its own (no system dialog in a web page), so the host walks
-  // the tree instead — loopback-only, directory names only, never files.
+  // UI's browser-style folder dialog AND for the phone's mirrored picker. The
+  // caller cannot learn absolute host paths on its own, so the host walks the
+  // tree instead — directory names only, never files. Cross-origin browser
+  // pages stay refused; the paired App sends no Origin.
   if (method === "GET" && path === "/fs/dirs") {
-    // R5-01: Origin gate rides every loopback-only gate here (see auth.isLoopbackOrigin)
-    if (!loop || !isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.LOOPBACK_ONLY, "folder browsing is loopback-only");
+    if (!isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.BAD_REQUEST, "cross-origin folder browsing refused");
     return sendJson(res, 200, await listDirs(url.searchParams.get("path") ?? ""), cors);
   }
   if (method === "POST" && path === "/app-settings") {
@@ -638,7 +665,17 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     if (!isLoopbackOrigin(req)) return sendError(res, 403, ERROR_CODES.BAD_REQUEST, "cross-origin settings change refused");
     const body = await readJsonBody(req, 4096);
     if (!body) return sendError(res, 400, ERROR_CODES.BAD_REQUEST, "invalid JSON body");
-    const patch: { saveMode?: SaveMode; saveDir?: string; modelToolsEnabled?: boolean; modelToolsConfirmFree?: boolean; workBetaEnabled?: boolean } = {};
+    const patch: {
+      saveToComposer?: boolean;
+      saveToFolder?: boolean;
+      saveMode?: SaveMode;
+      saveDir?: string;
+      modelToolsEnabled?: boolean;
+      modelToolsConfirmFree?: boolean;
+      workBetaEnabled?: boolean;
+    } = {};
+    if (typeof body.saveToComposer === "boolean") patch.saveToComposer = body.saveToComposer;
+    if (typeof body.saveToFolder === "boolean") patch.saveToFolder = body.saveToFolder;
     if (typeof body.saveMode === "string" && SAVE_MODES.includes(body.saveMode as SaveMode)) patch.saveMode = body.saveMode as SaveMode;
     if (typeof body.saveDir === "string") patch.saveDir = body.saveDir;
     if (typeof body.modelToolsEnabled === "boolean") patch.modelToolsEnabled = body.modelToolsEnabled;
@@ -648,8 +685,29 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     // the work bridge reacts to the switch synchronously: off = taps removed
     // and every /ws/work client closed (nothing keeps listening host-side)
     if (typeof patch.workBetaEnabled === "boolean") deps.workBridge.setEnabled(patch.workBetaEnabled);
-    log("info", `app settings updated: mode=${st.saveMode} dir=${st.saveDir ? JSON.stringify(st.saveDir) : "(default)"} modelTools=${st.modelToolsEnabled}/${st.modelToolsConfirmFree} workBeta=${st.workBetaEnabled}`);
-    return sendJson(res, 200, { saveMode: st.saveMode, saveDir: st.saveDir, effectiveSaveDir: deps.appSettings.effectiveSaveDir(), modelToolsEnabled: st.modelToolsEnabled, modelToolsConfirmFree: st.modelToolsConfirmFree, workBetaEnabled: st.workBetaEnabled }, cors);
+    // Mirror the change to every open view (Web UI panel) AND every live phone
+    // uplink, so both ends show the same two checkboxes immediately.
+    const broadcast = {
+      type: "app_settings" as const,
+      saveToComposer: st.saveToComposer,
+      saveToFolder: st.saveToFolder,
+      saveMode: deps.appSettings.legacySaveMode(),
+      saveDir: st.saveDir,
+      effectiveSaveDir: deps.appSettings.effectiveSaveDir(),
+    };
+    hub.broadcastToViews(broadcast);
+    hub.broadcastToDevices(broadcast);
+    log("info", `app settings updated: inject=${st.saveToComposer} folder=${st.saveToFolder} dir=${st.saveDir ? JSON.stringify(st.saveDir) : "(default)"} modelTools=${st.modelToolsEnabled}/${st.modelToolsConfirmFree} workBeta=${st.workBetaEnabled}`);
+    return sendJson(res, 200, {
+      saveToComposer: st.saveToComposer,
+      saveToFolder: st.saveToFolder,
+      saveMode: deps.appSettings.legacySaveMode(),
+      saveDir: st.saveDir,
+      effectiveSaveDir: deps.appSettings.effectiveSaveDir(),
+      modelToolsEnabled: st.modelToolsEnabled,
+      modelToolsConfirmFree: st.modelToolsConfirmFree,
+      workBetaEnabled: st.workBetaEnabled,
+    }, cors);
   }
 
   // Unbind a paired device (web UI settings "解绑" button). STRICTLY

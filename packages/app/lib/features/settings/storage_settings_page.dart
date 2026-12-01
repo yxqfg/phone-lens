@@ -95,7 +95,7 @@ class StorageStats {
   int get total => cacheBytes + downloadBytes + historyBytes + queueBytes + otherBytes;
 }
 
-/// 存储管理(设置 → 工作 (Beta) → 存储管理):分类列出 PhoneLens 写在
+/// 存储管理(设置 → 存储管理):分类列出 PhoneLens 写在
 /// 「用户数据」里的目录并支持清理。
 ///
 /// 工作缓存按电脑分目录(每台一份、旧 IP/旧电脑的目录不回收),工作下载

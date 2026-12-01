@@ -35,7 +35,7 @@ class CropScreen extends StatefulWidget {
   const CropScreen({
     super.key,
     required this.bytes,
-    this.defaultCropRatio = 0.5,
+    this.defaultCropRatio = 0.9,
     this.handleSize = 14,
     this.batch,
     this.batchNames,

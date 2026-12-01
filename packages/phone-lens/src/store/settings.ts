@@ -1,15 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-/** How an uploaded photo reaches the user (user-selected in the web UI settings). */
+/**
+ * Legacy tri-state projection of the two independent flags. Kept on the HTTP
+ * wire so an older cached Web UI page can still read something meaningful.
+ */
 export type SaveMode = "composer" | "folder" | "both";
 
 export const SAVE_MODES: readonly SaveMode[] = ["composer", "folder", "both"];
 
 export interface AppSettings {
-  /** composer = stage into the chat box draft; folder = save to saveDir; both = both. */
-  saveMode: SaveMode;
-  /** Absolute target folder for folder/both modes. Empty = built-in default. */
+  /** Stage the received photo into the chat composer draft (注入本对话). */
+  saveToComposer: boolean;
+  /** Write the received photo into saveDir (存至文件夹). Independent of composer. */
+  saveToFolder: boolean;
+  /** Absolute target folder for saveToFolder. Empty = built-in default (工作目录). */
   saveDir: string;
   /**
    * Master switch for the model-facing camera tools (phone_take_photo /
@@ -49,15 +54,26 @@ export class AppSettingsStore {
     /** Built-in default folder when saveDir is empty. */
     private readonly defaultSaveDir: string,
   ) {
-    this.data = { saveMode: "composer", saveDir: "", modelToolsEnabled: true, modelToolsConfirmFree: false, workBetaEnabled: false };
+    this.data = { saveToComposer: true, saveToFolder: false, saveDir: "", modelToolsEnabled: true, modelToolsConfirmFree: false, workBetaEnabled: false };
     this.load();
   }
 
   private load(): void {
     if (!existsSync(this.file)) return;
     try {
-      const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<AppSettings>;
-      if (SAVE_MODES.includes(raw.saveMode as SaveMode)) this.data.saveMode = raw.saveMode as SaveMode;
+      const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<AppSettings> & { saveMode?: unknown };
+      const hasComposer = typeof raw.saveToComposer === "boolean";
+      const hasFolder = typeof raw.saveToFolder === "boolean";
+      if (hasComposer) this.data.saveToComposer = raw.saveToComposer as boolean;
+      if (hasFolder) this.data.saveToFolder = raw.saveToFolder as boolean;
+      // Migration: settings written before the two independent checkboxes
+      // carried one tri-state saveMode. Map it once; the new booleans win
+      // whenever either of them is present.
+      if (!hasComposer && !hasFolder && SAVE_MODES.includes(raw.saveMode as SaveMode)) {
+        const mode = raw.saveMode as SaveMode;
+        this.data.saveToComposer = mode !== "folder";
+        this.data.saveToFolder = mode !== "composer";
+      }
       if (typeof raw.saveDir === "string") this.data.saveDir = raw.saveDir;
       if (typeof raw.modelToolsEnabled === "boolean") this.data.modelToolsEnabled = raw.modelToolsEnabled;
       if (typeof raw.modelToolsConfirmFree === "boolean") this.data.modelToolsConfirmFree = raw.modelToolsConfirmFree;
@@ -76,8 +92,23 @@ export class AppSettingsStore {
     return this.data.saveDir.trim() || this.defaultSaveDir;
   }
 
-  set(patch: Partial<AppSettings>): AppSettings {
-    if (patch.saveMode && SAVE_MODES.includes(patch.saveMode)) this.data.saveMode = patch.saveMode;
+  /** Tri-state projection for the legacy HTTP field (older Web UI pages). */
+  legacySaveMode(): SaveMode {
+    if (this.data.saveToComposer && this.data.saveToFolder) return "both";
+    if (this.data.saveToFolder) return "folder";
+    return "composer";
+  }
+
+  set(patch: Partial<AppSettings> & { saveMode?: SaveMode }): AppSettings {
+    if (typeof patch.saveToComposer === "boolean") this.data.saveToComposer = patch.saveToComposer;
+    if (typeof patch.saveToFolder === "boolean") this.data.saveToFolder = patch.saveToFolder;
+    // Legacy tri-state patch (an old cached Web UI page): only honoured when
+    // the caller sent no booleans of its own.
+    if (patch.saveMode && SAVE_MODES.includes(patch.saveMode) &&
+        typeof patch.saveToComposer !== "boolean" && typeof patch.saveToFolder !== "boolean") {
+      this.data.saveToComposer = patch.saveMode !== "folder";
+      this.data.saveToFolder = patch.saveMode !== "composer";
+    }
     if (typeof patch.saveDir === "string") {
       // strip wrapping quotes (right-click "copy path" often adds them)
       this.data.saveDir = patch.saveDir.replace(/^["']|["']$/g, "").trim();

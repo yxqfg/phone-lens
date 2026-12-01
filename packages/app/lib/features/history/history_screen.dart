@@ -31,6 +31,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
   // 工作下载清空5s警告状态
   int _clearDownloadsArm = -1; // -1 = 未激活, 5..1 = 倒计时警告中, 0 = 可确认清空
 
+  // 工作下载:分组折叠(默认全折叠) + 搜索(文件名/工作区名/文件夹名)
+  final Set<String> _expandedWorkspaces = <String>{};
+  final TextEditingController _downloadSearchCtrl = TextEditingController();
+  String _downloadQuery = '';
+
   @override
   void initState() {
     super.initState();
@@ -40,6 +45,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   @override
   void dispose() {
     globalWorkDownloadsVersion.removeListener(_onVersionChanged);
+    _downloadSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -561,12 +567,37 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 // delivery is staged pre-send and never reported per session
                 final savedToFolder = it['reason'] == 'saved-to-folder';
                 final stagedAndSaved = it['reason'] == 'saved-and-staged';
+                // 双勾选新增的两种回执:两项都未勾选 / 只存文件夹但落盘失败
+                final receivedOnly = it['reason'] == 'received-only';
+                final folderFailed = it['reason'] == 'folder-failed-staged';
                 final hasImage = (it['imagePath'] as String?) != null;
                 final key = LensStore.historyKey(it);
                 // 注意: at 字段是 ISO 8601 字符串(历史遗留格式), 必须用 tryParse;
                 // 用毫秒戳强转 int 会在 build 时抛 TypeError 导致整页灰屏
                 final at = DateTime.tryParse(it['at'] as String? ?? '');
                 final kb = ((it['bytes'] as num?) ?? 0) / 1024;
+                final pl = PLColors.of(context);
+                final String statusText;
+                final Color statusColor;
+                if (!ok) {
+                  statusText = '失败';
+                  statusColor = pl.danger;
+                } else if (savedToFolder) {
+                  statusText = '已存文件夹';
+                  statusColor = pl.accent;
+                } else if (stagedAndSaved) {
+                  statusText = '已发送+存档';
+                  statusColor = pl.success;
+                } else if (receivedOnly) {
+                  statusText = '仅接收';
+                  statusColor = pl.textTertiary;
+                } else if (folderFailed) {
+                  statusText = '已发送·存档失败';
+                  statusColor = pl.warning;
+                } else {
+                  statusText = '已发送';
+                  statusColor = pl.success;
+                }
                 return ListTile(
                   onLongPress: () => setState(() {
                     _selecting = true;
@@ -605,17 +636,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Text(
-                              !ok
-                                  ? '失败'
-                                  : savedToFolder
-                                      ? '已存文件夹'
-                                      : stagedAndSaved
-                                          ? '已发送+存档'
-                                          : '已发送',
-                              style: TextStyle(
-                                color: !ok ? PLColors.of(context).danger : (savedToFolder ? PLColors.of(context).accent : PLColors.of(context).success),
-                                fontSize: 12,
-                              ),
+                              statusText,
+                              style: TextStyle(color: statusColor, fontSize: 12),
                             ),
                             IconButton(
                               icon: const Icon(Icons.delete_outline, size: 20),
@@ -633,12 +655,56 @@ class _HistoryScreenState extends State<HistoryScreen> {
     );
   }
 
+  void _onDownloadSearchChanged(String v) {
+    setState(() => _downloadQuery = v.trim());
+  }
+
+  void _clearDownloadSearch() {
+    _downloadSearchCtrl.clear();
+    setState(() => _downloadQuery = '');
+  }
+
+  void _toggleWorkspace(String key) {
+    setState(() {
+      if (!_expandedWorkspaces.add(key)) _expandedWorkspaces.remove(key);
+    });
+  }
+
+  /// 文件名 / 工作区名 / 文件夹名(remotePath 的目录部分) / 完整相对路径,
+  /// 多关键词按空白拆分、AND、大小写不敏感。
+  List<WorkDownloadItem> _filterDownloads(List<WorkDownloadItem> items) {
+    final terms = _downloadQuery
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (terms.isEmpty) return items;
+    bool hit(String haystack) => terms.every((t) => haystack.contains(t));
+    return items.where((it) {
+      final remote = it.remotePath.replaceAll('\\', '/');
+      final folder = remote.contains('/') ? remote.substring(0, remote.lastIndexOf('/')) : '';
+      return hit(it.fileName.toLowerCase()) ||
+          hit(it.workspace.toLowerCase()) ||
+          hit(folder.toLowerCase()) ||
+          hit(remote.toLowerCase());
+    }).toList();
+  }
+
   Widget _buildWorkDownloadsScaffold() {
     final downloads = widget.store.workDownloads();
+    final searching = _downloadQuery.isNotEmpty;
 
-    // 按工作区分类
-    final groups = <String, List<WorkDownloadItem>>{};
+    // 各组总数:搜索态组头显示「命中 / 总数」
+    final totalByGroup = <String, int>{};
     for (final it in downloads) {
+      final key = it.workspace.isNotEmpty ? it.workspace : '默认工作区';
+      totalByGroup[key] = (totalByGroup[key] ?? 0) + 1;
+    }
+
+    // 先过滤再分组,组内/组间顺序沿用 workDownloads() 的「最新在前」
+    final filtered = _filterDownloads(downloads);
+    final groups = <String, List<WorkDownloadItem>>{};
+    for (final it in filtered) {
       final key = it.workspace.isNotEmpty ? it.workspace : '默认工作区';
       groups.putIfAbsent(key, () => []).add(it);
     }
@@ -676,52 +742,157 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 style: TextStyle(color: PLColors.of(context).textTertiary, height: 1.5),
               ),
             )
-          : ListView(
-              padding: const EdgeInsets.only(bottom: 24),
+          : Column(
               children: [
-                for (final entry in groups.entries) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-                    child: Row(
-                      children: [
-                        Icon(Icons.folder_outlined, size: 14, color: PLColors.of(context).textTertiary),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            entry.key,
-                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: PLColors.of(context).textTertiary),
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                _buildDownloadSearchBar(),
+                Expanded(
+                  child: filtered.isEmpty
+                      ? _buildDownloadNoMatch()
+                      : ListView(
+                          padding: const EdgeInsets.only(bottom: 24),
+                          children: [
+                            for (final entry in groups.entries) ...[
+                              _buildDownloadGroupHeader(
+                                entry.key,
+                                entry.value.length,
+                                totalByGroup[entry.key] ?? entry.value.length,
+                                expanded: searching || _expandedWorkspaces.contains(entry.key),
+                                searching: searching,
+                              ),
+                              // 默认全部折叠;搜索时穿透折叠自动展开
+                              if (searching || _expandedWorkspaces.contains(entry.key))
+                                for (final item in entry.value) _buildDownloadTile(item),
+                            ],
+                          ],
                         ),
-                        Text('${entry.value.length}', style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled)),
-                      ],
-                    ),
-                  ),
-                  for (final item in entry.value)
-                    ListTile(
-                      dense: true,
-                      leading: Icon(
-                        _isImageFile(item.fileName)
-                            ? Icons.image_outlined
-                            : Icons.insert_drive_file_outlined,
-                        size: 20,
-                        color: _isImageFile(item.fileName) ? PLColors.of(context).accent : PLColors.of(context).textTertiary,
-                      ),
-                      title: Text(item.fileName, style: const TextStyle(fontSize: 13, fontFamily: 'monospace')),
-                      subtitle: Text(
-                        '${_fmtSize(item.size)} · ${_fmtTime(item.downloadedAt)}',
-                        style: TextStyle(fontSize: 11, color: PLColors.of(context).textDisabled),
-                      ),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.delete_outline, size: 18),
-                        color: PLColors.of(context).textTertiary,
-                        onPressed: () => _deleteSingleDownload(item),
-                      ),
-                      onTap: () => _openDownloadedFileViewer(item),
-                    ),
-                ],
+                ),
               ],
             ),
+    );
+  }
+
+  Widget _buildDownloadSearchBar() {
+    final c = PLColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+      child: TextField(
+        controller: _downloadSearchCtrl,
+        onChanged: _onDownloadSearchChanged,
+        textInputAction: TextInputAction.search,
+        style: const TextStyle(fontSize: 13),
+        decoration: InputDecoration(
+          hintText: '搜索文件名 / 工作区 / 文件夹',
+          hintStyle: TextStyle(fontSize: 13, color: c.textTertiary),
+          prefixIcon: Icon(Icons.search, size: 19, color: c.textTertiary),
+          suffixIcon: _downloadQuery.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: '清除搜索',
+                  icon: Icon(Icons.close, size: 18, color: c.textTertiary),
+                  onPressed: _clearDownloadSearch,
+                ),
+          isDense: true,
+          filled: true,
+          fillColor: c.containerBg,
+          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: c.divider),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: c.divider),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: c.accent),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDownloadGroupHeader(
+    String key,
+    int count,
+    int total, {
+    required bool expanded,
+    required bool searching,
+  }) {
+    final c = PLColors.of(context);
+    return InkWell(
+      onTap: () => _toggleWorkspace(key),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 10, 16, 6),
+        child: Row(
+          children: [
+            AnimatedRotation(
+              turns: expanded ? 0.5 : 0,
+              duration: const Duration(milliseconds: 150),
+              child: Icon(Icons.keyboard_arrow_down, size: 20, color: c.textTertiary),
+            ),
+            const SizedBox(width: 2),
+            Icon(Icons.folder_outlined, size: 14, color: c.textTertiary),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                key,
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textTertiary),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Text(
+              searching ? '$count / $total' : '$count',
+              style: TextStyle(fontSize: 11, color: c.textDisabled),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDownloadTile(WorkDownloadItem item) {
+    final c = PLColors.of(context);
+    final isImage = _isImageFile(item.fileName);
+    return ListTile(
+      dense: true,
+      leading: Icon(
+        isImage ? Icons.image_outlined : Icons.insert_drive_file_outlined,
+        size: 20,
+        color: isImage ? c.accent : c.textTertiary,
+      ),
+      title: Text(item.fileName, style: const TextStyle(fontSize: 13, fontFamily: 'monospace')),
+      subtitle: Text(
+        '${_fmtSize(item.size)} · ${_fmtTime(item.downloadedAt)}',
+        style: TextStyle(fontSize: 11, color: c.textDisabled),
+      ),
+      trailing: IconButton(
+        icon: const Icon(Icons.delete_outline, size: 18),
+        color: c.textTertiary,
+        onPressed: () => _deleteSingleDownload(item),
+      ),
+      onTap: () => _openDownloadedFileViewer(item),
+    );
+  }
+
+  Widget _buildDownloadNoMatch() {
+    final c = PLColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.search_off, size: 38, color: c.textDisabled),
+            const SizedBox(height: 10),
+            Text('没有匹配的下载文件', style: TextStyle(fontSize: 14, color: c.textSecondary)),
+            const SizedBox(height: 4),
+            Text('试试文件名、文件夹名或工作区名', style: TextStyle(fontSize: 12, color: c.textTertiary)),
+            const SizedBox(height: 12),
+            TextButton(onPressed: _clearDownloadSearch, child: const Text('清空搜索')),
+          ],
+        ),
+      ),
     );
   }
 

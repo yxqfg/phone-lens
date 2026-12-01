@@ -11,6 +11,7 @@ import '../../ui/background_art.dart';
 import '../../ui/theme_tokens.dart';
 import 'about_screen.dart';
 import 'settings_subpages.dart';
+import 'storage_settings_page.dart';
 
 /// Settings hub: a few grouped entry points, with "检查更新" kept as a
 /// standalone top-level action. Each entry opens a subpage (see
@@ -118,13 +119,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onTap: () => _pushSub(CaptureSettingsPage(store: widget.store)),
           ),
           ListTile(
-            leading: const Icon(Icons.history),
-            title: const Text('发送历史'),
-            subtitle: Text(historyModeLabel(widget.store.historyMode)),
-            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
-            onTap: () => _pushSub(HistorySettingsPage(store: widget.store)),
-          ),
-          ListTile(
             leading: const Icon(Icons.dark_mode_outlined),
             title: const Text('显示'),
             subtitle: Text(themeModeLabel(widget.store.themeMode)),
@@ -166,6 +160,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             ),
             onTap: _manualCheckUpdate,
+          ),
+          // 存储管理提升为主设置一级入口(清理对象含缓存/下载/历史/队列,
+          // 不再只属于工作设置)。放在「关于和帮助」之上(2026-11-30 用户要求)。
+          ListTile(
+            leading: const Icon(Icons.storage_outlined),
+            title: const Text('存储管理'),
+            subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            onTap: () => _pushSub(StorageSettingsPage(
+              store: widget.store,
+              onChanged: widget.onChanged,
+            )),
           ),
           ListTile(
             leading: const Icon(Icons.info_outline),

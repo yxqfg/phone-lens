@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -40,6 +41,7 @@ class WorkItem {
     this.turn,
     this.toolPath,
     this.group,
+    this.asPrompt = false,
   });
 
   final String key;
@@ -103,6 +105,10 @@ class WorkItem {
   String? toolPath;
   /// turnGroup rows only: the turn's folded content.
   WorkTurnGroup? group;
+  /// user rows: sent with `asPrompt` (skill text, not a command) — retry must
+  /// carry the same flag or the host would route the resend through
+  /// commands.execute and fail with "未知命令".
+  final bool asPrompt;
 }
 
 /// File touched by a mutation tool call inside one turn (write/edit/
@@ -273,14 +279,32 @@ class WorkSendFile {
   final String name;
 }
 
-/// Slash-command descriptor for the composer popup.
+/// Slash-menu entry. Commands execute on the host; skills are plain prompt
+/// text (`/name` injected by dsh-tool-skill on the next turn) — the desktop's
+/// "/" menu merges both registries, which is why it lists so many more rows.
+enum WorkSlashKind { command, skill }
+
 class WorkCommandInfo {
-  WorkCommandInfo({required this.name, this.description, this.aliases = const [], this.attachments = false, this.hint});
+  WorkCommandInfo({
+    required this.name,
+    this.description,
+    this.aliases = const [],
+    this.attachments = false,
+    this.hint,
+    this.kind = WorkSlashKind.command,
+    this.modelInvocable = true,
+    this.whenToUse,
+  });
   final String name;
   final String? description;
   final List<String> aliases;
   final bool attachments;
   final String? hint;
+  final WorkSlashKind kind;
+  /// Skills only: false = user-only invocation (hidden from the model).
+  final bool modelInvocable;
+  final String? whenToUse;
+  bool get isSkill => kind == WorkSlashKind.skill;
 }
 
 /// @-mention candidate: a file/dir under the session cwd, or a session.
@@ -577,10 +601,44 @@ class WorkPermissionState {
 }
 
 class WorkFileEntry {
-  WorkFileEntry({required this.name, required this.type, this.size});
+  WorkFileEntry({required this.name, required this.type, this.size, this.mtimeMs});
   final String name;
   final String type; // file | directory | other
   final int? size;
+
+  /// host 1.2.2 起随 file_list 回的文件 mtime（ms）。旧 host 为 null。
+  final int? mtimeMs;
+}
+
+/// 递归搜索结果中的一行（host `file_search`）。[path] 是相对会话 cwd 的
+/// 正斜杠路径——下载索引与「一键下载/增量更新」都按它做键，不要用 name
+/// 拼（同名文件可能散在不同子目录）。
+class WorkFileSearchEntry {
+  WorkFileSearchEntry({
+    required this.path,
+    required this.name,
+    this.type = 'file',
+    this.size,
+    this.mtimeMs,
+  });
+  final String path;
+  final String name;
+
+  /// `file` | `directory`（1.2.2 起目录名也可搜；空 query 的批量扫描只回
+  /// 文件，绝不会让「下载全部」把目录当文件入队）。
+  final String type;
+  final int? size;
+  final int? mtimeMs;
+
+  bool get isDirectory => type == 'directory';
+}
+
+/// `file_search` 的整包结果：[truncated] 表示 host 因 limit/深度/节点上限
+/// 截断——批量操作必须把「只处理了一部分」如实告诉用户。
+class WorkFileSearchResult {
+  WorkFileSearchResult({required this.entries, required this.truncated});
+  final List<WorkFileSearchEntry> entries;
+  final bool truncated;
 }
 
 /// 1.2.1:会话统计快照(host `session_stats_req` ack data)。
@@ -732,6 +790,10 @@ class WorkStore {
     pendingRequests.addListener(_rederiveInformational);
   }
   static final instance = WorkStore._();
+
+  /// Test seam: path_provider is a pigeon channel and unavailable in unit
+  /// tests, so download tests point the destination root at a temp dir.
+  static Future<Directory> Function()? documentsDirForTest;
 
   /// 需求4改动3:只读镜像 = approvals 中 answerable==false 的条目,或
   /// 「没有对应真卡片」(id 不在 pendingRequests)的条目 —— 后者涵盖旧 host
@@ -1533,6 +1595,63 @@ class WorkStore {
       return res?['reason']?.toString() ?? '删除工作区超时，电脑端可能需要升级插件';
     }
     return null;
+  }
+
+  /// Rename one workspace-registry row (`work_rename_workspace`,
+  /// {workspaceId, title} — host types.ts / bridge handler / this sender stay
+  /// byte-identical). Title only: sessions are untouched. The phone applies the
+  /// new title optimistically so the header flips instantly; a failed ack
+  /// rolls back ONLY if the optimistic value is still in place (a concurrent
+  /// desktop rename / fresh session_list must not be clobbered). Returns null
+  /// on success, else the host's rejection reason.
+  Future<String?> renameWorkspace(String workspaceId, String title, {Duration timeout = const Duration(seconds: 15)}) async {
+    final id = workspaceId.trim();
+    final next = title.trim();
+    if (id.isEmpty || next.isEmpty) return '工作区名称不能为空';
+    WorkWorkspaceRow? target;
+    for (final w in workspaces.value) {
+      if (w.workspaceId == id) {
+        target = w;
+        break;
+      }
+    }
+    if (target == null) return '工作区不存在';
+    _replaceWorkspaceTitle(id, next);
+    final res = await _request({
+      'type': 'work_rename_workspace',
+      'workspaceId': id,
+      'title': next,
+    }, timeout: timeout, statusFrame: true);
+    if (res == null || res['ok'] != true) {
+      _restoreWorkspaceTitle(id, target.title, onlyIfCurrent: next);
+      return res?['reason']?.toString() ?? '重命名工作区超时，电脑端可能需要升级插件';
+    }
+    // The host echoes the title dsh actually stored (trimmed/possibly renamed).
+    final serverTitle = res['title']?.toString().trim() ?? '';
+    if (serverTitle.isNotEmpty) _replaceWorkspaceTitle(id, serverTitle);
+    return null;
+  }
+
+  void _replaceWorkspaceTitle(String workspaceId, String title) {
+    workspaces.value = [
+      for (final w in workspaces.value)
+        if (w.workspaceId == workspaceId)
+          WorkWorkspaceRow(workspaceId: w.workspaceId, path: w.path, title: title)
+        else
+          w,
+    ];
+  }
+
+  /// Rollback helper: restore [title] only while the row still carries the
+  /// optimistic [onlyIfCurrent] value (see [renameWorkspace]).
+  void _restoreWorkspaceTitle(String workspaceId, String? title, {required String onlyIfCurrent}) {
+    workspaces.value = [
+      for (final w in workspaces.value)
+        if (w.workspaceId == workspaceId && (w.title ?? '') == onlyIfCurrent)
+          WorkWorkspaceRow(workspaceId: w.workspaceId, path: w.path, title: title)
+        else
+          w,
+    ];
   }
 
   // ── interactive cards (approval / question) ────────────────────────────────
@@ -3395,6 +3514,101 @@ class WorkStore {
   final Set<String> _imageFetchInflight = {};
   final Map<String, Future<Uint8List?>> _imageFetchPending = {};
 
+  // ── Markdown 图片回源(模型回复正文里的本地图片)──────────────────────────
+  // 与附件图片完全不同的链路:模型图片只是 assistant 文本里的 Markdown 目标,
+  // 没有 attachmentId。App 通过既有的 `file_read`(按会话 cwd 做 realpath
+  // containment)把工作区文件读回来,不新增 host 路由。
+
+  /// 单张图上限;超过视为不可内联,占位显示。
+  static const int kMarkdownImageMaxBytes = 12 << 20; // 12MB
+
+  /// 已成功的像素(按会话隔离)。条数上限做粗 LRU:图片不会无限堆积。
+  final Map<String, Uint8List> _mdImageBytes = {};
+  final Set<String> _mdImageNegative = {};
+  final Map<String, Future<Uint8List?>> _mdImagePending = {};
+
+  void _mdImageRemember(String key, Uint8List bytes) {
+    _mdImageBytes[key] = bytes;
+    // FIFO 上限(不是严格 LRU):文档里同时可见的图片数量远小于 24,够用即可。
+    if (_mdImageBytes.length > 24) _mdImageBytes.remove(_mdImageBytes.keys.first);
+  }
+
+  /// 清掉一次失败/缓存,供占位卡片的"重试"按钮重新回源。
+  void retryMarkdownImage(String path) {
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    final key = '$sid\u0000${path.trim()}';
+    _mdImageNegative.remove(key);
+    _mdImageBytes.remove(key);
+  }
+
+  /// 读取模型回复中一张本地图片的像素。
+  ///
+  /// [path] 是 [resolveMarkdownImageTarget] 归一化后的本地路径(绝对/相对均可,
+  /// 相对路径由 host 按会话 cwd 解析)。返回 null = 无法获得(未连接、路径在
+  /// 工作目录外、不存在、非图片、过大),调用方渲染占位。
+  Future<Uint8List?> resolveMarkdownImageBytes(String path) async {
+    final sid = subscribedId.value;
+    final p = path.trim();
+    if (sid == null || p.isEmpty) return null;
+    final key = '$sid\u0000$p';
+    final cached = _mdImageBytes[key];
+    if (cached != null) return cached;
+    if (_mdImageNegative.contains(key)) return null;
+    final pending = _mdImagePending[key];
+    if (pending != null) return pending;
+    final task = _fetchMarkdownImageBytes(sid, p, key);
+    _mdImagePending[key] = task;
+    try {
+      return await task;
+    } finally {
+      _mdImagePending.remove(key);
+    }
+  }
+
+  Future<Uint8List?> _fetchMarkdownImageBytes(String sid, String path, String key) async {
+    if (!(_socket?.isConnected ?? false)) return null;
+    final out = BytesBuilder(copy: false);
+    var offset = 0;
+    try {
+      while (true) {
+        final res = await _request({
+          'type': 'file_read',
+          'sessionId': sid,
+          'path': path,
+          'offsetBytes': offset,
+          'lengthBytes': 256 * 1024,
+        }, timeout: const Duration(seconds: 30));
+        if (res == null) {
+          _mdImageNegative.add(key);
+          return null;
+        }
+        final b64 = res['dataBase64']?.toString() ?? '';
+        final chunk = b64.isEmpty ? Uint8List(0) : base64Decode(b64);
+        if (chunk.isNotEmpty) out.add(chunk);
+        if (out.length > kMarkdownImageMaxBytes) {
+          // Over budget: remember the failure so rebuilds do not re-stream it.
+          _mdImageNegative.add(key);
+          return null;
+        }
+        final bytesRead = (res['bytesRead'] as num?)?.toInt() ?? chunk.length;
+        offset += bytesRead;
+        if (res['eof'] == true || chunk.isEmpty || bytesRead == 0) break;
+      }
+      final bytes = out.takeBytes();
+      if (bytes.isEmpty) {
+        _mdImageNegative.add(key);
+        return null;
+      }
+      _mdImageRemember(key, bytes);
+      return bytes;
+    } catch (e) {
+      debugPrint('WorkStore: markdown image $path failed ($e)');
+      _mdImageNegative.add(key);
+      return null;
+    }
+  }
+
   String? _usageText(dynamic usage) {
     if (usage is! Map) return null;
     final parts = <String>[];
@@ -3429,18 +3643,22 @@ class WorkStore {
     String? requestId,
     List<WorkSendAttachment> images = const [],
     List<WorkSendFile> files = const [],
+    /// true = send as a normal prompt even with a leading "/" (skill picked
+    /// from the slash menu; the host must not route it to commands.execute).
+    bool asPrompt = false,
   }) async {
     final sid = subscribedId.value;
     if (sid == null || !(_socket?.isConnected ?? false)) return '未连接接收端';
     final rid = requestId ?? const Uuid().v4();
     final trimmed = text.trim();
-    final isCommand = trimmed.startsWith('/');
+    final isCommand = !asPrompt && trimmed.startsWith('/');
     final row = WorkItem(
       key: 'pending-$rid',
       kind: isCommand ? 'command' : 'user',
       text: text,
       sendState: 'sending',
       requestId: rid,
+      asPrompt: asPrompt,
       images: [for (final a in images) WorkImage(name: a.name, bytes: a.bytes)],
       files: [for (final f in files) WorkFileAttachment(name: f.name, bytes: f.bytes, size: f.bytes.length)],
     );
@@ -3456,6 +3674,7 @@ class WorkStore {
     // 等不到第一次 refold 而消失。_refold 尾段把未确认的乐观行并入 items。
     _refold();
     final frame = <String, dynamic>{'type': 'work_send', 'sessionId': sid, 'requestId': rid, 'text': text, 'mode': mode};
+    if (asPrompt) frame['asPrompt'] = true;
     if (images.isNotEmpty) {
       frame['images'] = [
         for (final a in images) {'mediaType': a.mediaType, 'data': base64Encode(a.bytes), 'name': a.name}
@@ -3509,6 +3728,7 @@ class WorkStore {
     row.sendState = 'sending';
     _publishItems();
     final frame = <String, dynamic>{'type': 'work_send', 'sessionId': sid, 'requestId': rid, 'text': row.text, 'mode': 'queue'};
+    if (row.asPrompt) frame['asPrompt'] = true;
     final retryImages = [for (final img in row.images) if (img.bytes != null) WorkSendAttachment(bytes: img.bytes!, name: img.name)];
     if (retryImages.isNotEmpty) {
       frame['images'] = [
@@ -3684,11 +3904,20 @@ class WorkStore {
 
   List<WorkCommandInfo>? _commandsCache;
   DateTime _commandsFetchedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  /// A `skillsError` means "could not tell right now" (blank/unprojected
+  /// session, transient host error) — it must NOT be cached as an
+  /// authoritative empty skill list, so the next `/` open refetches.
+  bool _skillsTransient = false;
 
-  /// Host command directory for the popup (60s cache; the host pushes
-  /// commands_changed to invalidate). Stale results beat none.
+  /// Host slash catalog for the popup: commands + user-invocable skills, merged
+  /// into one list (commands first, then skills, each by name). 60s cache; the
+  /// host pushes commands_changed to invalidate; a transient skills error
+  /// forces a refetch on the next open. Stale results beat none.
   Future<List<WorkCommandInfo>?> loadCommands({bool force = false}) async {
-    if (!force && _commandsCache != null && DateTime.now().difference(_commandsFetchedAt) < const Duration(seconds: 60)) {
+    if (!force &&
+        _commandsCache != null &&
+        !_skillsTransient &&
+        DateTime.now().difference(_commandsFetchedAt) < const Duration(seconds: 60)) {
       return _commandsCache;
     }
     final sid = subscribedId.value ?? '';
@@ -3696,7 +3925,7 @@ class WorkStore {
     if (data == null) return _commandsCache;
     final list = data['commands'];
     if (list is List) {
-      _commandsCache = list
+      final commands = list
           .whereType<Map>()
           .map((c) => WorkCommandInfo(
                 name: c['name']?.toString() ?? '',
@@ -3707,6 +3936,23 @@ class WorkStore {
               ))
           .where((c) => c.name.isNotEmpty)
           .toList();
+      final rawSkills = data['skills'];
+      final skills = (rawSkills is List ? rawSkills : const [])
+          .whereType<Map>()
+          .map((s) => WorkCommandInfo(
+                name: s['name']?.toString() ?? '',
+                description: s['description']?.toString(),
+                kind: WorkSlashKind.skill,
+                modelInvocable: s['modelInvocable'] != false,
+                whenToUse: s['whenToUse']?.toString(),
+              ))
+          .where((s) => s.name.isNotEmpty)
+          .toList();
+      // Old hosts omit `skills` entirely (never supported); a present
+      // skillsError means transient failure → do not pin the empty list.
+      final skillsError = data['skillsError']?.toString() ?? '';
+      _skillsTransient = rawSkills == null && skillsError.isNotEmpty;
+      _commandsCache = [...commands, ...skills];
       _commandsFetchedAt = DateTime.now();
     }
     return _commandsCache;
@@ -3784,8 +4030,46 @@ class WorkStore {
     if (data == null) return null;
     return ((data['entries'] as List? ?? []))
         .whereType<Map>()
-        .map((e) => WorkFileEntry(name: e['name']?.toString() ?? '', type: e['type']?.toString() ?? 'file', size: (e['size'] as num?)?.toInt()))
+        .map((e) => WorkFileEntry(
+              name: e['name']?.toString() ?? '',
+              type: e['type']?.toString() ?? 'file',
+              size: (e['size'] as num?)?.toInt(),
+              mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
+            ))
         .toList();
+  }
+
+  /// 递归搜索会话工作目录（host `file_search`，1.2.2）。
+  ///
+  /// [query] 为空 = 返回整棵目录树里的全部文件，供「一键下载全部 / 增量更新」
+  /// 批量比对；[limit] 上限由 host 再夹到 2000。旧 host 不认识该消息 → 永远
+  /// 不回 ack → 这里超时返回 null，调用方必须有「旧 host 不支持」的兜底文案
+  /// （不能把 null 当空目录）。
+  Future<WorkFileSearchResult?> searchFiles(
+    String query, {
+    String path = '.',
+    int limit = 200,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final sid = subscribedId.value;
+    if (sid == null) return null;
+    final data = await _request(
+      {'type': 'file_search', 'sessionId': sid, 'query': query, 'path': path, 'limit': limit},
+      timeout: timeout,
+    );
+    if (data == null) return null;
+    final entries = ((data['entries'] as List? ?? []))
+        .whereType<Map>()
+        .map((e) => WorkFileSearchEntry(
+              path: e['path']?.toString() ?? e['name']?.toString() ?? '',
+              name: e['name']?.toString() ?? '',
+              type: e['type']?.toString() ?? 'file',
+              size: (e['size'] as num?)?.toInt(),
+              mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
+            ))
+        .where((e) => e.path.isNotEmpty)
+        .toList();
+    return WorkFileSearchResult(entries: entries, truncated: data['truncated'] == true);
   }
 
   String currentWorkspaceName() {
@@ -3799,14 +4083,21 @@ class WorkStore {
     return sid.length > 8 ? sid.substring(0, 8) : sid;
   }
 
-  /// Basename of a cwd — used as the session-list group DISPLAY-name
-  /// fallback (registry title first) and by the devices sheet's "same
+  /// Basename of a cwd — used as the session-list group DISPLAY-name  /// fallback (registry title first) and by the devices sheet's "same
   /// project" tier. NOT the list's group key anymore: the key is
   /// [normPath] (contract A1), which matches the desktop's
   /// resolveWorkspaceId byte-for-byte.
   static String? cwdBaseName(String cwd) {
     final parts = cwd.replaceAll('\\', '/').split('/').where((p) => p.isNotEmpty).toList();
     return parts.isNotEmpty ? parts.last : null;
+  }
+
+  /// One display-name rule for a workspace row (registry title first, else the
+  /// cwd basename). Shared by [buildSessionGroups] and the rename dialog so
+  /// the "unchanged"/duplicate checks compare exactly what the header shows.
+  static String workspaceDisplayTitle(WorkWorkspaceRow w) {
+    final t = w.title?.trim() ?? '';
+    return t.isNotEmpty ? t : (cwdBaseName(w.path) ?? w.path);
   }
 
   /// Session-list group-key normalization (contract A1). BYTE-FOR-BYTE
@@ -3855,7 +4146,7 @@ class WorkStore {
     for (final ws in workspaces) {
       final key = normPath(ws.path);
       if (key.isEmpty) continue;
-      final title = (ws.title != null && ws.title!.isNotEmpty) ? ws.title! : (cwdBaseName(ws.path) ?? ws.path);
+      final title = workspaceDisplayTitle(ws);
       drafts[key] = _SessionGroupDraft(key: key, title: title, repPath: ws.path, registry: true);
     }
     for (final r in rows) {
@@ -3948,14 +4239,26 @@ class WorkStore {
   /// dropped; every segment gets the same illegal-char replacement as the
   /// workspace/file names. Old records (flat localPath) keep working — they
   /// store absolute paths, no migration.
-  Future<String?> downloadFile(String remotePath, {required String workspaceName, required LensStore store}) async {
+  /// [onProgress] 每读完一块回调一次（累计字节 + 远端总大小；总大小来自
+  /// host `file_read` ack 的 `totalSize`，首块前为 null）。1.2.2 的进度圈、
+  /// 全局下载管理器都靠它。回调只读，不应在回调里 await。
+  ///
+  /// [remoteMtimeMs] 由调用方从 file_list/file_search 带入，写进下载记录；
+  /// 不传时用 ack 里的 mtimeMs 兜底（旧 host 无此字段则记录为 null）。
+  Future<String?> downloadFile(
+    String remotePath, {
+    required String workspaceName,
+    required LensStore store,
+    void Function(int receivedBytes, int? totalBytes)? onProgress,
+    int? remoteMtimeMs,
+  }) async {
     final sid = subscribedId.value;
     if (sid == null) return null;
     IOSink? sink;
     File? targetFile;
-    bool recorded = false;
+    File? partFile;
     try {
-      final docsDir = await getApplicationDocumentsDirectory();
+      final docsDir = await (documentsDirForTest?.call() ?? getApplicationDocumentsDirectory());
       final safeWorkspace = workspaceName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
       final segments = remotePath.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty && s != '.' && s != '..').toList();
       final safeFileName = _sanitizeDownloadSegment(segments.isEmpty ? 'file' : segments.last);
@@ -3967,15 +4270,22 @@ class WorkStore {
         await dir.create(recursive: true);
       }
       targetFile = File('${dir.path}/$safeFileName');
-      if (targetFile.existsSync()) {
+      // 1.2.2: write to `<target>.part`, swap in only after the stream ends.
+      // The old code deleted the existing copy up front, so a failed refresh
+      // left the user with nothing. The .part name also makes a crash/close
+      // distinguishable from a complete download.
+      partFile = File('${targetFile.path}.part');
+      if (partFile.existsSync()) {
         try {
-          targetFile.deleteSync();
+          partFile.deleteSync();
         } catch (_) {}
       }
 
-      sink = targetFile.openWrite();
+      sink = partFile.openWrite();
       int offset = 0;
       int totalBytes = 0;
+      int? totalSize;
+      int? mtimeMs = remoteMtimeMs;
       bool done = false;
 
       while (!done) {
@@ -3999,6 +4309,11 @@ class WorkStore {
         }
         final bytesRead = (res['bytesRead'] as num?)?.toInt() ?? bytes.length;
         offset += bytesRead;
+        final ts = (res['totalSize'] as num?)?.toInt();
+        if (ts != null && ts >= 0) totalSize = ts;
+        final mt = (res['mtimeMs'] as num?)?.toInt();
+        if (mt != null) mtimeMs = mt;
+        onProgress?.call(totalBytes, totalSize);
 
         if (res['eof'] == true || bytes.isEmpty || bytesRead == 0) {
           done = true;
@@ -4008,6 +4323,17 @@ class WorkStore {
       await sink.close();
       sink = null;
 
+      // swap the finished .part in. Deleting the stale copy first keeps this
+      // portable (Windows rename refuses an existing target); the window is one
+      // syscall wide and the new bytes are already fully on disk.
+      if (targetFile.existsSync()) {
+        try {
+          targetFile.deleteSync();
+        } catch (_) {}
+      }
+      await partFile.rename(targetFile.path);
+      partFile = null;
+
       final item = WorkDownloadItem(
         id: const Uuid().v4(),
         workspace: workspaceName,
@@ -4016,24 +4342,25 @@ class WorkStore {
         fileName: safeFileName,
         size: totalBytes,
         downloadedAt: DateTime.now().millisecondsSinceEpoch,
+        remoteMtimeMs: mtimeMs,
       );
       await store.addWorkDownload(item);
-      recorded = true;
       return targetFile.path;
     } catch (_) {
       return null;
     } finally {
       // close an interrupted sink BEFORE deleting, or Windows may hold the
-      // file open; then remove the half-file — the download history only
-      // knows recorded files, so an unrecorded partial would be an orphan
-      // that even "清空全部" can never reach
+      // file open. Only the .part is ours to clean: if the swap already
+      // happened the target is a complete file even when recording failed,
+      // and deleting it would re-create the "refresh lost the old copy" bug
+      // this layout removed.
       try {
         await sink?.flush();
         await sink?.close();
       } catch (_) {}
-      if (!recorded && targetFile != null && targetFile.existsSync()) {
+      if (partFile != null && partFile.existsSync()) {
         try {
-          targetFile.deleteSync();
+          partFile.deleteSync();
         } catch (_) {}
       }
     }

@@ -23,6 +23,13 @@ void main() {
   HttpServer? wsServer;
   // 可配置的 host 应答(1.2.0 回归:残缺目录 / 冷会话降级 / ack 失败)
   var hostCommands = <String>['compact'];
+  // 技能目录:与 commands 同一条 ack(data.skills)。null = 旧 host(无该键);
+  // skillsError 非空 = host 暂时读不到(不能当权威空缓存)。
+  List<Map<String, dynamic>>? hostSkills = const [
+    {'kind': 'skill', 'name': 'code-review', 'description': '审查改动', 'modelInvocable': true},
+    {'kind': 'skill', 'name': 'english-phrase', 'description': '英语笔记本', 'modelInvocable': false},
+  ];
+  String? hostSkillsError;
   var mentionDegraded = false;
   var mentionFails = false;
 
@@ -51,6 +58,11 @@ void main() {
     work.sendSinkForTest = null;
     frames.clear();
     hostCommands = ['compact'];
+    hostSkills = const [
+      {'kind': 'skill', 'name': 'code-review', 'description': '审查改动', 'modelInvocable': true},
+      {'kind': 'skill', 'name': 'english-phrase', 'description': '英语笔记本', 'modelInvocable': false},
+    ];
+    hostSkillsError = null;
     mentionDegraded = false;
     mentionFails = false;
     work.detach();
@@ -70,6 +82,8 @@ void main() {
               for (final name in hostCommands)
                 {'name': name, 'description': '$name 说明', 'aliases': <String>[], 'attachments': false},
             ],
+            if (hostSkills != null) 'skills': hostSkills,
+            if (hostSkillsError != null) 'skillsError': hostSkillsError,
           },
         });
         break;
@@ -442,5 +456,92 @@ void main() {
     expect(sends(), isEmpty, reason: '命令 + 附件必须被拦下,不能把附件塞进命令消息');
     expect(find.textContaining('不能附带附件'), findsOneWidget);
     expect(find.text('a.txt'), findsOneWidget, reason: '被拦下时草稿必须保留');
+  });
+
+  testWidgets('⑯ 「+」圆心与输入框中线、发送按钮同轴(不再偏高)', (tester) async {
+    await pumpChat(tester);
+    final plus = tester.getCenter(plusButton());
+    final fieldCenter = tester.getCenter(field());
+    // 输入框上下 contentPadding 对称,TextField 中心即胶囊中线;修复前 + 偏上
+    // 5.75dp(48 触控盒贴底 + bottom:4),这里锁住二者 1dp 内的同轴关系。
+    expect((plus.dy - fieldCenter.dy).abs(), lessThan(1.0),
+        reason: '+ 圆心必须落在输入框垂直中线上');
+    final send = tester.getCenter(find.byIcon(Icons.arrow_upward));
+    expect((plus.dy - send.dy).abs(), lessThan(0.5),
+        reason: '+ 与发送按钮应完全同轴');
+  });
+
+  testWidgets('⑰ 「/」同时列出命令与技能,用户专属技能带「仅用户」', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('命令'), findsOneWidget);
+    // 面板 maxHeight=244,技能组在底部可能未滚入视口 → 关闭 offstage 过滤。
+    expect(find.text('技能', skipOffstage: false), findsOneWidget);
+    expect(find.text('/compact'), findsOneWidget);
+    expect(find.text('/code-review', skipOffstage: false), findsOneWidget);
+    expect(find.text('/english-phrase', skipOffstage: false), findsOneWidget);
+    expect(find.text('仅用户', skipOffstage: false), findsOneWidget, reason: 'modelInvocable:false 的技能必须有徽章');
+  });
+
+  testWidgets('⑱ 选技能只插入 /name 文本(不建 chip),发送带 asPrompt 且按普通消息落行', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '/code');
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('/code-review'));
+    await tester.pumpAndSettle();
+
+    expect(chips(), findsNothing, reason: '技能不产生命令 chip');
+    expect(fieldText(tester), '/code-review ', reason: '与桌面 onPick 一致:只插文本');
+
+    await tester.enterText(field(), '/code-review 看下改动');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    final sent = sends().last;
+    expect(sent['text'], '/code-review 看下改动');
+    expect(sent['asPrompt'], isTrue, reason: 'host 必须按 prompt 处理,不能走 commands.execute');
+    expect(
+      work.items.value.any((i) => i.text.contains('看下改动') && i.kind == 'command'),
+      isFalse,
+      reason: '技能是 prompt,乐观行不能是 command',
+    );
+  });
+
+  testWidgets('⑲ 旧 host(ack 无 skills 键)→ 只显示命令组,不报错', (tester) async {
+    hostSkills = null;
+    await pumpChat(tester);
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('命令'), findsOneWidget);
+    expect(find.text('技能'), findsNothing);
+    expect(find.text('无匹配'), findsNothing);
+    expect(find.text('/compact'), findsOneWidget);
+  });
+
+  testWidgets('⑳ skillsError 视为暂时失败:再次打开「/」必须重新请求,不缓存空技能', (tester) async {
+    hostSkills = null;
+    hostSkillsError = 'list-failed';
+    await pumpChat(tester);
+
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+    expect(frames.where((f) => f['type'] == 'commands_list').length, 1);
+
+    // 关面板再开(清空正文 → 面板隐藏)
+    await tester.enterText(field(), '');
+    await tester.pump();
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+    expect(frames.where((f) => f['type'] == 'commands_list').length, 2,
+        reason: '暂时失败不能被钉成权威空目录');
   });
 }

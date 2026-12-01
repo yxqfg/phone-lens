@@ -15,12 +15,14 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../core/api.dart';
 import '../../core/camera_socket.dart' show LensLinkState;
+import '../../core/download_manager.dart';
 import '../../core/file_pick.dart';
 import '../../core/global_link.dart';
 import '../../core/jpeg.dart' show fitJpegBytes;
 import '../../core/open_with.dart';
 import '../../core/upload_queue.dart' show UploadQueue;
 import '../../ui/theme_tokens.dart';
+import 'markdown_image.dart';
 import 'work_store.dart';
 
 /// Compute-arg wrapper: compress a picked/captured image into the work
@@ -203,6 +205,15 @@ Widget _workMarkdown(BuildContext context, String text) {
       text,
       useDollarSignsForLatex: true, // $...$/$$...$$ 默认关,模型最常用这套语法
       styleSheet: _workStyleSheet(Theme.of(context).brightness),
+      // 模型回复里的图片是 Markdown 目标:桌面 DSH 会先把本地路径改写成
+      // HTTP URL 再渲染,手机没有那一跳。默认 builder 会把 `C:\...` 交给
+      // NetworkImage → 灰色破图;这里接管:远程/data URL 直连,本地路径走
+      // WorkStore 的 file_read 回源(见 markdown_image.dart 的判定规则)。
+      imageBuilder: (ctx, url, width, height) => _MarkdownImage(
+        url: url,
+        width: width,
+        height: height,
+      ),
       inlineLatexBuilder: (details) => details.asWidgetSpan(
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
@@ -233,6 +244,11 @@ Widget workMarkdownForTest(String text, Brightness brightness) {
       text,
       useDollarSignsForLatex: true,
       styleSheet: _workStyleSheet(b),
+      imageBuilder: (ctx, url, width, height) => _MarkdownImage(
+        url: url,
+        width: width,
+        height: height,
+      ),
       inlineLatexBuilder: (details) => details.asWidgetSpan(
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
@@ -249,6 +265,162 @@ Widget workMarkdownForTest(String text, Brightness brightness) {
       ),
     ),
   );
+}
+
+/// 模型回复里的一张 Markdown 图片。
+///
+/// 桌面 DSH 在渲染前把本地目标改写成宿主 HTTP URL;手机端没有这一跳,默认
+/// `NetworkImage("C:\\...")` 必然失败(盘符被当成 scheme)并落到灰色破图。
+/// 这里按 [resolveMarkdownImageTarget] 的分类分流:
+/// - remote → Image.network(data: 之外的 URL 原样);
+/// - data   → Image.memory;
+/// - local  → WorkStore.file_read 回源(按会话 cwd 做 containment);
+/// - 其余   → 可重试占位(路径越界/不存在/非图片/过大都会走到这里)。
+class _MarkdownImage extends StatefulWidget {
+  const _MarkdownImage({required this.url, this.width, this.height});
+
+  final String url;
+  final double? width;
+  final double? height;
+
+  @override
+  State<_MarkdownImage> createState() => _MarkdownImageState();
+}
+
+class _MarkdownImageState extends State<_MarkdownImage> {
+  late MarkdownImageTarget _target;
+  Future<Uint8List?>? _future;
+
+  WorkStore get _store => WorkStore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = resolveMarkdownImageTarget(widget.url);
+    if (_target.kind == MarkdownImageKind.local) _startFetch();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MarkdownImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _target = resolveMarkdownImageTarget(widget.url);
+      _future = null;
+      if (_target.kind == MarkdownImageKind.local) _startFetch();
+    }
+  }
+
+  void _startFetch() {
+    _future = _store.resolveMarkdownImageBytes(_target.value);
+  }
+
+  void _retry() {
+    _store.retryMarkdownImage(_target.value);
+    setState(_startFetch);
+  }
+
+  double get _maxWidth => MediaQuery.sizeOf(context).width - 80;
+
+  Widget _image(Uint8List bytes) {
+    final constrained = ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: _maxWidth),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.memory(
+          bytes,
+          width: widget.width,
+          height: widget.height,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          // 4K 摘要图不该按原始像素解码进内存;1600 已足够手机阅读。
+          cacheWidth: widget.width == null ? 1600 : null,
+          errorBuilder: (_, __, ___) => _placeholder('图片格式不支持', retry: null),
+        ),
+      ),
+    );
+    return constrained;
+  }
+
+  Widget _placeholder(String message, {VoidCallback? retry, bool loading = false}) {
+    final w = widget.width ?? 220.0;
+    final h = widget.height ?? 140.0;
+    return Container(
+      width: w.clamp(0.0, _maxWidth),
+      height: h,
+      decoration: BoxDecoration(
+        color: PLColors.of(context).containerBg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      alignment: Alignment.center,
+      child: loading
+          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.image_not_supported_outlined,
+                    size: 22, color: PLColors.of(context).textDisabled),
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary),
+                  ),
+                ),
+                if (retry != null) ...[
+                  const SizedBox(height: 4),
+                  TextButton(
+                    onPressed: retry,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(0, 28),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text('重试', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ],
+            ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    switch (_target.kind) {
+      case MarkdownImageKind.invalid:
+        return _placeholder('无法识别的图片地址');
+      case MarkdownImageKind.remote:
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: _maxWidth),
+          child: Image.network(
+            _target.value,
+            width: widget.width,
+            height: widget.height,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => _placeholder('图片加载失败'),
+          ),
+        );
+      case MarkdownImageKind.data:
+        final bytes = Uri.tryParse(_target.value)?.data?.contentAsBytes();
+        if (bytes == null || bytes.isEmpty) return _placeholder('无法解析内联图片');
+        return _image(bytes);
+      case MarkdownImageKind.local:
+        return FutureBuilder<Uint8List?>(
+          future: _future,
+          builder: (ctx, snap) {
+            if (snap.connectionState != ConnectionState.done) {
+              return _placeholder('', loading: true);
+            }
+            final bytes = snap.data;
+            if (bytes == null || bytes.isEmpty) {
+              return _placeholder('图片不可用', retry: _retry);
+            }
+            return _image(bytes);
+          },
+        );
+    }
+  }
 }
 
 // ── R1-R4 视口交互·可测纯函数与共享常量(work_interaction_test 消费)────────────
@@ -1339,6 +1511,21 @@ class _SessionListState extends State<_SessionList> {
                     work.setGroupExpanded(g.key, !expanded);
                     setState(() {});
                   },
+                  // 桌面右键「重命名工作区」的手机等价动作:长按组头弹改名框
+                  // (2026-11-30 需求)。只有 registry 组有 workspaceId;未分组
+                  // 伪组与裸 cwd 组没有实体可改,给未分组一个明确提示。
+                  onLongPress: () {
+                    if (wsId == null) {
+                      if (g.key == WorkStore.ungroupedGroupKey) {
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                          content: Text('未分组不能重命名'),
+                          duration: Duration(seconds: 2),
+                        ));
+                      }
+                      return;
+                    }
+                    _renameGroup(wsId, g.title);
+                  },
                   child: Row(
                     children: [
                       Icon(Icons.folder_outlined, size: 13, color: PLColors.of(context).textTertiary),
@@ -1579,6 +1766,157 @@ class _SessionListState extends State<_SessionList> {
     } finally {
       if (mounted) setState(() => _deletingGroups.remove(key));
     }
+  }
+
+  /// Long-press parity with the desktop context menu "重命名工作区": title-only
+  /// rename of the registry row (sessions/folders untouched). The dialog owns
+  /// its own saving state and inline errors; this method only seeds it and
+  /// reports success.
+  Future<void> _renameGroup(String wsId, String displayTitle) async {
+    WorkWorkspaceRow? found;
+    for (final w in work.workspaces.value) {
+      if (w.workspaceId == wsId) {
+        found = w;
+        break;
+      }
+    }
+    final ws = found;
+    if (ws == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('工作区不存在'),
+        duration: Duration(seconds: 2),
+      ));
+      return;
+    }
+    final existingTitles = <String>{
+      for (final w in work.workspaces.value)
+        if (w.workspaceId != wsId) WorkStore.workspaceDisplayTitle(w),
+    };
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => _WorkspaceRenameDialog(
+        initialText: displayTitle,
+        unchangedText: WorkStore.workspaceDisplayTitle(ws),
+        existingTitles: existingTitles,
+        onSubmit: (title) => work.renameWorkspace(wsId, title),
+      ),
+    );
+    if (ok == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('工作区已重命名'),
+        duration: Duration(seconds: 2),
+      ));
+    }
+  }
+}
+
+/// 工作区改名对话框:打开即全选当前名;空名/未变/精确重名时禁用保存;
+/// host 拒绝时对话框不关闭,错误内联显示(与桌面 WorkspaceDialogs 同语义)。
+class _WorkspaceRenameDialog extends StatefulWidget {
+  const _WorkspaceRenameDialog({
+    required this.initialText,
+    required this.unchangedText,
+    required this.existingTitles,
+    required this.onSubmit,
+  });
+
+  final String initialText;
+  /// Display title currently rendered in the header (seed for the "unchanged"
+  /// check — matches what the user sees, not necessarily the raw registry row).
+  final String unchangedText;
+  /// Display titles of the OTHER workspaces (exact, case-sensitive — same
+  /// rule as dsh's workspace/name-conflict).
+  final Set<String> existingTitles;
+  /// Returns null on success, else the rejection text to show inline.
+  final Future<String?> Function(String title) onSubmit;
+
+  @override
+  State<_WorkspaceRenameDialog> createState() => _WorkspaceRenameDialogState();
+}
+
+class _WorkspaceRenameDialogState extends State<_WorkspaceRenameDialog> {
+  late final TextEditingController _ctl;
+  bool _saving = false;
+  String? _serverError;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctl = TextEditingController(text: widget.initialText);
+    _ctl.selection = TextSelection(baseOffset: 0, extentOffset: _ctl.text.length);
+  }
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  String get _trimmed => _ctl.text.trim();
+
+  String? get _validationError {
+    if (_trimmed.isEmpty) return '工作区名称不能为空';
+    if (_trimmed == widget.unchangedText) return null;
+    if (widget.existingTitles.contains(_trimmed)) return '已存在名为“$_trimmed”的工作区。';
+    return _serverError;
+  }
+
+  bool get _blocked {
+    if (_saving) return true;
+    if (_trimmed.isEmpty) return true;
+    if (_trimmed == widget.unchangedText) return true;
+    return widget.existingTitles.contains(_trimmed);
+  }
+
+  Future<void> _submit() async {
+    if (_blocked) return;
+    setState(() {
+      _saving = true;
+      _serverError = null;
+    });
+    final err = await widget.onSubmit(_trimmed);
+    if (!mounted) return;
+    if (err == null) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _saving = false;
+      _serverError = err;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final inlineError = _validationError;
+    return AlertDialog(
+      title: const Text('重命名工作区'),
+      content: TextField(
+        controller: _ctl,
+        autofocus: true,
+        maxLines: 1,
+        textInputAction: TextInputAction.done,
+        onChanged: (_) => setState(() => _serverError = null),
+        onSubmitted: (_) => _submit(),
+        decoration: InputDecoration(
+          hintText: '工作区名称',
+          errorText: inlineError,
+          errorMaxLines: 2,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _blocked ? null : _submit,
+          child: _saving
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Text('保存'),
+        ),
+      ],
+    );
   }
 }
 
@@ -3030,18 +3368,25 @@ class _ChatViewState extends State<_ChatView> {
     setState(() => _commandList = _mergeBuiltinCommands(list ?? _commandList ?? const <WorkCommandInfo>[]));
   }
 
-  /// host 列表优先;缺的内置命令补上,按名字排序(与 host 的合并规则一致)。
-  /// 六个一等公民命令必须永远可发现,哪怕对面是旧 host 或一次异常返回。
+  /// host 列表优先;缺的内置命令补上,按 (kind, name) 排序(命令组在前、
+  /// 技能组在后,与桌面两个 `/` source 的 order 0/2 一致)。
   static List<WorkCommandInfo> _mergeBuiltinCommands(List<WorkCommandInfo> host) {
     final out = List<WorkCommandInfo>.from(host);
-    final seen = {for (final c in host) c.name.toLowerCase()};
+    // 只对内建命令去重/补齐——技能不受影响。
+    final commandNames = {for (final c in host.where((c) => !c.isSkill)) c.name.toLowerCase()};
+    final skillNames = {for (final c in host.where((c) => c.isSkill)) c.name.toLowerCase()};
     for (final builtin in _builtinCommands) {
-      if (!seen.contains(builtin.name)) {
+      // 同名 skill 优先保留命令(host 侧同样命令优先),这里跳过重复技能。
+      if (!commandNames.contains(builtin.name)) {
         out.add(builtin);
-        seen.add(builtin.name);
+        commandNames.add(builtin.name);
       }
     }
-    out.sort((a, b) => a.name.compareTo(b.name));
+    out.removeWhere((c) => c.isSkill && skillNames.contains(c.name.toLowerCase()) && commandNames.contains(c.name.toLowerCase()));
+    out.sort((a, b) {
+      final byKind = (a.isSkill ? 1 : 0).compareTo(b.isSkill ? 1 : 0);
+      return byKind != 0 ? byKind : a.name.compareTo(b.name);
+    });
     return out;
   }
 
@@ -3105,7 +3450,15 @@ class _ChatViewState extends State<_ChatView> {
   }
 
   /// 命令选中 → 唯一命令 chip 插到最前(旧命令被替换);正文保留作为参数。
+  /// 技能选中 → 只把 `/name ` 插进正文(桌面 dsh-client-ui-skill 的 onPick
+  /// 语义):skill 是 prompt 文本,由 dsh-tool-skill 在下一回合注入,不立即执行。
   void _applyCommandPick(WorkCommandInfo cmd) {
+    if (cmd.isSkill) {
+      _replaceTrigger('/${cmd.name} ', trailingSpace: false);
+      _hideSuggest();
+      _focus.requestFocus();
+      return;
+    }
     _removeTriggerText();
     setState(() {
       _tokens.removeWhere((t) => t.kind == _ComposerTokenKind.command);
@@ -3346,7 +3699,16 @@ class _ChatViewState extends State<_ChatView> {
       if (body.isNotEmpty) body,
     ].join(' ');
     if (payload.isEmpty && !hasImages && !hasFiles) return;
-    final isCommand = _tokens.any((t) => t.kind == _ComposerTokenKind.command) || payload.startsWith('/');
+    // 技能 = 以 `/` 开头但目录里同名的条目 kind 是 skill:它必须按普通
+    // prompt 发送(host 侧 dsh-tool-skill 负责注入正文),不能走命令执行,
+    // 也不受「命令消息不能附带附件」限制。
+    final leadToken = payload.startsWith('/')
+        ? payload.substring(1).split(RegExp(r'\s+')).first
+        : '';
+    final isSkillPrompt = leadToken.isNotEmpty &&
+        (_commandList ?? const <WorkCommandInfo>[]).any((c) => c.isSkill && c.name == leadToken);
+    final isCommand = !isSkillPrompt &&
+        (_tokens.any((t) => t.kind == _ComposerTokenKind.command) || payload.startsWith('/'));
     if (isCommand && (hasImages || hasFiles)) {
       _toast('命令消息不能附带附件');
       return;
@@ -3373,7 +3735,7 @@ class _ChatViewState extends State<_ChatView> {
     setState(() {});
     // on failure the optimistic row keeps text+images+files and offers 重发 —
     // restoring the draft as well would duplicate it
-    final err = await widget.work.send(payload, images: images, files: files);
+    final err = await widget.work.send(payload, images: images, files: files, asPrompt: isSkillPrompt);
     if (err != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err), duration: const Duration(seconds: 2)));
     }
@@ -3414,10 +3776,34 @@ class _ChatViewState extends State<_ChatView> {
               icon: const Icon(Icons.tune),
               onPressed: () => showSessionEntrySheet(context, widget.work),
             ),
-            IconButton(
-              tooltip: '文件',
-              icon: const Icon(Icons.folder_open),
-              onPressed: () => showFileSheet(context, widget.work, widget.store),
+            // 1.2.2: 下载中在文件图标右下角挂一个小下载角标——下载任务活在
+            // app 级管理器里，弹卡关掉/切 tab 也继续，角标直到队列清空才消失。
+            ValueListenableBuilder<int>(
+              valueListenable: WorkDownloadManager.instance.version,
+              builder: (context, _, __) {
+                final active = WorkDownloadManager.instance.activeCount;
+                final c = PLColors.of(context);
+                return IconButton(
+                  tooltip: '文件',
+                  icon: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      const Icon(Icons.folder_open),
+                      if (active > 0)
+                        Positioned(
+                          right: -3,
+                          bottom: -3,
+                          child: Container(
+                            padding: const EdgeInsets.all(1.5),
+                            decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+                            child: const Icon(Icons.download_rounded, size: 10, color: Colors.white),
+                          ),
+                        ),
+                    ],
+                  ),
+                  onPressed: () => showFileSheet(context, widget.work, widget.store),
+                );
+              },
             ),
           ],
         ),
@@ -5741,14 +6127,18 @@ class _Composer extends StatelessWidget {
         builder: (context, streaming, _) {
           final busy = running || streaming.isNotEmpty;
           return Container(
-            padding: EdgeInsets.fromLTRB(10, 6, 10, 6 + MediaQuery.of(context).padding.bottom * 0),
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 // 1.2.0:「+」入口 = 添加文件 / 添加图片(图片再分相册/取景)。
                 // 图标常驻 + 号:草稿态由下方缩略图条表达,入口本身不承担状态。
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
+                // 固定 44×44 盒(与发送按钮同规格):IconButton 在手机端默认撑到
+                // 48×48 触控盒,贴底对齐时会比 44.5 高的输入框高出 1.75dp,再加
+                // 原先的 bottom:4 内边距,圆心整体比输入框中线高 5.75dp。
+                SizedBox(
+                  width: 44,
+                  height: 44,
                   child: IconButton(
                     icon: Icon(
                       Icons.add_circle_outline,
@@ -5759,7 +6149,7 @@ class _Composer extends StatelessWidget {
                     onPressed: onAttach,
                   ),
                 ),
-                const SizedBox(width: 2),
+                const SizedBox(width: 6),
                 Expanded(
                   // 1.2.1:输入框 = 一个圆角胶囊壳，只装纯文本正文。命令/引用
                   // chip 不在壳内（见 `_ComposerTokenBar`）——早先把 chip 排进
@@ -5968,43 +6358,78 @@ class _SuggestPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final children = <Widget>[];
     if (kind == _SuggestKind.command) {
-      children.add(_groupLabel('命令'));
       final q = query.toLowerCase();
-      final hits = (commands ?? const <WorkCommandInfo>[])
-          .where((c) => q.isEmpty
-              ? true
-              : c.name.toLowerCase().contains(q) ||
-                  c.aliases.any((a) => a.toLowerCase().contains(q)) ||
-                  (c.description?.toLowerCase().contains(q) ?? false))
+      final all = commands ?? const <WorkCommandInfo>[];
+      bool hit(WorkCommandInfo c) => q.isEmpty
+          ? true
+          : c.name.toLowerCase().contains(q) ||
+              c.aliases.any((a) => a.toLowerCase().contains(q)) ||
+              (c.description?.toLowerCase().contains(q) ?? false);
+      // 命令优先:同名 skill 不再单独列(Host 的裁决也是 command 优先)。
+      final commandNames = {for (final c in all.where((c) => !c.isSkill)) c.name.toLowerCase()};
+      final cmdHits = all.where((c) => !c.isSkill && hit(c)).toList();
+      final skillHits = all
+          .where((c) => c.isSkill && !commandNames.contains(c.name.toLowerCase()) && hit(c))
           .toList();
       if (commands == null && loading) {
-        children.add(_hint('正在获取命令列表…'));
-      } else if (hits.isEmpty) {
-        children.add(_hint('无匹配命令'));
+        children.add(_hint('正在获取命令与技能…'));
+      } else if (cmdHits.isEmpty && skillHits.isEmpty) {
+        children.add(_hint('无匹配'));
       } else {
-        for (final c in hits) {
-          final zh = c.aliases.where((a) => RegExp(r'[\u4e00-\u9fa5]').hasMatch(a)).toList();
-          children.add(ListTile(
-            dense: true,
-            visualDensity: VisualDensity.compact,
-            leading: Icon(Icons.terminal, size: 18, color: PLColors.of(context).warning),
-            title: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Flexible(child: Text('/${c.name}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontFamily: 'monospace'))),
-                if (zh.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                    decoration: BoxDecoration(color: PLColors.of(context).warning.withValues(alpha: 0.13), borderRadius: BorderRadius.circular(4)),
-                    child: Text('/${zh.first}', style: TextStyle(fontSize: 10, color: PLColors.of(context).gold)),
-                  ),
+        if (cmdHits.isNotEmpty) {
+          children.add(_groupLabel('命令'));
+          for (final c in cmdHits) {
+            final zh = c.aliases.where((a) => RegExp(r'[\u4e00-\u9fa5]').hasMatch(a)).toList();
+            children.add(ListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              leading: Icon(Icons.terminal, size: 18, color: PLColors.of(context).warning),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: Text('/${c.name}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontFamily: 'monospace'))),
+                  if (zh.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(color: PLColors.of(context).warning.withValues(alpha: 0.13), borderRadius: BorderRadius.circular(4)),
+                      child: Text('/${zh.first}', style: TextStyle(fontSize: 10, color: PLColors.of(context).gold)),
+                    ),
+                  ],
                 ],
-              ],
-            ),
-            subtitle: (c.description?.isNotEmpty ?? false) ? Text(c.description!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)) : null,
-            onTap: () => onCommand(c),
-          ));
+              ),
+              subtitle: (c.description?.isNotEmpty ?? false) ? Text(c.description!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary)) : null,
+              onTap: () => onCommand(c),
+            ));
+          }
+        }
+        if (skillHits.isNotEmpty) {
+          children.add(_groupLabel('技能'));
+          for (final c in skillHits) {
+            children.add(ListTile(
+              dense: true,
+              visualDensity: VisualDensity.compact,
+              leading: Icon(Icons.auto_awesome, size: 18, color: PLColors.of(context).accent),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(child: Text('/${c.name}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, fontFamily: 'monospace'))),
+                  if (!c.modelInvocable) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      decoration: BoxDecoration(color: PLColors.of(context).accent.withValues(alpha: 0.13), borderRadius: BorderRadius.circular(4)),
+                      child: Text('仅用户', style: TextStyle(fontSize: 10, color: PLColors.of(context).accent)),
+                    ),
+                  ],
+                ],
+              ),
+              subtitle: ((c.description?.isNotEmpty ?? false) || (c.whenToUse?.isNotEmpty ?? false))
+                  ? Text((c.description?.isNotEmpty ?? false) ? c.description! : c.whenToUse!, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary))
+                  : null,
+              onTap: () => onCommand(c),
+            ));
+          }
         }
       }
     } else {
@@ -7041,8 +7466,23 @@ class _FileSheetState extends State<_FileSheet> {
   String? _error;
   bool _loading = true;
 
-  final Set<String> _downloadingPaths = {};
   final Map<String, GlobalKey<_DownloadActionButtonState>> _btnKeys = {};
+
+  // 1.2.2 搜索：输入 debounce + 世代号（旧响应不得倒挂进新 query 的结果）。
+  // 搜索走 host `file_search`（递归、带忽略表），空 query 恢复目录列表。
+  final TextEditingController _searchCtrl = TextEditingController();
+  Timer? _searchDebounce;
+  String _searchQuery = '';
+  List<WorkFileSearchEntry>? _searchResults;
+  bool _searching = false;
+  bool _searchTruncated = false;
+  String? _searchError;
+  int _searchGen = 0;
+
+  /// 正在扫描工作目录（批量按钮的不定进度圈）。批次本身的「整体进度圈」
+  /// 不放在这里，而是读 [WorkDownloadManager.activeBatchMode]——弹卡关掉
+  /// 再打开时按钮仍能接着画进度（State 销毁不丢批次状态）。
+  bool _batchScanning = false;
 
   // 文件查看状态
   String? _viewingName;
@@ -7062,6 +7502,8 @@ class _FileSheetState extends State<_FileSheet> {
   void initState() {
     super.initState();
     globalWorkDownloadsVersion.addListener(_onDownloadsChanged);
+    // 下载任务活在 WorkDownloadManager 单例里：弹卡只订阅，关闭不取消。
+    WorkDownloadManager.instance.version.addListener(_onDownloadsChanged);
     // 目录切换不停 Timer（靠 _silentRefresh 的 cwd 守卫丢错目录响应）；
     // viewer 打开期间继续轮询（viewer 只消费 _viewing* 状态，与 _entries
     // 无渲染冲突）；后台 tick 失败天然静默（listFiles null → 保留旧列表）。
@@ -7071,14 +7513,37 @@ class _FileSheetState extends State<_FileSheet> {
 
   @override
   void dispose() {
-    // bottom sheet 关闭 unmount 是唯一销毁路径
+    // bottom sheet 关闭 unmount 是唯一销毁路径。这里只解绑 UI 订阅——
+    // 下载任务在 app 级管理器里继续跑，绝不在 dispose 里取消。
     _pollTimer?.cancel();
+    _searchDebounce?.cancel();
+    _searchCtrl.dispose();
     globalWorkDownloadsVersion.removeListener(_onDownloadsChanged);
+    WorkDownloadManager.instance.version.removeListener(_onDownloadsChanged);
     super.dispose();
   }
 
   void _onDownloadsChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// 批量动作占着队列（扫描中或该批任务未跑完）——按钮禁用，避免叠加扫描。
+  bool get _batchRunning => _batchScanning || WorkDownloadManager.instance.activeBatchMode != null;
+
+  /// 批量按钮图标：扫描中 → 不定圈；批次下载中 → 整体进度圈；否则原图标。
+  Widget _batchButtonIcon() {
+    if (_batchScanning) {
+      return const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    final mgr = WorkDownloadManager.instance;
+    if (mgr.activeBatchMode != null) {
+      return SizedBox(
+        width: 18,
+        height: 18,
+        child: CircularProgressIndicator(strokeWidth: 2, value: mgr.batchProgress),
+      );
+    }
+    return const Icon(Icons.cloud_download_outlined, size: 18);
   }
 
   String get _cwd => _stack.last;
@@ -7123,6 +7588,7 @@ class _FileSheetState extends State<_FileSheet> {
   ///   Timer，靠这里兜住竞态窗口）；
   /// · entries==null 静默失败——断线/未订阅保留旧列表，不清 _error。
   Future<void> _silentRefresh() async {
+    if (_searchQuery.isNotEmpty) return; // 搜索态不刷目录：结果视图不消费 _entries
     if (_silentPolling) return;
     _silentPolling = true;
     final gen = _pollGen;
@@ -7141,25 +7607,186 @@ class _FileSheetState extends State<_FileSheet> {
     }
   }
 
-  Future<void> _startDownload(String remotePath, String fileName) async {
-    if (_downloadingPaths.contains(remotePath)) return;
-    setState(() {
-      _downloadingPaths.add(remotePath);
-    });
-    final localPath = await widget.work.downloadFile(
-      remotePath,
-      workspaceName: _wsName,
+  /// 单个文件下载：只入队，不在弹卡 State 里跑。状态由 app 级
+  /// [WorkDownloadManager] 持有——关弹卡不取消，重开继续看进度，同一文件
+  /// 不会并发下第二次。
+  Future<void> _startDownload(String remotePath, {int? size, int? mtimeMs}) async {
+    final mgr = WorkDownloadManager.instance;
+    if (mgr.isActive(_wsName, remotePath)) return;
+    final ok = await mgr.enqueue(
+      work: widget.work,
       store: widget.store,
+      workspace: _wsName,
+      remotePath: remotePath,
+      totalBytes: size,
+      remoteMtimeMs: mtimeMs,
+    );
+    if (!mounted || ok) return;
+    final err = mgr.taskFor(_wsName, remotePath)?.error;
+    final detail = (err == null || err.isEmpty) ? '' : '：$err';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('文件下载失败$detail，请检查连接'), duration: const Duration(seconds: 2)),
+    );
+  }
+
+  // ── 1.2.2 搜索 ────────────────────────────────────────────────────────────
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    final q = value.trim();
+    if (q.isEmpty) {
+      ++_searchGen; // 作废在飞搜索
+      setState(() {
+        _searchQuery = '';
+        _searchResults = null;
+        _searchTruncated = false;
+        _searchError = null;
+        _searching = false;
+      });
+      // 搜索期间静默轮询被跳过；退出搜索立即补一次，别让列表停在旧快照。
+      _silentRefresh();
+      return;
+    }
+    setState(() {
+      _searchQuery = q;
+      _searching = true;
+      _searchError = null;
+    });
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () => _runSearch(q));
+  }
+
+  Future<void> _runSearch(String q) async {
+    final gen = ++_searchGen;
+    final res = await widget.work.searchFiles(q);
+    if (!mounted || gen != _searchGen) return;
+    setState(() {
+      _searching = false;
+      if (res == null) {
+        _searchResults = const [];
+        _searchTruncated = false;
+        _searchError = '搜索失败：连接中断，或电脑端 dsh 尚未重启到最新版本';
+      } else {
+        _searchResults = res.entries;
+        _searchTruncated = res.truncated;
+        _searchError = null;
+      }
+    });
+  }
+
+  void _clearSearch() {
+    _searchCtrl.clear();
+    _onSearchChanged('');
+  }
+
+  /// 搜索结果里点文件夹：补全路径栈（'.' → 'a' → 'a/b' …）后退出搜索并加载。
+  void _enterSearchDirectory(String path) {
+    final parts = path.split('/').where((p) => p.isNotEmpty).toList();
+    if (parts.isEmpty) return;
+    final stack = <String>['.'];
+    var cur = '';
+    for (final p in parts) {
+      cur = cur.isEmpty ? p : '$cur/$p';
+      stack.add(cur);
+    }
+    ++_searchGen; // 作废在飞搜索
+    _searchDebounce?.cancel();
+    _searchCtrl.clear();
+    setState(() {
+      _stack
+        ..clear()
+        ..addAll(stack);
+      _searchQuery = '';
+      _searchResults = null;
+      _searchTruncated = false;
+      _searchError = null;
+      _searching = false;
+    });
+    _load();
+  }
+
+  // ── 1.2.2 一键下载 / 更新（已合并）────────────────────────────────────────
+
+  /// 扫描整棵工作目录，把「未下载 + 已过期」的文件批量入队。
+  ///
+  /// 全量下载与增量更新已合并成一个动作：全量本来就跳过「已是最新」的文件，
+  /// 增量只是它的子集；确认框里分别报出「更新 N 个 / 新增 M 个」让用户看清
+  /// 比例。仍是显式用户动作；并发数由下载管理器按网速自适应。
+  Future<void> _batchDownload() async {
+    if (_batchRunning) return;
+    setState(() => _batchScanning = true);
+    final res = await widget.work.searchFiles('', limit: 2000, timeout: const Duration(seconds: 30));
+    if (!mounted) return;
+    if (res == null) {
+      setState(() => _batchScanning = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('无法扫描工作目录：连接中断，或电脑端 dsh 尚未重启到最新版本'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+    final files = <WorkDownloadRequest>[];
+    var knownBytes = 0;
+    var updateCount = 0;
+    for (final e in res.entries) {
+      if (e.isDirectory) continue; // 批量只处理文件（空 query 本就不回目录）
+      final downloaded = widget.store.isWorkFileDownloaded(_wsName, e.path);
+      final stale = downloaded && widget.store.isWorkFileStale(_wsName, e.path, e.size, remoteMtimeMs: e.mtimeMs);
+      if (!downloaded || stale) {
+        files.add(WorkDownloadRequest(remotePath: e.path, size: e.size, mtimeMs: e.mtimeMs));
+        knownBytes += e.size ?? 0;
+        if (stale) updateCount++;
+      }
+    }
+    final total = res.entries.length;
+    final truncated = res.truncated;
+    setState(() => _batchScanning = false);
+    if (files.isEmpty) {
+      final suffix = truncated ? '（目录过大，仅扫描到一部分）' : '';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('工作目录文件均已是最新$suffix'),
+        duration: const Duration(seconds: 2),
+      ));
+      return;
+    }
+    // 入队前先亮清单：文件数 + 更新/新增拆分 + 预计体积 + 跳过数。
+    final skipped = total - files.length;
+    final newCount = files.length - updateCount;
+    final approx = knownBytes > 0 ? _fmtSize(knownBytes) : '大小未知';
+    final parts = <String>[
+      if (updateCount > 0) '更新 $updateCount 个',
+      if (newCount > 0) '新增 $newCount 个',
+    ];
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('下载 / 更新文件'),
+        content: Text(
+          '工作目录共 $total 个文件：\n'
+          '将处理 ${files.length} 个（${parts.join('、')}），约 $approx；'
+          '跳过 $skipped 个已是最新。'
+          '${truncated ? '\n\n目录过大，本次仅扫描到一部分文件。' : ''}',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('开始')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final added = WorkDownloadManager.instance.enqueueMany(
+      work: widget.work,
+      store: widget.store,
+      workspace: _wsName,
+      files: files,
+      batchMode: 'download',
     );
     if (!mounted) return;
-    setState(() {
-      _downloadingPaths.remove(remotePath);
-    });
-    if (localPath == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('文件下载失败，请检查连接'), duration: Duration(seconds: 2)),
-      );
-    }
+    final suffix = truncated ? '（目录过大，仅处理了扫描到的文件）' : '';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已加入 $added 个文件下载$suffix'), duration: const Duration(seconds: 2)),
+    );
   }
 
   Future<void> _openLocalFile(String name, String localPath) async {
@@ -7235,12 +7862,49 @@ class _FileSheetState extends State<_FileSheet> {
                     ),
                   if (_viewingName == null)
                     IconButton(icon: const Icon(Icons.refresh, size: 18), onPressed: _load),
+                  if (_viewingName == null && _searchQuery.isEmpty) ...[
+                    // 1.2.2 批量动作：显式按钮触发（不自动下载）。扫描范围是
+                    // 整个工作目录（递归），并发由下载管理器自适应。搜索态不
+                    // 显示——避免把「筛选结果」误当成批量范围。
+                    // 全量下载与增量更新已合并：全量本身就跳过「已是最新」的
+                    // 文件，增量只是它的子集，确认框里会拆分「更新/新增」。
+                    IconButton(
+                      tooltip: '下载 / 更新全部文件',
+                      icon: _batchButtonIcon(),
+                      onPressed: _batchRunning ? null : _batchDownload,
+                    ),
+                  ],
                 ],
               ),
             ),
+            if (_viewingName == null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: _onSearchChanged,
+                  style: const TextStyle(fontSize: 13),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: '搜索文件或文件夹',
+                    hintStyle: TextStyle(fontSize: 13, color: PLColors.of(context).textTertiary),
+                    prefixIcon: const Icon(Icons.search, size: 18),
+                    suffixIcon: _searchQuery.isEmpty
+                        ? null
+                        : IconButton(icon: const Icon(Icons.clear, size: 16), onPressed: _clearSearch),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide(color: PLColors.of(context).divider),
+                    ),
+                  ),
+                ),
+              ),
             const Divider(height: 1),
             Expanded(
-              child: _viewingName != null ? _buildFileViewer() : _buildFileList(),
+              child: _viewingName != null
+                  ? _buildFileViewer()
+                  : (_searchQuery.isNotEmpty ? _buildSearchResults() : _buildFileList()),
             ),
           ],
         ),
@@ -7269,8 +7933,14 @@ class _FileSheetState extends State<_FileSheet> {
         // sync-B 过期判定：双侧 size 已知且不等（isStale ⇒ isDownloaded）。
         // 刷新闭环走既有双通道——轮询 setState 回填 _entries（_silentRefresh）
         // 与 addWorkDownload bump globalWorkDownloadsVersion → _onDownloadsChanged
-        final isStale = isDownloaded && widget.store.isWorkFileStale(_wsName, remotePath, e.size);
-        final isDownloading = _downloadingPaths.contains(remotePath);
+        final isStale = isDownloaded && widget.store.isWorkFileStale(_wsName, remotePath, e.size, remoteMtimeMs: e.mtimeMs);
+        // 下载态来自 app 级管理器：关闭弹卡再打开，进度仍在；同一文件的重入
+        // 由 manager 按 (workspace, path) 去重。
+        final task = WorkDownloadManager.instance.taskFor(_wsName, remotePath);
+        final isDownloading = task?.active == true;
+        // 排队 ≠ 在传：并发窗口只有 1-4，批量入队后大部分文件先排队。排队行
+        // 显示时钟图标 + 「排队中」，避免不定进度圈被误读成按钮消失/卡死。
+        final isQueued = task?.status == WorkDownloadStatus.queued;
         final btnKey = _btnKeys.putIfAbsent(remotePath, () => GlobalKey<_DownloadActionButtonState>());
 
         return Builder(builder: (context) {
@@ -7294,7 +7964,11 @@ class _FileSheetState extends State<_FileSheet> {
           subtitle: e.size != null
               ? Text(
                   // isStale ⇒ e.size != null 恒成立（isWorkFileStale 双侧已知语义）
-                  isStale ? '${_fmtSize(e.size!)} · 已过期' : _fmtSize(e.size!),
+                  isStale
+                      ? '${_fmtSize(e.size!)} · 已过期'
+                      : isQueued
+                          ? '${_fmtSize(e.size!)} · 排队中'
+                          : _fmtSize(e.size!),
                   style: TextStyle(fontSize: 11, color: isStale ? c.warning : c.textDisabled),
                 )
               : null,
@@ -7304,8 +7978,10 @@ class _FileSheetState extends State<_FileSheet> {
                   key: btnKey,
                   isDownloaded: isDownloaded,
                   isDownloading: isDownloading,
+                  isQueued: isQueued,
                   isStale: isStale,
-                  onDownload: () => _startDownload(remotePath, e.name),
+                  progress: isDownloading ? task!.progress : null,
+                  onDownload: () => _startDownload(remotePath, size: e.size, mtimeMs: e.mtimeMs),
                 ),
           onTap: () {
             if (isDir) {
@@ -7330,6 +8006,134 @@ class _FileSheetState extends State<_FileSheet> {
           );
         });
       },
+    );
+  }
+
+  /// 搜索结果列表（host `file_search`）：行展示相对路径，下载/打开语义与
+  /// 目录列表完全一致（复用同一个按钮与下载管理器）。
+  Widget _buildSearchResults() {
+    if (_searching) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 12),
+            Text('搜索中…', style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary)),
+          ],
+        ),
+      );
+    }
+    if (_searchError != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            _searchError!,
+            textAlign: TextAlign.center,
+            style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13),
+          ),
+        ),
+      );
+    }
+    final rows = _searchResults ?? const <WorkFileSearchEntry>[];
+    if (rows.isEmpty) {
+      return Center(child: Text('没有匹配的文件', style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 13)));
+    }
+    return Column(
+      children: [
+        if (_searchTruncated)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                '结果较多，仅显示前 ${rows.length} 个匹配',
+                style: TextStyle(fontSize: 11, color: PLColors.of(context).textTertiary),
+              ),
+            ),
+          ),
+        Expanded(
+          child: ListView.builder(
+            itemCount: rows.length,
+            itemBuilder: (context, i) {
+              final e = rows[i];
+              if (e.isDirectory) {
+                // 文件夹名也能搜到；点行直接下钻（合成完整路径栈，返回上级
+                // 仍按层级回退）。
+                return Builder(builder: (context) {
+                  final c = PLColors.of(context);
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(Icons.folder, size: 18, color: c.textTertiary),
+                    title: Text(
+                      e.name,
+                      style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      e.path,
+                      style: TextStyle(fontSize: 11, color: c.textDisabled),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Icon(Icons.chevron_right, size: 16, color: c.textDisabled),
+                    onTap: () => _enterSearchDirectory(e.path),
+                  );
+                });
+              }
+              final isDownloaded = widget.store.isWorkFileDownloaded(_wsName, e.path);
+              final isStale = isDownloaded && widget.store.isWorkFileStale(_wsName, e.path, e.size, remoteMtimeMs: e.mtimeMs);
+              final task = WorkDownloadManager.instance.taskFor(_wsName, e.path);
+              final isDownloading = task?.active == true;
+              final isQueued = task?.status == WorkDownloadStatus.queued;
+              final btnKey = _btnKeys.putIfAbsent(e.path, () => GlobalKey<_DownloadActionButtonState>());
+              return Builder(builder: (context) {
+                final c = PLColors.of(context);
+                return ListTile(
+                  dense: true,
+                  leading: Icon(
+                    _isImageFile(e.name) ? Icons.image_outlined : Icons.insert_drive_file_outlined,
+                    size: 18,
+                    color: _isImageFile(e.name) ? c.accent : c.textTertiary,
+                  ),
+                  title: Text(
+                    e.name,
+                    style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    e.path,
+                    style: TextStyle(fontSize: 11, color: c.textDisabled),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: _DownloadActionButton(
+                    key: btnKey,
+                    isDownloaded: isDownloaded,
+                    isDownloading: isDownloading,
+                    isQueued: isQueued,
+                    isStale: isStale,
+                    progress: isDownloading ? task!.progress : null,
+                    onDownload: () => _startDownload(e.path, size: e.size, mtimeMs: e.mtimeMs),
+                  ),
+                  onTap: () {
+                    if (isDownloaded && !isStale) {
+                      final localPath = widget.store.getDownloadedLocalPath(_wsName, e.path);
+                      if (localPath != null) {
+                        _openLocalFile(e.name, localPath);
+                        return;
+                      }
+                    }
+                    // 未下载 / 已过期：点整行直接入队（搜索场景下比找小按钮顺手）
+                    if (!isDownloading) {
+                      _startDownload(e.path, size: e.size, mtimeMs: e.mtimeMs);
+                    }
+                  },
+                );
+              });
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -7455,6 +8259,13 @@ class _DownloadActionButton extends StatefulWidget {
   /// isDownloaded，渲染优先级 isDownloading > isStale > isDownloaded。
   /// 重下入口只有本按钮（显式动作红线：无任何自动调用路径）。
   final bool isStale;
+
+  /// 下载进度 0..1（来自全局下载管理器）；null = 总大小未知，画不定进度圈。
+  final double? progress;
+
+  /// 已入队但还没占到并发窗口。排队没有字节进度，画进度圈会被当成"按钮
+  /// 消失/卡死"——这里画时钟图标，和真正在传的进度圈区分开。
+  final bool isQueued;
   final VoidCallback onDownload;
 
   const _DownloadActionButton({
@@ -7463,6 +8274,8 @@ class _DownloadActionButton extends StatefulWidget {
     required this.isDownloading,
     required this.isStale,
     required this.onDownload,
+    this.progress,
+    this.isQueued = false,
   });
 
   @override
@@ -7505,12 +8318,23 @@ class _DownloadActionButtonState extends State<_DownloadActionButton> {
   Widget build(BuildContext context) {
     final c = PLColors.of(context);
     if (widget.isDownloading) {
+      if (widget.isQueued) {
+        return Padding(
+          padding: const EdgeInsets.all(4),
+          child: Icon(Icons.schedule, size: 18, color: c.textDisabled),
+        );
+      }
+      // 1.2.2: 有总大小就画确定进度圈（逐文件实时进度），未知则保留转圈。
       return SizedBox(
         width: 22,
         height: 22,
         child: Padding(
           padding: const EdgeInsets.all(2),
-          child: CircularProgressIndicator(strokeWidth: 2, color: c.accent),
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: c.accent,
+            value: widget.progress,
+          ),
         ),
       );
     }

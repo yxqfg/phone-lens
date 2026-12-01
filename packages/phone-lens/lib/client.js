@@ -104,12 +104,21 @@ window.__ModuleLoader__.load({
 				window.dispatchEvent(new CustomEvent(FAB_EV));
 			} catch {}
 		}
-		// Capture modes (user-selected in the settings panel; stored host-side).
-		const SAVE_MODES = [
-			{ id: "composer", title: "自动注入对话", desc: "拍照后自动放入输入框", flash: "已切换:拍照后自动注入输入框" },
-			{ id: "both", title: "注入对话并保存", desc: "放入输入框,同时保存到指定文件夹", flash: "已切换:注入对话并保存到文件夹" },
-			{ id: "folder", title: "仅保存到文件夹", desc: "不放入输入框,只保存到指定电脑文件夹", flash: "已切换:仅保存到文件夹" },
+		// Capture delivery options — two INDEPENDENT checkboxes (stored
+		// host-side). 注入本对话 and 存至文件夹 may both be on, or both off.
+		const SAVE_OPTIONS = [
+			{ id: "composer", title: "注入本对话", desc: "照片放入输入框,由你确认后发送", flash: "已切换:注入本对话" },
+			{ id: "folder", title: "存至文件夹", desc: "保存到指定电脑文件夹", flash: "已切换:存至文件夹" },
 		];
+		// One flag per checkbox. New hosts send the two booleans; an old host
+		// only sends the legacy tri-state saveMode — derive from it so a cached
+		// page still renders correctly.
+		function deliveryOn(st, which) {
+			if (!st) return false;
+			const key = which === "composer" ? "saveToComposer" : "saveToFolder";
+			if (typeof st[key] === "boolean") return st[key];
+			return which === "composer" ? st.saveMode !== "folder" : st.saveMode !== "composer";
+		}
 		// App download fallbacks (used when /app-qr.json is unavailable on an older host).
 		// Gitee release carrying the newest APK.
 		const APP_GITEE = "https://gitee.com/qianfengbingtang/phone-lens/releases/download/v1.1.0/app-release.apk";
@@ -170,8 +179,8 @@ window.__ModuleLoader__.load({
 .lm-mode { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid #2f3b48; background: #1f2937; cursor: pointer; text-align: left; }
 .lm-mode:hover { background: #28323e; }
 .lm-mode.selected { border-color: #3b7cb5; background: #1d3f61; }
-.lm-mode .dot { width: 9px; height: 9px; border-radius: 50%; border: 2px solid #8fa1b5; flex: none; }
-.lm-mode.selected .dot { border-color: #6cc0ff; background: #6cc0ff; }
+.lm-mode .check { width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid #8fa1b5; display: flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1; color: #0b1220; flex: none; box-sizing: border-box; }
+.lm-mode.selected .check { background: #6cc0ff; border-color: #6cc0ff; font-weight: 700; }
 .lm-mode .txt { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .lm-mode .t { font-size: 12px; color: #dfe7ee; }
 .lm-mode .d { font-size: 10px; color: #7d8da0; }
@@ -522,6 +531,21 @@ window.__ModuleLoader__.load({
 						} else if (m.type === "upload_saved") {
 							// folder-only mode: the photo bypassed the composer; local hint
 							setFlashOk(`已保存至 ${m.dir || "指定文件夹"}`);
+						} else if (m.type === "upload_received") {
+							// both checkboxes off: stored but neither staged nor saved
+							setFlashOk("照片已接收(当前未注入对话,也未保存到文件夹)");
+						} else if (m.type === "app_settings") {
+							// the phone (or another view) changed the capture settings —
+							// mirror them so every open panel shows the same checkboxes
+							setAppSt((prev) => ({
+								...(prev || {}),
+								saveToComposer: m.saveToComposer,
+								saveToFolder: m.saveToFolder,
+								saveMode: m.saveMode,
+								saveDir: m.saveDir,
+								effectiveSaveDir: m.effectiveSaveDir,
+							}));
+							setDirDraft(m.effectiveSaveDir || m.saveDir || "");
 						} else if (m.type === "pending_image") {
 							// pre-send: stage this photo into the composer draft
 							setPending((p) => [...p, { id: m.attachmentId, name: m.name || "" }]);
@@ -1077,7 +1101,15 @@ window.__ModuleLoader__.load({
 								h(
 									"div",
 									{ className: "lm-row" },
-									h("button", { className: "lm-btn", onClick: () => { const next = !settingsOpen; setSettingsOpen(next); if (next) void loadAppSt(); } }, settingsOpen ? "▲ 收起设置" : "⚙ 设置"),
+															h("button", { className: "lm-btn", onClick: () => {
+																	const next = !settingsOpen;
+																	setSettingsOpen(next);
+																	if (next) void loadAppSt();
+																	// 强制至少投递一项:收起面板时两项都未选 → 自动恢复「注入本对话」
+																	else if (appSt && !deliveryOn(appSt, "composer") && !deliveryOn(appSt, "folder")) {
+																		void saveAppSt({ saveToComposer: true, saveToFolder: false });
+																	}
+																} }, settingsOpen ? "▲ 收起" : "收到图片后…"),
 								),
 								settingsOpen
 									? h(
@@ -1085,41 +1117,44 @@ window.__ModuleLoader__.load({
 											{ className: "lm-settings" },
 											appSt
 												? [
-														h("div", { className: "lm-setlabel" }, "拍照模式"),
-														...SAVE_MODES.map((m) =>
-															h(
-																"button",
-																{
-																	key: m.id,
-																	className: "lm-mode" + (appSt.saveMode === m.id ? " selected" : ""),
-																	onClick: () => {
-																		if (appSt.saveMode === m.id) return;
-																		void saveAppSt({ saveMode: m.id }).then((ok) => ok && setFlashOk(m.flash));
+															h("div", { className: "lm-setlabel" }, "电脑端收到图片后…"),
+															...SAVE_OPTIONS.map((m) => {
+																const on = deliveryOn(appSt, m.id);
+																return h(
+																	"button",
+																	{
+																		key: m.id,
+																		className: "lm-mode" + (on ? " selected" : ""),
+																		role: "checkbox",
+																		"aria-checked": on ? "true" : "false",
+																		onClick: () => {
+																			const patch = m.id === "composer" ? { saveToComposer: !on } : { saveToFolder: !on };
+																			void saveAppSt(patch).then((ok) => ok && setFlashOk(on ? `已关闭:${m.title}` : m.flash));
+																		},
 																	},
-																},
-																h("span", { className: "dot" }),
-																h(
-																	"span",
-																	{ className: "txt" },
-																	h("span", { className: "t" }, m.title),
-																	h("span", { className: "d" }, m.desc),
-																),
-															),
-														),
-														appSt.saveMode !== "composer"
-															? h(
-																	"div",
-																	{ className: "lm-setrow" },
+																	h("span", { className: "check" }, on ? "✓" : ""),
+																	h(
+																		"span",
+																		{ className: "txt" },
+																		h("span", { className: "t" }, m.title),
+																		h("span", { className: "d" }, m.desc),
+																	),
+																);
+															}),
+															deliveryOn(appSt, "folder")
+																? h(
+																		"div",
+																		{ className: "lm-setrow" },
 																	h("input", { value: dirDraft, onChange: (e) => setDirDraft(e.target.value), onKeyDown: (e) => e.key === "Enter" && saveDirDraft(), placeholder: "保存文件夹(可浏览选择,或手输/粘贴)" }),
 																		h("button", { className: "lm-btn", style: { flex: "none" }, onClick: openDirPick, title: "浏览电脑文件夹选择" }, "浏览…"),
 																		h("button", { className: "lm-btn", style: { flex: "none" }, onClick: saveDirDraft }, "保存"),
 																)
 															: null,
-														appSt.saveMode !== "composer"
-															? h("div", { className: "lm-sethint" }, `留空路径即恢复默认目录: ${appSt.effectiveSaveDir}`)
-															: null,
+															deliveryOn(appSt, "folder")
+																? h("div", { className: "lm-sethint" }, `留空路径即使用默认目录(工作目录): ${appSt.effectiveSaveDir}`)
+																: null,
 													]
-													: h("div", { className: "lm-sethint" }, "设置服务不可用(电脑端版本较旧),请更新后再调整拍照模式与保存目录;端口查看在 设置 → PhoneLens 内。"),
+													: h("div", { className: "lm-sethint" }, "设置服务不可用(电脑端版本较旧),请更新后再调整「收到图片后」与保存目录;端口查看在 设置 → PhoneLens 内。"),
 										)
 									: null,
 							),
@@ -1469,7 +1504,7 @@ window.__ModuleLoader__.load({
 								{ className: "lm-setsec-rows" },
 								// tool names in the open (user-requested): what the
 								// model will actually see in its tool list
-								infoRow("拍摄照片(phone_take_photo)", "手机立即拍照,照片直接进入模型视野——不放入输入框、不保存到电脑文件夹,与拍照注入模式设置无关。", "w1"),
+								infoRow("拍摄照片(phone_take_photo)", "手机立即拍照,照片直接进入模型视野——不放入输入框、不保存到电脑文件夹,与「收到图片后」设置无关。", "w1"),
 								infoRow("关闭手机摄像头(phone_camera_pause)", "让手机相机提前进入空闲省电状态。", "w2"),
 								infoRow("恢复手机摄像头(phone_camera_resume)", "立即打开相机并恢复预览拍摄。", "w3"),
 								infoRow("调整/查询变焦(phone_camera_zoom)", "按指定倍数(或步进)拉近/拉远手机镜头;不带参数调用即查询当前倍数与支持范围。超出设备范围自动收拢。", "w4"),
@@ -1478,7 +1513,7 @@ window.__ModuleLoader__.load({
 								h(
 									"div",
 									{ className: "lm-set-row", key: "ft" },
-									h("span", { className: "lm-set-rowtext" }, h("span", { className: "lm-set-rowdesc" }, "高频的「拍照注入模式 / 保存目录(可浏览选择文件夹)」设置仍在悬浮窗 ⚙ 面板")),
+									h("span", { className: "lm-set-rowtext" }, h("span", { className: "lm-set-rowdesc" }, "高频的「收到图片后 / 保存目录(可浏览选择文件夹)」设置仍在悬浮窗面板")),
 								),
 							),
 						)

@@ -1,4 +1,4 @@
-// 存储管理页(设置 → 工作 (Beta) → 存储管理):分类统计 + 分类清理。
+// 存储管理页(设置 → 存储管理):分类统计 + 分类清理。
 // - formatBytes / measureDir / measureQueueDir 是页面的纯函数面;
 // - widget 用例注入 scanOverride / clearDownloadsOverride,验证分类渲染与
 //   「清理工作下载」链路(确认弹窗 → 动作 → 重扫归零)。不碰真实目录 IO,

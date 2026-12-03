@@ -2939,6 +2939,180 @@ function parseViewClient(text) {
 }
 
 //#endregion
+//#region src/work/command-mode.ts
+/**
+* First-party command identities (mirrors the host's dsh-commands builtin
+* table). inputMode is this bridge's composer-grammar classification of the
+* command's own handler contract — read from the dsh command source, not
+* guessed from the hint text:
+* - plan's handler steers the trailing message into the session (`/plan <msg>`
+*   = enter plan mode + prompt), so it is commandWithPrompt;
+* - compact/export take no argument (export rejects a path), so they are
+*   standalone — the phone must split `/compact 正文` instead of dropping 正文;
+* - goal/feedback consume free-form text (`/goal <objective>`,
+*   `/feedback <text>`), so they are commandText — the whole line must ride
+*   commands.execute();
+* - permission takes one STRUCTURED parameter (a preset name the phone picks
+*   from its catalog), so it is parameter — free text is not a valid preset
+*   and a mobile composer should not pass a typed body to it.
+* The host catalog is third-party-open: a descriptor that matches neither a
+* builtin definitionId nor a builtin name defaults to `parameter` (the
+* conservative "keep passing the trailing text as command args" behavior).
+*/
+const BUILTIN_COMMAND_TOKENS = [
+	{
+		pkg: "@deepseek-ai/dsh-command-goal",
+		en: "goal",
+		zh: "目标",
+		inputMode: "commandText"
+	},
+	{
+		pkg: "@deepseek-ai/dsh-plan-mode",
+		en: "plan",
+		zh: "计划",
+		inputMode: "commandWithPrompt"
+	},
+	{
+		pkg: "@deepseek-ai/dsh-command-feedback",
+		en: "feedback",
+		zh: "反馈",
+		inputMode: "commandText"
+	},
+	{
+		pkg: "@deepseek-ai/dsh-command-compact",
+		en: "compact",
+		zh: "压缩",
+		inputMode: "standalone"
+	},
+	{
+		pkg: "@deepseek-ai/dsh-permission-presets",
+		en: "permission",
+		zh: "权限",
+		inputMode: "parameter"
+	},
+	{
+		pkg: "@deepseek-ai/dsh-session-log-export",
+		en: "export",
+		zh: "导出",
+		inputMode: "standalone"
+	}
+];
+const BUILTIN_INPUT_MODE_BY_PKG = new Map(BUILTIN_COMMAND_TOKENS.map((c) => [c.pkg, c.inputMode]));
+const BUILTIN_INPUT_MODE_BY_NAME = new Map(BUILTIN_COMMAND_TOKENS.map((c) => [c.en, c.inputMode]));
+/** Extra spellings (en+zh) selecting a first-party definition, for the phone UI. */
+function commandAliases(descriptor) {
+	const id = descriptor?.definitionId;
+	if (typeof id !== "string") return [];
+	const hit = BUILTIN_COMMAND_TOKENS.find((c) => c.pkg === id);
+	return hit ? [hit.en, hit.zh] : [];
+}
+/**
+* Resolve a typed token (canonical name, zh or en alias) against the agent's
+* effective catalog — exact scoped names win, aliases only select their
+* first-party definition (same precedence as the host's resolveCommand).
+*/
+function resolveCommandToken(token, descriptors) {
+	const lower = token.toLowerCase();
+	const exact = descriptors.find((d) => typeof d?.name === "string" && d.name === lower);
+	if (exact) return exact;
+	const hit = BUILTIN_COMMAND_TOKENS.find((c) => c.en === lower || c.zh === token);
+	if (!hit) return void 0;
+	return descriptors.find((d) => d?.definitionId === hit.pkg);
+}
+/**
+* Composer-grammar classification for one host descriptor: definitionId wins
+* (the stable plugin identity), the canonical name is the fallback for hosts
+* that strip definitionId, and anything third-party defaults to `parameter`.
+*/
+function commandInputMode(descriptor) {
+	const id = typeof descriptor?.definitionId === "string" ? descriptor.definitionId : "";
+	const byPkg = BUILTIN_INPUT_MODE_BY_PKG.get(id);
+	if (byPkg) return byPkg;
+	const name = typeof descriptor?.name === "string" ? descriptor.name.toLowerCase() : "";
+	return BUILTIN_INPUT_MODE_BY_NAME.get(name) ?? "parameter";
+}
+/**
+* The 1.2.3 split plan for a standalone command carrying trailing text.
+* `undefined` = no split (bare command, non-standalone, or whitespace-only
+* body). The returned command is the CANONICAL name (aliases such as `/压缩`
+* resolve to `/compact` before this runs).
+*/
+function standaloneSplitPlan(descriptor, rawInput) {
+	if (commandInputMode(descriptor) !== "standalone") return void 0;
+	const prompt = typeof rawInput === "string" ? rawInput.trim() : "";
+	if (!prompt) return void 0;
+	const name = typeof descriptor?.name === "string" ? descriptor.name.trim() : "";
+	if (!name) return void 0;
+	return {
+		command: `/${name}`,
+		prompt
+	};
+}
+
+//#endregion
+//#region src/work/command-attempts.ts
+var CommandAttemptCache = class {
+	entries = new Map();
+	ttlMs;
+	maxEntries;
+	now;
+	constructor(options) {
+		this.ttlMs = options.ttlMs;
+		this.maxEntries = options.maxEntries;
+		this.now = options.now ?? Date.now;
+	}
+	get size() {
+		return this.entries.size;
+	}
+	has(key) {
+		return this.entries.has(key);
+	}
+	clear() {
+		this.entries.clear();
+	}
+	/**
+	* Run `run` once per key, or join/replay an existing attempt.
+	* The returned promise never gains an extra rejection path from this cache
+	* (bookkeeping handlers are attached without replacing `run`'s outcome).
+	*/
+	async run(key, run) {
+		const now = this.now();
+		this.prune(now);
+		const existing = this.entries.get(key);
+		if (existing) return existing.outcome;
+		const outcome = Promise.resolve().then(run);
+		const entry = { outcome };
+		this.entries.set(key, entry);
+		outcome.then((value) => {
+			if (value?.ok === true) {
+				const settledAt = this.now();
+				entry.completedAt = settledAt;
+				this.prune(settledAt);
+				this.enforceCap();
+				return;
+			}
+			if (this.entries.get(key) === entry) this.entries.delete(key);
+		}, () => {
+			if (this.entries.get(key) === entry) this.entries.delete(key);
+		});
+		this.enforceCap();
+		return outcome;
+	}
+	/** Drop settled successes older than the replay window. */
+	prune(now) {
+		for (const [key, entry] of this.entries) if (entry.completedAt !== void 0 && now - entry.completedAt > this.ttlMs) this.entries.delete(key);
+	}
+	/** Evict the oldest settled successes; never an in-flight attempt. */
+	enforceCap() {
+		if (this.entries.size <= this.maxEntries) return;
+		for (const [key, entry] of this.entries) {
+			if (this.entries.size <= this.maxEntries) return;
+			if (entry.completedAt !== void 0) this.entries.delete(key);
+		}
+	}
+};
+
+//#endregion
 //#region src/work/bridge.ts
 /**
 * Filter out prompt-injection and context events (runtime-context, time-context,
@@ -3007,69 +3181,12 @@ const FILE_SEARCH_IGNORED = new Set([
 	".mypy_cache"
 ]);
 /**
-* First-party command identities + their zh/en spellings (mirrors the host's
-* dsh-commands builtin table). The HOST's execute() only resolves canonical
-* lowercase names — alias resolution is a CLIENT concern (the desktop web UI
-* ships its own copy), so the phone bridge carries one too: a `/压缩` typed on
-* the phone must select the same command as on the desktop.
-*/
-const BUILTIN_COMMAND_TOKENS = [
-	{
-		pkg: "@deepseek-ai/dsh-command-goal",
-		en: "goal",
-		zh: "目标"
-	},
-	{
-		pkg: "@deepseek-ai/dsh-plan-mode",
-		en: "plan",
-		zh: "计划"
-	},
-	{
-		pkg: "@deepseek-ai/dsh-command-feedback",
-		en: "feedback",
-		zh: "反馈"
-	},
-	{
-		pkg: "@deepseek-ai/dsh-command-compact",
-		en: "compact",
-		zh: "压缩"
-	},
-	{
-		pkg: "@deepseek-ai/dsh-permission-presets",
-		en: "permission",
-		zh: "权限"
-	},
-	{
-		pkg: "@deepseek-ai/dsh-session-log-export",
-		en: "export",
-		zh: "导出"
-	}
-];
-/** Extra spellings (en+zh) selecting a first-party definition, for the phone UI. */
-function commandAliases(descriptor) {
-	const id = descriptor?.definitionId;
-	if (typeof id !== "string") return [];
-	const hit = BUILTIN_COMMAND_TOKENS.find((c) => c.pkg === id);
-	return hit ? [hit.en, hit.zh] : [];
-}
-/**
-* Resolve a typed token (canonical name, zh or en alias) against the agent's
-* effective catalog — exact scoped names win, aliases only select their
-* first-party definition (same precedence as the host's resolveCommand).
-*/
-function resolveCommandToken(token, descriptors) {
-	const lower = token.toLowerCase();
-	const exact = descriptors.find((d) => typeof d?.name === "string" && d.name === lower);
-	if (exact) return exact;
-	const hit = BUILTIN_COMMAND_TOKENS.find((c) => c.en === lower || c.zh === token);
-	if (!hit) return void 0;
-	return descriptors.find((d) => d?.definitionId === hit.pkg);
-}
-/** Static fallback directory when the host exposes no CommandRuntime service
+* Static fallback directory when the host exposes no CommandRuntime service
 *  (still names the six first-party commands so the phone UI stays usable). */
 const FALLBACK_COMMANDS = BUILTIN_COMMAND_TOKENS.map((c) => ({
 	name: c.en,
-	aliases: [c.en, c.zh]
+	aliases: [c.en, c.zh],
+	inputMode: c.inputMode
 }));
 /**
 * Events we tap. Verified against dsh-agent 0.2.x runtime-types: the LIVE
@@ -3107,6 +3224,31 @@ const TOOL_PRE_EVENT = "tools/pre-execute";
 function agentSessionId(agent) {
 	const sid = agent?.session?.sessionId ?? agent?.session?.id ?? agent?.sessionId;
 	return typeof sid === "string" && sid ? sid : null;
+}
+/**
+* 1.2.3: opaque client-side split-group id (command + trailing prompt sent as
+* two work_sends). Trimmed and length-capped, never used for host dedupe.
+*/
+function clientGroupIdOf(msg) {
+	const id = msg?.clientGroupId;
+	return typeof id === "string" && id.trim() ? id.trim().slice(0, 128) : void 0;
+}
+/**
+* Human-readable ack copy for a sessionController.resolveAgent failure. dsh
+* failures are discriminated by their stable code (never by instanceof):
+* session/not-found | session/agent-busy | session/writer-held |
+* gateway/internal. Unknown shapes still produce a non-empty reason.
+*/
+function commandResolveFailureReason(error) {
+	const code = typeof error?.code === "string" ? error.code : "";
+	const message = typeof error?.message === "string" && error.message ? error.message : String(error ?? "");
+	switch (code) {
+		case "session/not-found": return "会话不存在(可能已被删除)";
+		case "session/agent-busy": return "会话正被其他窗口占用(请在电脑端关闭后重试)";
+		case "session/writer-held": return "会话正被其他窗口写入(请在电脑端退出该会话后重试)";
+		case "gateway/internal": return `会话恢复失败: ${message.slice(0, 160)}`;
+		default: return message && message !== "undefined" ? `会话恢复失败: ${message.slice(0, 160)}` : "会话恢复失败(未知原因)";
+	}
 }
 const APPROVAL_POLL_MS = 5e3;
 /**
@@ -3176,6 +3318,20 @@ var WorkBridge = class WorkBridge {
 	*  ~150-200B of envelope for a few bytes of payload; a 40ms batch cuts the
 	*  frame count 5-20×. start/end/non-text frames flush and pass through. */
 	streamBatches = new Map();
+	/**
+	* 1.2.3: short-lived command-attempt dedupe. commands.execute() mints its own
+	* commandId (no host-level requestId idempotency), so a phone retry reusing
+	* the same requestId used to run /compact (or any side-effecting command)
+	* twice. Entries exist ONLY for attempts that actually reached
+	* commands.execute — parameter validation and the standalone split refusal
+	* are never cached (the App resends the bare command with the same requestId
+	* after a split, and a stale refusal must not block it).
+	* Key = sessionId + requestId + normalized line. In-flight attempts share one
+	* promise; settled SUCCESSES replay for COMMAND_ATTEMPT_TTL_MS, settled
+	* FAILURES are dropped on settle so an explicit retry can execute again
+	* (see command-attempts.ts).
+	*/
+	commandAttempts;
 	/** When awaitController last exhausted its probe loop: probe retry is then
 	*  cached for CONTROLLER_PROBE_TTL_MS instead of re-spinning a full 5s loop
 	*  on every poll/list against a host that simply lacks the controller. */
@@ -3185,6 +3341,10 @@ var WorkBridge = class WorkBridge {
 		this.settings = settings;
 		this.log = log$1;
 		this.version = version;
+		this.commandAttempts = new CommandAttemptCache({
+			ttlMs: WorkBridge.COMMAND_ATTEMPT_TTL_MS,
+			maxEntries: WorkBridge.COMMAND_ATTEMPT_MAX
+		});
 	}
 	enabled() {
 		return MOCK || this.settings.get().workBetaEnabled === true;
@@ -3464,8 +3624,19 @@ var WorkBridge = class WorkBridge {
 				if (!this.enabled()) return;
 				try {
 					const type = event?.type;
-					if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") return;
 					const sid = session?.sessionId ?? session?.id;
+					if (type === "turn/end") {
+						if (typeof sid !== "string" || !sid || !this.hasSubscriber(sid)) return;
+						this.flushStreamBatch(sid);
+						this.forward(sid, {
+							type: "session_tail_done",
+							sessionId: sid,
+							...typeof event?.data?.turn === "number" ? { turn: event.data.turn } : {},
+							...typeof event?.seq === "number" ? { endSeq: event.seq } : {}
+						});
+						return;
+					}
+					if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") return;
 					if (typeof sid !== "string" || !sid) return;
 					if (!this.hasSubscriber(sid)) return;
 					this.schedulePermissionBroadcast(sid);
@@ -3592,6 +3763,15 @@ var WorkBridge = class WorkBridge {
 	static STREAM_BATCH_MS = 40;
 	/** awaitController probe-failure cache TTL (H16). */
 	static CONTROLLER_PROBE_TTL_MS = 3e4;
+	/** 1.2.3 replay window for settled command SUCCESSES. Longer than the 300s
+	*  execute envelope so a retry after a slow /compact still hits the cached
+	*  outcome instead of running the command a second time. Failures are never
+	*  kept (a transient error must stay retryable). */
+	static COMMAND_ATTEMPT_TTL_MS = 15 * 6e4;
+	/** 1.2.3 command-attempt cache cap. Commands are low-frequency; 128 entries
+	*  bounds memory even under a pathological retry loop (completed successes
+	*  are evicted oldest-first, in-flight ones are never dropped). */
+	static COMMAND_ATTEMPT_MAX = 128;
 	raceInteraction(kind, req, next) {
 		if (!this.enabled()) {
 			this.log("info", `race ${kind} skip: disabled`);
@@ -3866,6 +4046,7 @@ var WorkBridge = class WorkBridge {
 		this.pendingInteractions.clear();
 		this.expiredInteractions.clear();
 		this.cwdCache.clear();
+		this.commandAttempts.clear();
 		if (this.presenceTimer) {
 			clearInterval(this.presenceTimer);
 			this.presenceTimer = null;
@@ -4009,6 +4190,7 @@ var WorkBridge = class WorkBridge {
 			case "agent/status": {
 				if (!sessionId) return;
 				const status = typeof p.status === "string" ? p.status : String(p.status ?? "");
+				this.flushStreamBatch(sessionId);
 				this.forward(sessionId, {
 					type: "session_state",
 					sessionId,
@@ -4213,7 +4395,12 @@ var WorkBridge = class WorkBridge {
 		this.sendTo(client, {
 			type: "work_hello",
 			enabled: true,
-			version
+			version,
+			capabilities: {
+				commandInputModes: true,
+				coldCommandResume: true,
+				commandIdempotency: true
+			}
 		});
 		this.replayPendingInteractions(client);
 	}
@@ -4291,6 +4478,9 @@ var WorkBridge = class WorkBridge {
 			case "session_stats_req":
 				this.handleSessionStats(client, msg);
 				return;
+			case "session_preset_req":
+				this.handleSessionPreset(client, msg);
+				return;
 			case "work_select_permission":
 				this.handleSelectPermission(client, msg);
 				return;
@@ -4353,6 +4543,7 @@ var WorkBridge = class WorkBridge {
 			return this.ack(client, msg.reqId, false, "会话不存在（可能已被删除）");
 		}
 		this.ack(client, msg.reqId, true);
+		this.pushSessionPreset(client, requested);
 		const sinceSeq = typeof msg.sinceSeq === "number" && Number.isFinite(msg.sinceSeq) && msg.sinceSeq > 0 ? msg.sinceSeq : void 0;
 		this.sendTo(client, {
 			type: "session_snapshot_begin",
@@ -4434,7 +4625,8 @@ var WorkBridge = class WorkBridge {
 			updatedAt: Date.now() - 6e4,
 			running: false,
 			blank: false,
-			cwd: "C:\\demo\\lens-app"
+			cwd: "C:\\demo\\lens-app",
+			preset: "standard"
 		},
 		{
 			sessionId: "mock-session-2",
@@ -4442,7 +4634,8 @@ var WorkBridge = class WorkBridge {
 			updatedAt: Date.now() - 36e5,
 			running: false,
 			blank: false,
-			cwd: "C:\\demo\\lens-app"
+			cwd: "C:\\demo\\lens-app",
+			preset: "ptc"
 		},
 		{
 			sessionId: "mock-session-3",
@@ -4450,7 +4643,8 @@ var WorkBridge = class WorkBridge {
 			updatedAt: Date.now() - 72e5,
 			running: false,
 			blank: false,
-			cwd: "C:\\demo\\research"
+			cwd: "C:\\demo\\research",
+			preset: "minimal"
 		}
 	];
 	mockWorkspaces = [{
@@ -4484,13 +4678,15 @@ var WorkBridge = class WorkBridge {
 				}
 				const sid = `mock-session-${Date.now()}`;
 				const cwd = msg.cwd ?? this.mockSessions[0]?.cwd ?? "C:\\demo\\lens-app";
+				const preset = typeof msg.preset === "string" && msg.preset ? msg.preset : "standard";
 				this.mockSessions = [{
 					sessionId: sid,
 					title: "(新会话)",
 					updatedAt: Date.now(),
 					running: false,
 					blank: true,
-					cwd
+					cwd,
+					preset
 				}, ...this.mockSessions];
 				this.broadcast({
 					type: "session_list",
@@ -4498,7 +4694,10 @@ var WorkBridge = class WorkBridge {
 					workspaces: this.mockWorkspaces,
 					archivedSessionIds: []
 				});
-				this.ack(client, msg.reqId, true, void 0, { sessionId: sid });
+				this.ack(client, msg.reqId, true, void 0, {
+					sessionId: sid,
+					preset
+				});
 				return;
 			}
 			case "session_fork": {
@@ -4593,6 +4792,12 @@ var WorkBridge = class WorkBridge {
 				this.ack(client, msg.reqId, true);
 				const sid = msg.sessionId;
 				if (!sid) return;
+				const mockPreset = this.mockSessions.find((r) => r.sessionId === sid)?.preset;
+				if (mockPreset) this.sendTo(client, {
+					type: "session_preset",
+					sessionId: sid,
+					preset: mockPreset
+				});
 				this.sendTo(client, {
 					type: "session_snapshot_begin",
 					sessionId: sid,
@@ -5200,6 +5405,11 @@ var WorkBridge = class WorkBridge {
 					decodeTokens: 3535
 				});
 				return;
+			case "session_preset_req": {
+				const row = this.mockSessions.find((r) => r.sessionId === msg.sessionId);
+				this.ack(client, msg.reqId, row?.preset != null, row?.preset ? void 0 : "未获取到会话模式", row?.preset ? { preset: row.preset } : void 0);
+				return;
+			}
 			case "file_list": {
 				const dir = msg.path === "." ? "" : `${msg.path}/`;
 				this.ack(client, msg.reqId, true, void 0, {
@@ -5388,9 +5598,12 @@ var WorkBridge = class WorkBridge {
 				if (cwd) this.cwdCache.set(sid, cwd);
 				const pTitle = it?.projections?.values?.title;
 				const title = typeof pTitle === "string" && pTitle.trim() ? pTitle.trim() : void 0;
+				const pPreset = it?.projections?.values?.agentPreset;
+				const preset = typeof pPreset === "string" && pPreset ? pPreset : void 0;
 				return {
 					sessionId: sid,
 					...title !== void 0 ? { title } : {},
+					...preset !== void 0 ? { preset } : {},
 					...it?.updatedAt !== void 0 ? { updatedAt: Number(it.updatedAt) || 0 } : {},
 					...it?.running !== void 0 ? { running: !!it.running } : {},
 					...it?.blank !== void 0 ? { blank: !!it.blank } : {},
@@ -5712,7 +5925,7 @@ var WorkBridge = class WorkBridge {
 		this.ack(client, msg.reqId, true);
 	}
 	async handleSend(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		if ((await this.archivedSessionIds())?.has(msg.sessionId)) return this.ack(client, msg.reqId, false, "该会话已在电脑端归档，无法继续对话");
 		const text = typeof msg.text === "string" ? msg.text : "";
 		const requestId = typeof msg.requestId === "string" && msg.requestId ? msg.requestId : randomUUID();
@@ -5733,6 +5946,11 @@ var WorkBridge = class WorkBridge {
 	async handleSendPrompt(client, msg, requestId, text, images, files) {
 		const sc = await this.awaitController();
 		if (!sc || typeof sc.prompt !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
+		const clientGroupId = clientGroupIdOf(msg);
+		const ackData = () => ({
+			requestId,
+			...clientGroupId ? { clientGroupId } : {}
+		});
 		const mode = msg.mode === "steer" ? "steer" : "queue";
 		const content = [];
 		if (text.trim()) content.push({
@@ -5770,7 +5988,7 @@ var WorkBridge = class WorkBridge {
 			} catch (error) {
 				const reason = String(error).slice(0, 160);
 				this.log("warn", `work send file staged failed: ${reason}`);
-				return this.ack(client, msg.reqId, false, `文件「${f.name}」上传失败: ${reason}`, { requestId });
+				return this.ack(client, msg.reqId, false, `文件「${f.name}」上传失败: ${reason}`, ackData());
 			}
 		}
 		try {
@@ -5782,22 +6000,36 @@ var WorkBridge = class WorkBridge {
 				clientTimeZone: "Asia/Shanghai"
 			}, AbortSignal.timeout(6e4));
 			this.log("info", `work send → session ${msg.sessionId.slice(0, 8)} (${mode}${images.length ? ` +${images.length}img` : ""}${files.length ? ` +${files.length}file` : ""}, id ${requestId.slice(0, 8)})`);
-			return this.ack(client, msg.reqId, true, void 0, { requestId });
+			return this.ack(client, msg.reqId, true, void 0, ackData());
 		} catch (error) {
 			const lastError = String(error);
 			this.log("warn", `work send failed: ${lastError.slice(0, 200)}`);
-			return this.ack(client, msg.reqId, false, `发送失败: ${lastError.slice(0, 160)}`, { requestId });
+			return this.ack(client, msg.reqId, false, `发送失败: ${lastError.slice(0, 160)}`, ackData());
 		}
 	}
 	/**
 	* Dispatch a `/name args` line through the host's CommandRuntime instead of
-	* prompt(). No requestId idempotency exists on this path (the host mints its
-	* own commandId), so the phone deliberately does not auto-retry commands.
+	* prompt().
+	*
+	* 1.2.3: commands.execute() needs a LIVE agent, so a cold session (the phone
+	* only browsed it, never prompted) is resumed through the host's own
+	* sessionController.resolveAgent before list/execute. This is the ONE place
+	* the bridge activates a session for a command; session_subscribe/snapshot
+	* and commands_list stay read-only. The host still mints the commandId, so
+	* requestId idempotency here is ours: see runCommandAttempt (a retry reusing
+	* the same requestId+line replays the settled outcome instead of executing
+	* the command twice).
 	*/
 	async handleSendCommand(client, msg, requestId, trimmed) {
 		const commands = this.commandsService();
 		const token = trimmed.slice(1).split(/\s/, 1)[0] ?? "";
 		if (!token) return this.ack(client, msg.reqId, false, "命令为空(输入 / 查看可用命令)");
+		const clientGroupId = clientGroupIdOf(msg);
+		const ackData = (extra = {}) => ({
+			requestId,
+			...clientGroupId ? { clientGroupId } : {},
+			...extra
+		});
 		const asSkillPrompt = async () => {
 			if (!await this.isUserInvocableSkill(msg.sessionId, token)) return false;
 			const imgs = (Array.isArray(msg.images) ? msg.images : []).filter((i) => !!i && typeof i.mediaType === "string" && typeof i.data === "string" && i.data.length > 0);
@@ -5805,11 +6037,16 @@ var WorkBridge = class WorkBridge {
 			await this.handleSendPrompt(client, msg, requestId, typeof msg.text === "string" ? msg.text : "", imgs, fls);
 			return true;
 		};
-		const agent = this.resolveAgent(msg.sessionId);
-		if (!commands || typeof commands.execute !== "function" || !agent) {
+		if (!commands || typeof commands.execute !== "function") {
 			if (await asSkillPrompt()) return;
-			return this.ack(client, msg.reqId, false, "宿主命令服务不可用(会话可能已结束)", { requestId });
+			return this.ack(client, msg.reqId, false, "宿主命令服务不可用(会话可能已结束)", ackData());
 		}
+		const resolved = await this.resolveCommandAgent(msg.sessionId);
+		if (!resolved.agent) {
+			if (await asSkillPrompt()) return;
+			return this.ack(client, msg.reqId, false, resolved.reason ?? "会话恢复失败", ackData());
+		}
+		const agent = resolved.agent;
 		let descriptors = [];
 		if (typeof commands.list === "function") try {
 			const listed = await commands.list(agent);
@@ -5820,28 +6057,96 @@ var WorkBridge = class WorkBridge {
 		const cmd = resolveCommandToken(token, descriptors);
 		if (!cmd || typeof cmd.name !== "string") {
 			if (await asSkillPrompt()) return;
-			return this.ack(client, msg.reqId, false, `未知命令: /${token}(输入 / 查看可用命令)`, { requestId });
+			return this.ack(client, msg.reqId, false, `未知命令: /${token}(输入 / 查看可用命令)`, ackData());
 		}
 		const rawInput = trimmed.slice(1 + token.length);
+		const splitPlan = standaloneSplitPlan(cmd, rawInput);
+		if (splitPlan) return this.ack(client, msg.reqId, false, `「/${cmd.name}」不接受参数，已将正文拆分为独立消息`, ackData({ commandPlan: {
+			action: "split",
+			command: splitPlan.command,
+			prompt: splitPlan.prompt
+		} }));
 		const line = `/${cmd.name}${rawInput}`;
-		try {
-			const exec = await commands.execute(agent, line, [], AbortSignal.timeout(3e5));
-			if (!exec) return this.ack(client, msg.reqId, false, `命令未能执行: /${token}`, { requestId });
-			const result = exec?.result ?? {};
-			this.log("info", `work command /${cmd.name} → ${String(result.kind)} (cid ${String(exec.commandId ?? "?").slice(0, 8)})`);
-			return this.ack(client, msg.reqId, true, void 0, {
-				requestId,
-				command: {
-					commandId: typeof exec.commandId === "string" ? exec.commandId : "",
-					kind: result.kind === "error" ? "error" : "success",
-					text: typeof result.text === "string" ? result.text.slice(0, 2e3) : void 0
-				}
-			});
+		const outcome = await this.runCommandAttempt(msg.sessionId, requestId, line, async () => {
+			try {
+				const exec = await commands.execute(agent, line, [], AbortSignal.timeout(3e5));
+				if (!exec) return {
+					ok: false,
+					reason: `命令未能执行: /${token}`,
+					data: ackData()
+				};
+				const result = exec?.result ?? {};
+				this.log("info", `work command /${cmd.name} → ${String(result.kind)} (cid ${String(exec.commandId ?? "?").slice(0, 8)})`);
+				return {
+					ok: true,
+					data: ackData({ command: {
+						commandId: typeof exec.commandId === "string" ? exec.commandId : "",
+						kind: result.kind === "error" ? "error" : "success",
+						text: typeof result.text === "string" ? result.text.slice(0, 2e3) : void 0
+					} })
+				};
+			} catch (error) {
+				const lastError = String(error);
+				this.log("warn", `work command /${cmd.name} failed: ${lastError.slice(0, 200)}`);
+				return {
+					ok: false,
+					reason: `命令执行失败: ${lastError.slice(0, 160)}`,
+					data: ackData()
+				};
+			}
+		});
+		return this.ack(client, msg.reqId, outcome.ok, outcome.reason, outcome.data);
+	}
+	/**
+	* 1.2.3: resolve (resuming when cold) the Agent a command executes against.
+	* Only sessionController.resolveAgent is used — never agents.resume directly;
+	* the controller dedupes concurrent resumes and returns a stable
+	* `{ agent } | { error }` failure. Hosts without that method fall back to the
+	* live-only agents.get lookup (old behavior: cold session = unavailable).
+	*/
+	async resolveCommandAgent(sessionId) {
+		const live = this.resolveAgent(sessionId);
+		if (live) return { agent: live };
+		const sc = await this.awaitController();
+		if (sc && typeof sc.resolveAgent === "function") try {
+			const found = await sc.resolveAgent(sessionId);
+			if (found && typeof found === "object") {
+				if (found.agent) return { agent: found.agent };
+				if (found.error !== void 0) return {
+					agent: null,
+					reason: commandResolveFailureReason(found.error)
+				};
+			}
 		} catch (error) {
-			const lastError = String(error);
-			this.log("warn", `work command /${cmd.name} failed: ${lastError.slice(0, 200)}`);
-			return this.ack(client, msg.reqId, false, `命令执行失败: ${lastError.slice(0, 160)}`, { requestId });
+			this.logOnce(`sessionController.resolveAgent failed: ${String(error).slice(0, 160)}`);
+			const raced$1 = this.resolveAgent(sessionId);
+			return raced$1 ? { agent: raced$1 } : {
+				agent: null,
+				reason: `会话恢复失败: ${String(error).slice(0, 160)}`
+			};
 		}
+		const raced = this.resolveAgent(sessionId);
+		return raced ? { agent: raced } : {
+			agent: null,
+			reason: "宿主命令服务不可用(会话可能已结束)"
+		};
+	}
+	/**
+	* Run one command execution attempt exactly once per
+	* sessionId+requestId+normalized line. Concurrent retries (including a
+	* timeout retry) await the same in-flight promise; a later retry replays a
+	* settled SUCCESS for COMMAND_ATTEMPT_TTL_MS but never a settled failure
+	* (a transient host error must stay retryable — see command-attempts.ts).
+	* Validation / split refusals never reach here, so they are never cached.
+	*/
+	async runCommandAttempt(sessionId, requestId, line, run) {
+		const key = `${sessionId}\u0000${requestId}\u0000${line}`;
+		if (this.commandAttempts.has(key)) this.log("info", `work command dedupe: join/replay /${line.slice(1, 40)} (id ${requestId.slice(0, 8)})`);
+		return this.commandAttempts.run(key, () => Promise.resolve().then(run).catch((error) => ({
+			ok: false,
+			reason: `命令执行失败: ${String(error).slice(0, 160)}`,
+			data: { requestId }
+		})));
 	}
 	/** Host CommandRuntime service (cordis `commands`), or null when absent. */
 	commandsService() {
@@ -5869,6 +6174,57 @@ var WorkBridge = class WorkBridge {
 		} catch {
 			return null;
 		}
+	}
+	/**
+	* The session's durable Agent preset from dsh's OWN projection (`agentPreset`
+	* face: init = header.agentPreset, apply = agent-preset/selected). A cold
+	* session read does not activate an agent. Falls back to the live agent's
+	* session header when projections are unavailable.
+	*/
+	async readSessionPreset(sessionId) {
+		try {
+			const sc = await this.awaitController(2e3);
+			if (sc && typeof sc.projections === "function") {
+				const p = await sc.projections({ sessionId }, AbortSignal.timeout(5e3));
+				const values = p?.values ?? p?.projection?.values ?? {};
+				const preset = values?.agentPreset;
+				if (typeof preset === "string" && preset) return preset;
+				const nested = preset?.currentValue ?? preset?.value?.currentValue;
+				if (typeof nested === "string" && nested) return nested;
+			}
+		} catch (error) {
+			this.logOnce(`preset projection read failed: ${String(error).slice(0, 160)}`);
+		}
+		try {
+			const header = this.resolveAgent(sessionId)?.session?.header;
+			const hp = header?.agentPreset;
+			if (typeof hp === "string" && hp) return hp;
+		} catch {}
+		return null;
+	}
+	/**
+	* 1.2.3: the session's preset for the settings-sheet title. Read-only and
+	* non-activating; an older host simply never acks (App falls back to the
+	* preset echoed by session_create or shows no suffix).
+	*/
+	async handleSessionPreset(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (!msg.sessionId) return this.ack(client, msg.reqId, false, "缺少 sessionId");
+		const preset = await this.readSessionPreset(msg.sessionId);
+		if (!preset) return this.ack(client, msg.reqId, false, "未获取到会话模式");
+		return this.ack(client, msg.reqId, true, void 0, { preset });
+	}
+	/** Unicast the session's preset to one subscriber (only if it is still
+	*  subscribed to that session — never leak a mode card across sessions). */
+	async pushSessionPreset(client, sessionId) {
+		const preset = await this.readSessionPreset(sessionId);
+		if (!preset) return;
+		if (client.sessionId !== sessionId) return;
+		this.sendTo(client, {
+			type: "session_preset",
+			sessionId,
+			preset
+		});
 	}
 	/** Resolve the Agent object behind a session id (null on cold/unknown). */
 	resolveAgent(sessionId) {
@@ -5900,7 +6256,8 @@ var WorkBridge = class WorkBridge {
 			description: typeof d?.description === "string" ? d.description : void 0,
 			aliases: commandAliases(d),
 			attachments: d?.input?.attachments === true,
-			hint: typeof d?.input?.hint === "string" ? d.input.hint : void 0
+			hint: typeof d?.input?.hint === "string" ? d.input.hint : void 0,
+			inputMode: commandInputMode(d)
 		}));
 		const seen = new Set(commands.map((c) => c.name.toLowerCase()));
 		for (const builtin of FALLBACK_COMMANDS) if (!seen.has(builtin.name)) {
@@ -6052,7 +6409,7 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	async handleCancel(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const sc = await this.awaitController();
 		if (!sc || typeof sc.cancel !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
 		try {
@@ -6074,7 +6431,7 @@ var WorkBridge = class WorkBridge {
 	* route; the ack also carries sessionId so the phone can subscribe directly.
 	*/
 	async handleSessionCreate(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const sc = await this.awaitController();
 		if (!sc || typeof sc.create !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
 		if (msg.cwd && msg.workspaceId) return this.ack(client, msg.reqId, false, "cwd 与 workspaceId 只能传其一");
@@ -6085,17 +6442,40 @@ var WorkBridge = class WorkBridge {
 			else request.cwd = msg.cwd;
 		}
 		if (msg.workspaceId) request.workspaceId = msg.workspaceId;
+		const requested = typeof msg.preset === "string" ? msg.preset.trim() : "";
+		if (requested) request.agentPreset = requested;
 		try {
-			const created = await sc.create(request, AbortSignal.timeout(15e3));
+			const created = await this.createSessionWithFallback(sc, request, requested);
 			const sessionId = typeof created?.sessionId === "string" ? created.sessionId : "";
 			if (!sessionId) return this.ack(client, msg.reqId, false, "宿主未返回会话 id");
-			this.log("info", `work create → session ${sessionId.slice(0, 8)} (cwd=${msg.cwd ? "yes" : msg.workspaceId ? "ws" : "default"})`);
+			const preset = typeof created?.agentPreset === "string" && created.agentPreset ? created.agentPreset : void 0;
+			this.log("info", `work create → session ${sessionId.slice(0, 8)} (cwd=${msg.cwd ? "yes" : msg.workspaceId ? "ws" : "default"}${requested ? `, preset=${requested}` : ""})`);
 			this.scheduleSessionListRefresh();
-			return this.ack(client, msg.reqId, true, void 0, { sessionId });
+			return this.ack(client, msg.reqId, true, void 0, {
+				sessionId,
+				...preset ? { preset } : {}
+			});
 		} catch (error) {
 			const lastError = String(error);
 			this.log("warn", `work create failed: ${lastError.slice(0, 200)}`);
 			return this.ack(client, msg.reqId, false, `新建会话失败: ${lastError.slice(0, 120)}`);
+		}
+	}
+	/**
+	* 1.2.3: create with the requested Agent preset; if dsh rejects an unknown/
+	* invalid preset (a custom preset deleted on the desktop, or a dsh build
+	* without that roster), drop `agentPreset` and retry once — the same
+	* restoreBlank fallback the desktop UI does, so「+」never dead-ends.
+	*/
+	async createSessionWithFallback(sc, request, requested) {
+		try {
+			return await sc.create(request, AbortSignal.timeout(15e3));
+		} catch (error) {
+			const code = String(error?.code ?? error?.rpcError?.code ?? error?.cause?.code ?? "");
+			if (!requested || !/agent-preset\/(not-found|invalid|not-allowed|unavailable)/.test(code)) throw error;
+			delete request.agentPreset;
+			this.log("warn", `work create: preset ${requested} rejected (${code}), retrying default`);
+			return await sc.create(request, AbortSignal.timeout(15e3));
 		}
 	}
 	/**
@@ -6126,7 +6506,7 @@ var WorkBridge = class WorkBridge {
 	* semantics, not the source's). ack data = { sessionId }.
 	*/
 	async handleSessionFork(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const sc = await this.awaitController();
 		if (!sc || typeof sc.fork !== "function") return this.ack(client, msg.reqId, false, "宿主会话服务不可用");
 		try {
@@ -6197,7 +6577,7 @@ var WorkBridge = class WorkBridge {
 	* the ack reason to the phone. ack data = { archivedSessionIds }.
 	*/
 	async handleSessionArchive(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const method = msg.unarchive === true ? "unarchiveSession" : "archiveSession";
 		let svc = null;
 		for (const candidate of this.workspaceServiceCandidates()) if (typeof candidate[method] === "function") {
@@ -6251,7 +6631,7 @@ var WorkBridge = class WorkBridge {
 	* (button + confirm dialog) — never automatically (AGENTS.md #22).
 	*/
 	async handleWorkDeleteWorkspace(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const workspaceId = typeof msg.workspaceId === "string" ? msg.workspaceId.trim() : "";
 		if (!workspaceId) return this.ack(client, msg.reqId, false, "缺少 workspaceId");
 		let svc = null;
@@ -6302,7 +6682,7 @@ var WorkBridge = class WorkBridge {
 	* automatically (AGENTS.md #22).
 	*/
 	async handleWorkRenameWorkspace(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const workspaceId = typeof msg.workspaceId === "string" ? msg.workspaceId.trim() : "";
 		if (!workspaceId) return this.ack(client, msg.reqId, false, "缺少 workspaceId");
 		const title = typeof msg.title === "string" ? msg.title.trim() : "";
@@ -6920,7 +7300,7 @@ var WorkBridge = class WorkBridge {
 	* archived or just-deleted session can still render its own history.
 	*/
 	async handleAttachmentRead(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const ref = msg.attachment;
 		if (!ref || typeof ref !== "object" || typeof ref.attachmentId !== "string" || !ref.attachmentId) return this.ack(client, msg.reqId, false, "缺少附件标识");
 		const sc = await this.awaitController();
@@ -6952,7 +7332,7 @@ var WorkBridge = class WorkBridge {
 	* shape: it is its own typed request so the payload stays strict.
 	*/
 	handleChangesSummary(client, msg) {
-		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作(Beta)已关闭");
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
 		const ctx = this.ctx;
 		let svc;
 		try {

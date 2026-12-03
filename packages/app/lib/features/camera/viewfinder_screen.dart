@@ -1336,7 +1336,6 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
             builder: (_) => CropScreen(
               bytes: bytes,
               defaultCropRatio: widget.store.defaultCropRatio,
-              handleSize: widget.store.handleSize,
             ),
           ),
         );
@@ -1463,7 +1462,6 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
               await UploadQueue.instance.enqueue(bytes: finalBytes, name: _asJpegNameIfNeeded(name, finalBytes));
             },
             defaultCropRatio: widget.store.defaultCropRatio,
-            handleSize: widget.store.handleSize,
           ),
         ),
       );
@@ -2456,7 +2454,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
             compact: compact,
             rotate: rotate,
             icon: _cropBeforeSend ? Icons.crop : Icons.crop_free,
-            label: _cropBeforeSend ? '裁剪:开' : '裁剪:关',
+            label: _cropBeforeSend ? '编辑开启' : '编辑关闭',
             // 开启态用相机橙提醒(与闪光灯/对焦锁同一色语),关闭态保持原样
             active: _cropBeforeSend,
             onTap: () => setState(() => _cropBeforeSend = !_cropBeforeSend),

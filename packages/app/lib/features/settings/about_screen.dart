@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../ui/background_art.dart';
+import '../../ui/focus.dart';
 import '../../ui/theme_tokens.dart';
 
 /// One searchable help entry (title on the left, body on the right).
@@ -56,7 +57,7 @@ class _AboutScreenState extends State<AboutScreen> {
       _HelpItem('对焦', '设置 → 拍摄与上传 → 「取景对焦」:开启后点击对焦、长按锁定对焦;锁定后左上角常驻「对焦锁定」角标,再点击对焦即解锁。'),
       _HelpItem('缩放', '取景画面双指捏合即可变焦(多摄手机自动走光学变焦);放大后右上角显示当前倍率,回到 1.0x 自动隐藏。'),
       _HelpItem('闪光灯', '取景页右上角闪光灯按钮:关 → 自动(光线昏暗时拍照自动闪光)→ 常亮 三态循环;常亮会随空闲关相机一起熄灭,唤醒后自动恢复。'),
-      _HelpItem('裁剪', '设置 → 拍摄与上传 → 默认裁剪范围(默认 90%):框选范围、手柄大小可调;裁剪页点 ✕ 丢弃、点「完成」输出;裁剪开启后取景页底部裁剪按钮显示橙色。'),
+      _HelpItem('裁剪', '设置 → 拍摄与上传 → 默认裁剪范围(默认 100%,整图):进入裁剪页可拖四角调整范围;裁剪页点 ✕ 丢弃、点「完成」输出;裁剪开启后取景页底部按钮显示「编辑开启」并呈橙色。'),
       _HelpItem('画笔/马赛克', '裁剪页底部「裁剪/画笔/马赛克」三种模式:画笔直接涂抹,马赛克块状打码,各有三档粗细/模糊度,可逐笔撤销;旋转 90° 会清空笔迹。'),
       _HelpItem('批量上传', '相册多选直接批量发送;开启裁剪后逐张裁切并自动上传,中途点 ✕ 丢弃剩余全部。'),
       _HelpItem('拍照提醒', '设置 → 拍摄与上传:电脑端(含对话内模型)请求本机拍照时,弹出消息条并震动两次提醒;默认开启,可关闭。'),
@@ -67,10 +68,10 @@ class _AboutScreenState extends State<AboutScreen> {
       _HelpItem('自动切换', '设置 → 连接与配对 → 「自动选择可用连接」:当前电脑不可达时自动切到可用的已配对电脑(默认关)。'),
       _HelpItem('检查更新', '设置 → 检查更新;APP 启动时也会自动检查,有新版时在设置页提示;电脑端插件在悬浮窗内有更新提醒。'),
     ]),
-    // 工作 (Beta):手机直接参与电脑端会话。1.2.0 起默认开启,是独立一级
+    // 工作:手机直接参与电脑端会话。1.2.0 起默认开启,是独立一级
     // 页签——帮助页此前只有相机内容,用户反馈「工作部分缺失」,故单列一组。
-    _HelpGroup('工作 (Beta)', <_HelpItem>[
-      _HelpItem('打开工作页签', '设置 → 工作 (Beta) 默认已开启,底部导航会出现「工作」页签(底部四个标签只显示图标、不显示文字);关闭后页签隐藏,重新打开即恢复,无需重启 App。'),
+    _HelpGroup('工作', <_HelpItem>[
+      _HelpItem('打开工作页签', '设置 → 工作:默认已开启,底部导航会出现「工作」页签(底部四个标签只显示图标、不显示文字);关闭后页签隐藏,重新打开即恢复,无需重启 App。'),
       _HelpItem('会话列表', '工作页按工作区分组列出电脑端会话;点组头展开/收起,右上角搜索可过滤;组头「＋」可在该工作区新建会话。'),
       _HelpItem('手机参与对话', '进入会话即可看到电脑端 AI 的实时输出(Markdown/LaTeX 正常渲染);手机可直接发消息、发图(每条最多 4 张)、输入 / 斜杠命令与 @ 引用。'),
       _HelpItem('新建空白会话', '「＋」新建后直接进入空白会话,发第一句即同步到电脑端;未发言就退出,手机列表不会残留空会话(电脑端同样不显示)。'),
@@ -78,8 +79,8 @@ class _AboutScreenState extends State<AboutScreen> {
       _HelpItem('权限档位', '会话右上角「模型 / 权限」入口可切权限档位(以电脑端实际提供的档位为准);刚创建、还没发过消息的会话不能切,先发一条消息即可。'),
       _HelpItem('模型切换', '同一入口可切换模型与推理档位,支持搜索;新选择从下一条消息起生效。'),
       _HelpItem('折叠与执行过程', 'AI 回复的回合可点击折叠/展开;执行中的回合显示「执行中」,展开可看「思考 N 段 / 工具调用 N 次」、工具参数与文件改动。'),
-      _HelpItem('定位条', '对话页贴边定位条可快速跳到某条消息;设置 → 工作 (Beta) → 定位条设置可改左右、关闭,或让压缩前历史不占刻度。'),
-      _HelpItem('工作页文字大小', '设置 → 工作 (Beta) → 工作页文字大小,四档可选;只影响工作页与工作对话,其他标签页不受影响。'),
+      _HelpItem('定位条', '对话页贴边定位条可快速跳到某条消息;设置 → 工作 → 定位条设置可改左右、关闭,或让压缩前历史不占刻度。'),
+      _HelpItem('工作页文字大小', '设置 → 工作 → 工作页文字大小,四档可选;只影响工作页与工作对话,其他标签页不受影响。'),
       _HelpItem('分叉 / 归档 / 产物', '会话可按消息分叉、归档;归档后从列表消失,记录仍保留在电脑端;会话里的产物文件可下载后用其他应用打开。'),
       _HelpItem('工作下载', '历史页「工作下载」按工作区分组,默认全部折叠,点组头展开;顶部搜索框可搜文件名、工作区名、文件夹名,多个关键词用空格分隔。'),
       _HelpItem('缓存与增量加载', '再次进入会话会先用本地缓存秒开,再向电脑端拉增量;提示「正在进行增量更新」属正常。'),
@@ -193,6 +194,7 @@ class _AboutScreenState extends State<AboutScreen> {
   }
 
   Future<void> _jumpToGroup(int index) async {
+    dismissKeyboard(); // 点分组 chip 即收键盘,滚动内容不被输入法遮挡
     final target = _groupKeys[index].currentContext;
     if (target == null) return;
     await Scrollable.ensureVisible(
@@ -356,6 +358,10 @@ class _AboutScreenState extends State<AboutScreen> {
               controller: _searchController,
               onChanged: (value) => setState(() => _query = value),
               textInputAction: TextInputAction.search,
+              // 搜索完点页面其它地方/按搜索键立即收键盘:避免焦点仍挂在
+              // 搜索框上,后续点按钮或关闭弹窗时输入法又弹出来。
+              onTapOutside: unfocusOnTapOutside,
+              onSubmitted: (_) => dismissKeyboard(),
               style: TextStyle(color: colors.textPrimary, fontSize: 14),
               decoration: InputDecoration(
                 hintText: '搜索帮助内容',

@@ -217,6 +217,11 @@ export interface WorkSessionSummary {
   blank?: boolean;
   /** Working directory of the session (grouping key on the phone). */
   cwd?: string;
+  /** 1.2.3: the Agent preset the session was started with (dsh projection
+   *  `agentPreset`: standard / ptc / minimal / cordis or a custom id).
+   *  Omitted by older hosts and by list rows whose projection is missing —
+   *  the App then falls back to a `session_preset_req` read. */
+  preset?: string;
 }
 
 /** One workspace row riding session_list.workspaces (contract A1): the desktop
@@ -252,6 +257,27 @@ export interface WorkSendFile {
   name: string;
 }
 
+/**
+ * How the phone composer should treat the text typed after a slash command
+ * (1.2.3). Advisory only — the host still owns execution; the App uses it to
+ * decide whether trailing text belongs to the command or is a separate prompt:
+ * - `standalone`      no argument. Trailing text is NOT command input; the host
+ *                     refuses it and returns a `commandPlan` split (see
+ *                     work_send) instead of silently dropping the text.
+ * - `parameter`       one structured argument (preset name, mode verb, ...).
+ * - `commandText`     free-form text consumed by the command itself.
+ * - `commandWithPrompt` the trailing text is also steered into the session as
+ *                     a prompt by the command handler (e.g. `/plan <message>`).
+ * - `clientAction`    the slash entry's real effect is client-side (a dialog or
+ *                     download); no meaningful argument grammar.
+ */
+export type WorkCommandInputMode =
+  | "standalone"
+  | "parameter"
+  | "commandText"
+  | "commandWithPrompt"
+  | "clientAction";
+
 /** Slash command descriptor mirrored from the host CommandRuntime. */
 export interface WorkCommandInfo {
   /** Canonical lowercase name (without the leading slash). */
@@ -263,6 +289,10 @@ export interface WorkCommandInfo {
   attachments?: boolean;
   /** Placeholder hint for free-form input. */
   hint?: string;
+  /** Composer grammar hint (1.2.3). Absent from older hosts — the App then
+   *  uses its conservative builtin fallback (only compact/export are known
+   *  standalone; third-party commands remain parameter commands). */
+  inputMode?: WorkCommandInputMode;
 }
 
 /**
@@ -322,9 +352,24 @@ export interface WorkDeviceRow {
   lastSeenAt: number;
 }
 
+/**
+ * Additive work-channel capabilities. The package version alone cannot prove
+ * which code is loaded: a profile may still contain an older build carrying the
+ * same version string. Clients use these flags to select a safe compatibility
+ * path without depending on version ordering.
+ */
+export interface WorkHelloCapabilities {
+  /** commands_list carries inputMode and standalone sends return commandPlan. */
+  commandInputModes?: boolean;
+  /** A cold session is resumed through sessionController before command exec. */
+  coldCommandResume?: boolean;
+  /** The host dedupes command retries by sessionId + requestId + line. */
+  commandIdempotency?: boolean;
+}
+
 /** Host→phone: work channel handshake (first frame after the upgrade). */
 export type WorkServerMessage =
-  | { type: "work_hello"; enabled: true; version: string }
+  | { type: "work_hello"; enabled: true; version: string; capabilities?: WorkHelloCapabilities }
   // workspaces (contract A1): the desktop workspace-registry rows for
   // phone-side grouping. absent = workspace probe failed or a legacy host —
   // the phone must fall back to cwd grouping when the field is missing.
@@ -339,6 +384,17 @@ export type WorkServerMessage =
     }
   // the host command registry changed — drop any phone-side command cache
   | { type: "commands_changed" }
+  // 1.2.3 tail handoff: the turn's `turn/end` record is now durable. The App
+  // uses this as a SECOND, late tail-refresh trigger (the stream `end` one
+  // fires before turn/end lands, so a single fetch could miss it and leave
+  // the last answer folded under「执行中…」until a full re-subscribe). Not a
+  // foldable event — the App must NOT add endSeq to its seen-seq set; the
+  // subsequent history_page/snapshot delivers the real records.
+  | { type: "session_tail_done"; sessionId: string; turn?: number; endSeq?: number }
+  // 1.2.3: the Agent preset of the subscribed session (sent on subscribe).
+  // preset id = standard / ptc / minimal / cordis or a custom roster id; the
+  // App maps built-ins to their Chinese names locally.
+  | { type: "session_preset"; sessionId: string; preset: string }
   // 需求6: emitted IMMEDIATELY after the subscribe ack and BEFORE the possibly
   // multi-second readSession — the App flips its loading copy to「电脑端正在
   // 读取会话」instead of sitting on a generic spinner. reqId echoes the
@@ -506,8 +562,10 @@ export type WorkClientMessage =
   | { type: "session_subscribe"; reqId: string; sessionId: string; sinceSeq?: number }
   // mint a blank session (cwd XOR workspaceId — dsh rejects both); the group
   // "+" button passes the group's representative cwd so the session lands in
-  // the same phone-side grouping bucket
-  | { type: "session_create"; reqId: string; cwd?: string; workspaceId?: string }
+  // the same phone-side grouping bucket. preset (1.2.3) = the Agent preset
+  // chosen in the phone's mode sheet (standard/ptc/minimal/cordis or a custom
+  // roster id); omitted = the host's default preset.
+  | { type: "session_create"; reqId: string; cwd?: string; workspaceId?: string; preset?: string }
   // fork (desktop turn-tail parity): duplicate the session's event prefix up
   // to and INCLUDING atSeq into a new session. Omitting atSeq forks from the
   // latest completed turn. title = the source's display title, used for the
@@ -528,7 +586,17 @@ export type WorkClientMessage =
       // skills are prompt text (dsh-tool-skill injects the body on the next
       // turn), not commands — routing them through commands.execute() would
       // fail with "未知命令". Omitted/false keeps the old command semantics.
-      asPrompt?: boolean }
+      asPrompt?: boolean;
+      // opaque client-side correlation id for one split send group (1.2.3):
+      // a standalone command plus the prompt the phone sends right after it
+      // carry the same value so the App can group their optimistic rows. The
+      // host never dedupes or routes on it (work_send idempotency stays
+      // requestId-based) and only echoes it in the ack data.
+      clientGroupId?: string;
+      // optional local timeline metadata (1.2.3); host ignores both. ordinal 0
+      // is the command/skill bubble, 1 its trailing ordinary prompt.
+      clientOrdinal?: number;
+      slashKind?: "command" | "skill" }
   | { type: "work_cancel"; reqId: string; sessionId: string }
   // sessionId (optional): when present the ack's data.current carries the
   // session's effective model selection ({provider, model, reasoningEffort?},
@@ -545,6 +613,11 @@ export type WorkClientMessage =
   // acks, so the App must prefetch in the background and let the sheet open
   // regardless (same doctrine as permission_catalog_req).
   | { type: "session_stats_req"; reqId: string; sessionId: string }
+  // Agent-preset read (1.2.3): the session's current preset id, used by the
+  // settings sheet title「会话设置（PTC 模式）」. Read-only projection read;
+  // an older host has no handler and never acks, so the App falls back to the
+  // preset carried by session_list rows / its own create-time memory.
+  | { type: "session_preset_req"; reqId: string; sessionId: string }
   // switch the session's permission preset. name MUST be one of the
   // permission_catalog_req options' value (host whitelist-matches); the host
   // writes it through the SAME /permission <preset> command path the desktop

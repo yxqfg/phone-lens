@@ -13,6 +13,7 @@ import 'features/pair/pair_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/work/work_screen.dart';
 import 'ui/breakpoints.dart';
+import 'ui/focus.dart';
 import 'ui/theme_tokens.dart';
 
 Future<void> main() async {
@@ -158,7 +159,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onHomeTab() {
     final i = homeTab.value;
-    if (i != _tab && mounted) setState(() => _tab = i);
+    if (i != _tab && mounted) {
+      // IndexedStack 常驻所有 tab：隐藏页里的搜索框仍是路由的 focusedChild，
+      // 切 tab 前必须清掉，否则之后从其它页 push/返回会把键盘弹回搜索框。
+      dismissKeyboard();
+      setState(() => _tab = i);
+    }
   }
 
   @override

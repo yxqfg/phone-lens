@@ -53,3 +53,4 @@ packages/phone-lens/lib/*.map
 
 # ── local AI tooling ──────────────────────────────────────────
 .zcodeignore
+research/

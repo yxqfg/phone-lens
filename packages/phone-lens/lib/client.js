@@ -1445,8 +1445,8 @@ window.__ModuleLoader__.load({
 										}, h(LensSwitch, { checked: st.modelToolsConfirmFree, onChange: (v) => void patch({ modelToolsConfirmFree: v }) })),
 										h(LensSetRow, {
 											key: "t3",
-											title: "工作 (Beta)",
-											desc: "允许手机 App 镜像并操作本机会话(流式/发送/停止等)。默认关闭;关闭时手机端工作入口不可用",
+											title: "工作",
+											desc: "允许手机 App 镜像并操作本机会话(流式/发送/停止等)。默认开启;关闭时手机端工作入口不可用",
 										}, h(LensSwitch, { checked: !!st.workBetaEnabled, onChange: (v) => void patch({ workBetaEnabled: v }) })),
 									],
 					),

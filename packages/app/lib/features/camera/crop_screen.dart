@@ -17,10 +17,10 @@ import 'package:image/image.dart' as img;
 /// - Back / cancel discards the photo (returns null).
 class CropScreen extends StatefulWidget {
   final Uint8List bytes;
-  /// Default crop frame = a centered box of this fraction of the image.
+  /// Default crop frame = a centered box of this fraction of the image
+  /// (1.0 = the whole image). 1.2.3 起默认 100%：手柄改用向内延伸的
+  /// L 形角标 + 更宽的命中半径，贴边也能拖。
   final double defaultCropRatio;
-  /// Corner-handle size in px (visual + grab).
-  final double handleSize;
   /// Batch mode: the full ordered set of gallery images to crop one-by-one.
   /// When set, the screen keeps a single continuous session — after each crop
   /// it uploads (with a blocking "上传中…" overlay) then loads the next image
@@ -35,8 +35,7 @@ class CropScreen extends StatefulWidget {
   const CropScreen({
     super.key,
     required this.bytes,
-    this.defaultCropRatio = 0.9,
-    this.handleSize = 14,
+    this.defaultCropRatio = 1.0,
     this.batch,
     this.batchNames,
     this.onBatchUpload,
@@ -81,6 +80,13 @@ class _Stroke {
 }
 
 const int _defaultPenRgb = 0xE5484D; // the classic marker red
+
+/// 1.2.3: 手柄尺寸不再可配（设置项已删除），固定为视觉 14px。
+/// 视觉尺寸与命中范围解耦：角标画成向内延伸的 L 形，触控半径另算
+/// [_kCropHandleGrab] 屏幕像素 —— 100% 全画幅时角落在图像边缘，
+/// 仍有一段朝画面内部的宽命中带，手指不必压到屏幕边缘（系统手势区）。
+const double _kCropHandleVisual = 14;
+const double _kCropHandleGrab = 48;
 
 /// Plain-data stroke for the background isolate (no dart:ui dependencies).
 class _BakeStroke {
@@ -344,7 +350,7 @@ class _CropScreenState extends State<CropScreen> {
   Uint8List _encode(img.Image im) => Uint8List.fromList(img.encodeJpg(im, quality: 92));
 
   Rect _centeredCrop(double w, double h, double ratio) {
-    final r = ratio.clamp(0.2, 0.9);
+    final r = ratio.clamp(0.2, 1.0);
     return Rect.fromLTWH((w * (1 - r)) / 2, (h * (1 - r)) / 2, w * r, h * r);
   }
 
@@ -892,7 +898,9 @@ class _CropScreenState extends State<CropScreen> {
         if (crop == null) return const SizedBox.shrink();
         // leave a margin so the corner handles never sit on the screen edge
         // where Android edge-gestures (back swipe / gesture nav) steal them.
-        const pad = 18.0;
+        // 1.2.3: 18 → 32 — 100% 全画幅时四角正好落在图像边缘，30+ 才能
+        // 把手柄（及其命中带）整个挪出系统返回手势区。
+        const pad = 32.0;
         final avail = Size(constraints.maxWidth - pad * 2, constraints.maxHeight - pad * 2);
         final viewport = constraints.biggest;
         // fit-contain the image into the available area
@@ -935,6 +943,14 @@ class _CropScreenState extends State<CropScreen> {
         ];
         final drawing = _drawMode != _DrawMode.crop;
         return GestureDetector(
+          // 1.2.3 fix: without an explicit behavior the detector defaults to
+          // deferToChild, and the only hit-testable children live inside
+          // imgRect. At 100% the corner handles sit exactly ON the image edge
+          // (half of each square outside it), so presses on the outer half —
+          // or anywhere on the screen-edge side — never reached onScaleStart
+          // and the frame felt completely stuck. opaque makes the whole
+          // canvas (including the margin around the image) draggable.
+          behavior: HitTestBehavior.opaque,
           // scale gestures are a strict superset of pan: one finger drags
           // (draw / crop), two fingers pinch-zoom+pan the whole canvas.
           onScaleStart: (d) => _onScaleStart(d, imgRect, scale, drawing, cd),
@@ -942,6 +958,8 @@ class _CropScreenState extends State<CropScreen> {
           onScaleEnd: (d) {
             _lastPanDrawing = false;
             _mode = _none; // crop drag state must never survive a reconfigure
+            _dragOrigin = null;
+            _dragStartContent = null;
             // The recognizer fires end ALSO when going 2→1 fingers (then
             // re-fires start for the surviving finger with the scale reset) —
             // only reset the pinch bookkeeping when EVERY finger has lifted,
@@ -972,7 +990,6 @@ class _CropScreenState extends State<CropScreen> {
                       child: CustomPaint(
                         painter: _CropPainter(
                           cropBox: cropBox,
-                          handleSize: widget.handleSize,
                           zoomScale: 1.0 / _zoom, // frame/handles stay screen-sized
                           strokes: displayStrokes,
                           pixelated: _pixelated,
@@ -1012,7 +1029,7 @@ class _CropScreenState extends State<CropScreen> {
     if (drawing) {
       _beginStroke(content, imgRect, scale);
     } else {
-      _onPanStart(content, imgRect, cd);
+      _onPanStart(content, cd);
     }
   }
 
@@ -1042,7 +1059,7 @@ class _CropScreenState extends State<CropScreen> {
     if (drawing) {
       _extendStroke(_toContent(d.localFocalPoint), imgRect, scale);
     } else {
-      _onPanUpdate(d.focalPointDelta / _zoom, scale);
+      _onPanUpdate(_toContent(d.localFocalPoint), scale);
     }
   }
 
@@ -1071,9 +1088,18 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   bool _lastPanDrawing = false;
+  /// 1.2.3: crop drag is computed from the gesture's START rect + the total
+  /// content-space displacement, not from per-frame deltas. Per-frame deltas
+  /// had to be re-clamped on every move; at 100% (frame flush with the image)
+  /// an outward nudge clamped to zero and the frame appeared glued in place.
+  Rect? _dragOrigin;
+  Offset? _dragStartContent;
 
   void _beginStroke(Offset local, Rect imgRect, double scale) {
     if (_image == null) return;
+    // the gesture layer is opaque across the whole canvas now; keep strokes
+    // from starting in the letterbox margin around the image
+    if (!imgRect.contains(local)) return;
     final px = ((local.dx - imgRect.left) / scale).clamp(0.0, _imgW);
     final py = ((local.dy - imgRect.top) / scale).clamp(0.0, _imgH);
     final mosaic = _drawMode == _DrawMode.mosaic;
@@ -1102,34 +1128,47 @@ class _CropScreenState extends State<CropScreen> {
     setState(() => s.points.add(Offset(px, py)));
   }
 
-  void _onPanStart(Offset local, Rect imgRect, Rect cd) {
+  void _onPanStart(Offset local, Rect cd) {
+    // record the pre-drag frame + the content point the finger landed on;
+    // every update below is derived from these two (stable under clamping)
+    _dragOrigin = _crop;
+    _dragStartContent = local;
     final handles = {
       _tl: cd.topLeft,
       _tr: cd.topRight,
       _bl: cd.bottomLeft,
       _br: cd.bottomRight,
     };
-    // generous hit zone around each handle (content-space: divided by zoom
-    // so the on-screen grab radius stays constant while zoomed in)
-    final grab = (widget.handleSize + 20) / _zoom;
+    // 1.2.3: 命中半径固定 48 屏幕像素（除以 zoom 保持手感不随放大变化）。
+    // 不再额外要求触点落在 imgRect 内 —— 100% 时角点就在图像边缘，
+    // 手指稍微压出画面一点点也必须能抓到。
+    final grab = _kCropHandleGrab / _zoom;
+    int? best;
+    var bestDist = double.infinity;
     for (final e in handles.entries) {
-      if ((local - e.value).distance <= grab && local.dx >= imgRect.left - grab && local.dx <= imgRect.right + grab && local.dy >= imgRect.top - grab && local.dy <= imgRect.bottom + grab) {
-        _mode = e.key;
-        return;
+      final d = (local - e.value).distance;
+      if (d <= grab && d < bestDist) {
+        bestDist = d;
+        best = e.key;
       }
+    }
+    if (best != null) {
+      _mode = best;
+      return;
     }
     _mode = cd.contains(local) ? _move : _none;
   }
 
-  void _onPanUpdate(Offset deltaImgScreen, double scale) {
+  void _onPanUpdate(Offset content, double scale) {
     if (_mode == _none) return;
-    final crop = _crop;
-    if (crop == null) return; // mid-swap (batch advance) — nothing to drag
-    // convert screen delta to image px
-    final dx = deltaImgScreen.dx / scale;
-    final dy = deltaImgScreen.dy / scale;
-    final minSz = 24.0;
-    double l = crop.left, t = crop.top, r = crop.right, b = crop.bottom;
+    final origin = _dragOrigin;
+    final start = _dragStartContent;
+    if (origin == null || start == null) return; // mid-swap (batch advance)
+    // total displacement since the gesture started, in image px
+    final dx = (content.dx - start.dx) / scale;
+    final dy = (content.dy - start.dy) / scale;
+    const minSz = 24.0;
+    double l = origin.left, t = origin.top, r = origin.right, b = origin.bottom;
     if (_mode == _move) {
       l += dx;
       t += dy;
@@ -1142,10 +1181,10 @@ class _CropScreenState extends State<CropScreen> {
       if (b > _imgH) { t -= b - _imgH; b = _imgH; }
     } else {
       // resize the dragged corner, clamped inside image and min size
-      if (_mode == _tl || _mode == _bl) l = (l + dx).clamp(0, r - minSz);
-      if (_mode == _tr || _mode == _br) r = (r + dx).clamp(l + minSz, _imgW);
-      if (_mode == _tl || _mode == _tr) t = (t + dy).clamp(0, b - minSz);
-      if (_mode == _bl || _mode == _br) b = (b + dy).clamp(t + minSz, _imgH);
+      if (_mode == _tl || _mode == _bl) l = (origin.left + dx).clamp(0.0, origin.right - minSz);
+      if (_mode == _tr || _mode == _br) r = (origin.right + dx).clamp(origin.left + minSz, _imgW);
+      if (_mode == _tl || _mode == _tr) t = (origin.top + dy).clamp(0.0, origin.bottom - minSz);
+      if (_mode == _bl || _mode == _br) b = (origin.bottom + dy).clamp(origin.top + minSz, _imgH);
     }
     setState(() => _crop = Rect.fromLTRB(l, t, r, b));
   }
@@ -1176,7 +1215,6 @@ class _DisplayStroke {
 
 class _CropPainter extends CustomPainter {
   final Rect cropBox; // relative to the canvas origin (== image display box)
-  final double handleSize;
   /// 1 / zoom — shrinks frame stroke & corner handles by the view zoom so
   /// they keep a constant on-screen size while the image is magnified.
   final double zoomScale;
@@ -1185,7 +1223,6 @@ class _CropPainter extends CustomPainter {
   final bool drawHandles;
   _CropPainter({
     required this.cropBox,
-    required this.handleSize,
     this.zoomScale = 1.0,
     this.strokes = const [],
     this.pixelated,
@@ -1248,20 +1285,46 @@ class _CropPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2 * zoomScale;
     canvas.drawRect(r, frame);
-    // corner handles at the configured size
+    // corner handles: inward L-brackets (plus a small knob). Visual size stays
+    // constant on screen; the grab radius is larger (see _onPanStart). Drawing
+    // the arms INWARD matters at 100%: the corner itself sits on the image
+    // edge, but the visible/draggable affordance reaches well inside.
     if (!drawHandles) return;
-    final h = Paint()..color = Colors.white;
-    final hs = handleSize * zoomScale;
+    final hs = _kCropHandleVisual * zoomScale; // knob side, screen-constant
+    final arm = 20 * zoomScale;
     final half = hs / 2;
+    final handlePaint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3 * zoomScale
+      ..strokeCap = StrokeCap.round;
+    // knob fill so the exact corner is still obvious at a glance
+    final knobPaint = Paint()..color = Colors.white;
     for (final p in [r.topLeft, r.topRight, r.bottomLeft, r.bottomRight]) {
-      canvas.drawRect(Rect.fromLTWH(p.dx - half, p.dy - half, hs, hs), h);
+      final l = (p.dx - r.left).abs() < 0.5; // left column?
+      final t = (p.dy - r.top).abs() < 0.5; // top row?
+      final hx = l ? 1 : -1; // arm directions point into the frame
+      final vy = t ? 1 : -1;
+      canvas.drawLine(p, p.translate(hx * arm, 0), handlePaint);
+      canvas.drawLine(p, p.translate(0, vy * arm), handlePaint);
+      // knob tucked fully inside the frame (corner-relative, clamped): at
+      // 100% the centered version would overhang the image and sit under the
+      // system edge-gesture strip.
+      canvas.drawRect(
+        Rect.fromLTWH(
+          (p.dx - half).clamp(r.left, r.right - hs),
+          (p.dy - half).clamp(r.top, r.bottom - hs),
+          hs,
+          hs,
+        ),
+        knobPaint,
+      );
     }
   }
 
   @override
   bool shouldRepaint(covariant _CropPainter old) =>
       old.cropBox != cropBox ||
-      old.handleSize != handleSize ||
       old.zoomScale != zoomScale ||
       !identical(old.strokes, strokes) ||
       !identical(old.pixelated, pixelated) ||

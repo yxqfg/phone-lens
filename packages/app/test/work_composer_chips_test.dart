@@ -23,6 +23,11 @@ void main() {
   HttpServer? wsServer;
   // 可配置的 host 应答(1.2.0 回归:残缺目录 / 冷会话降级 / ack 失败)
   var hostCommands = <String>['compact'];
+  // 1.2.3:host 在 commands_list 里声明的 inputMode(standalone/parameter/…)
+  var hostCommandModes = <String, String>{};
+  // 1.2.3 拆分/拦截:前 N 个 work_send 直接失败(可带 host 的 commandPlan)
+  var failSends = 0;
+  Map<String, dynamic>? nextSendPlan;
   // 技能目录:与 commands 同一条 ack(data.skills)。null = 旧 host(无该键);
   // skillsError 非空 = host 暂时读不到(不能当权威空缓存)。
   List<Map<String, dynamic>>? hostSkills = const [
@@ -58,6 +63,9 @@ void main() {
     work.sendSinkForTest = null;
     frames.clear();
     hostCommands = ['compact'];
+    hostCommandModes = <String, String>{};
+    failSends = 0;
+    nextSendPlan = null;
     hostSkills = const [
       {'kind': 'skill', 'name': 'code-review', 'description': '审查改动', 'modelInvocable': true},
       {'kind': 'skill', 'name': 'english-phrase', 'description': '英语笔记本', 'modelInvocable': false},
@@ -80,7 +88,13 @@ void main() {
           'data': {
             'commands': [
               for (final name in hostCommands)
-                {'name': name, 'description': '$name 说明', 'aliases': <String>[], 'attachments': false},
+                {
+                  'name': name,
+                  'description': '$name 说明',
+                  'aliases': <String>[],
+                  'attachments': false,
+                  if (hostCommandModes[name] != null) 'inputMode': hostCommandModes[name],
+                },
             ],
             if (hostSkills != null) 'skills': hostSkills,
             if (hostSkillsError != null) 'skillsError': hostSkillsError,
@@ -112,6 +126,21 @@ void main() {
         });
         break;
       case 'work_send':
+        if (failSends > 0) {
+          failSends--;
+          work.feedFrameForTest({
+            'type': 'work_ack',
+            'reqId': frame['reqId'],
+            'ok': false,
+            'reason': '发送失败',
+            'data': {
+              'requestId': frame['requestId'],
+              if (nextSendPlan != null) 'commandPlan': nextSendPlan,
+            },
+          });
+          nextSendPlan = null;
+          break;
+        }
         work.feedFrameForTest({
           'type': 'work_ack',
           'reqId': frame['reqId'],
@@ -203,8 +232,24 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pickFile(WidgetTester tester) async {
-    await tester.enterText(field(), '@main');
+  Future<void> pickCommandNamed(WidgetTester tester, String query, String name) async {
+    await tester.enterText(field(), query);
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(ListTile, '/$name'), findsOneWidget, reason: '命令目录应渲染 /$name');
+    await tester.tap(find.widgetWithText(ListTile, '/$name'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> pickSkill(WidgetTester tester) async {    await tester.enterText(field(), '/code');
+    await tester.pump(); // controller listener → 弹面板
+    await tester.pump(); // commands_list ack 注入后的 setState
+    expect(find.text('/code-review'), findsOneWidget, reason: '技能目录应从 host ack 渲染');
+    await tester.tap(find.text('/code-review'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> pickFile(WidgetTester tester) async {    await tester.enterText(field(), '@main');
     await tester.pump(const Duration(milliseconds: 260)); // mention debounce 200ms
     await tester.pump();
     expect(find.textContaining('main.dart'), findsWidgets, reason: '文件候选应从 host ack 渲染');
@@ -217,12 +262,13 @@ void main() {
       frames.where((f) => f['type'] == 'work_send' && f['text'] != '/__probe__');
 
   testWidgets('① 选命令 → 整块 chip 前置,正文不含 /compact;发送拼回「命令 + 正文」', (tester) async {
+    hostCommandModes['compact'] = 'parameter';
     await pumpChat(tester);
     await pickCommand(tester);
 
     expect(chips(), findsOneWidget, reason: '选中的命令应变成原子 chip');
     expect(fieldText(tester).trim(), isEmpty, reason: '触发 token /com 已从正文移除');
-    expect(find.descendant(of: chips().first, matching: find.text('/compact')), findsOneWidget);
+    expect(find.descendant(of: chips().first, matching: find.text('compact')), findsOneWidget);
 
     await tester.enterText(field(), '补充说明');
     await tester.pump();
@@ -250,12 +296,13 @@ void main() {
   });
 
   testWidgets('③ 命令 chip 永远插在第 0 位(即使先选了引用)', (tester) async {
+    hostCommandModes['compact'] = 'parameter';
     await pumpChat(tester);
     await pickFile(tester);
     await pickCommand(tester);
 
     expect(chips(), findsNWidgets(2));
-    expect(find.descendant(of: chips().first, matching: find.text('/compact')), findsOneWidget,
+    expect(find.descendant(of: chips().first, matching: find.text('compact')), findsOneWidget,
         reason: '命令必须排在所有引用之前');
     expect(find.descendant(of: chips().at(1), matching: find.text('@lib/main.dart')), findsOneWidget);
 
@@ -486,18 +533,15 @@ void main() {
     expect(find.text('仅用户', skipOffstage: false), findsOneWidget, reason: 'modelInvocable:false 的技能必须有徽章');
   });
 
-  testWidgets('⑱ 选技能只插入 /name 文本(不建 chip),发送带 asPrompt 且按普通消息落行', (tester) async {
+  testWidgets('⑱ 选技能 → 独立绿色 chip(正文留在输入框),发送 asPrompt+slashKind=skill 并落技能气泡', (tester) async {
     await pumpChat(tester);
-    await tester.enterText(field(), '/code');
-    await tester.pump();
-    await tester.pump();
-    await tester.tap(find.text('/code-review'));
-    await tester.pumpAndSettle();
+    await pickSkill(tester);
 
-    expect(chips(), findsNothing, reason: '技能不产生命令 chip');
-    expect(fieldText(tester), '/code-review ', reason: '与桌面 onPick 一致:只插文本');
+    expect(chips(), findsOneWidget, reason: '技能必须是独立 chip,不再只往正文插 /name');
+    expect(find.descendant(of: chips().first, matching: find.text('code-review')), findsOneWidget);
+    expect(fieldText(tester).trim(), isEmpty, reason: '触发 token /code 已从正文移除');
 
-    await tester.enterText(field(), '/code-review 看下改动');
+    await tester.enterText(field(), '看下改动');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward));
     await tester.pumpAndSettle();
@@ -505,11 +549,25 @@ void main() {
     final sent = sends().last;
     expect(sent['text'], '/code-review 看下改动');
     expect(sent['asPrompt'], isTrue, reason: 'host 必须按 prompt 处理,不能走 commands.execute');
+    expect(sent['slashKind'], 'skill', reason: '技能身份必须显式带给 host/store');
     expect(
       work.items.value.any((i) => i.text.contains('看下改动') && i.kind == 'command'),
       isFalse,
       reason: '技能是 prompt,乐观行不能是 command',
     );
+    final skillRow = work.items.value.where((i) => i.slashKind == 'skill').toList();
+    expect(skillRow, hasLength(1), reason: '乐观行必须保留 slashKind=skill(不能只剩 asPrompt)');
+    expect(skillRow.single.asPrompt, isTrue);
+    // UI:绿色技能气泡独立存在,正文在标题下方(同一气泡)。
+    expect(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SkillBubble'), findsOneWidget);
+    expect(find.descendant(
+      of: find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SkillBubble'),
+      matching: find.text('code-review'),
+    ), findsOneWidget, reason: '技能气泡标题不带 /');
+    expect(find.descendant(
+      of: find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SkillBubble'),
+      matching: find.text('看下改动'),
+    ), findsOneWidget, reason: '正文保留在技能气泡下方');
   });
 
   testWidgets('⑲ 旧 host(ack 无 skills 键)→ 只显示命令组,不报错', (tester) async {
@@ -543,5 +601,299 @@ void main() {
     await tester.pump();
     expect(frames.where((f) => f['type'] == 'commands_list').length, 2,
         reason: '暂时失败不能被钉成权威空目录');
+  });
+
+  // ── 1.2.3:技能/命令独立 chip + 发送期仲裁 ────────────────────────────────
+
+  testWidgets('㉑ 指令 chip 唯一、可整块点掉;有指令 chip 时不再弹 / 面板', (tester) async {
+    await pumpChat(tester);
+    await pickSkill(tester);
+    expect(chips(), findsOneWidget);
+
+    // 已有技能 chip → 再输 / 不应弹面板(唯一:不能再叠加第二个指令)
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(ListTile, '/compact'), findsNothing);
+    expect(chips(), findsOneWidget);
+
+    // 点掉技能 → / 面板恢复,可选命令
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(chips(), findsNothing);
+    await pickCommand(tester);
+    expect(chips(), findsOneWidget);
+    expect(find.descendant(of: chips().first, matching: find.text('compact')), findsOneWidget);
+  });
+
+  testWidgets('㉒ standalone + 正文 → 先裸命令、再正文,同一 clientGroupId,ordinal 0/1', (tester) async {
+    hostCommandModes['compact'] = 'standalone';
+    await pumpChat(tester);
+    await pickCommand(tester);
+    await tester.enterText(field(), '整理一下');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    await tester.pump();
+
+    final sent = sends().toList();
+    expect(sent, hasLength(2), reason: 'standalone 必须拆成两条:裸命令 + 正文');
+    expect(sent[0]['text'], '/compact');
+    expect(sent[0]['slashKind'], 'command');
+    expect(sent[0]['clientOrdinal'], 0);
+    expect(sent[1]['text'], '整理一下');
+    expect(sent[1]['asPrompt'], isNot(true));
+    expect(sent[1]['clientOrdinal'], 1);
+    expect(sent[0]['clientGroupId'], isNotNull);
+    expect(sent[1]['clientGroupId'], sent[0]['clientGroupId']);
+
+    final cmd = work.items.value.firstWhere((i) => i.kind == 'command');
+    final bodyRow = work.items.value.firstWhere((i) => i.kind == 'user');
+    expect(cmd.clientGroupId, isNotNull);
+    expect(bodyRow.clientGroupId, cmd.clientGroupId, reason: '两条乐观行必须同组,列表按 ordinal 排');
+    expect(cmd.clientOrdinal, 0);
+    expect(bodyRow.clientOrdinal, 1);
+  });
+
+  testWidgets('㉓ standalone 裸命令失败 → 正文回草稿、失败行撤掉、不重复发送', (tester) async {
+    hostCommandModes['compact'] = 'standalone';
+    await pumpChat(tester);
+    failSends = 1;
+    await pickCommand(tester);
+    await tester.enterText(field(), '重要正文');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    await tester.pump();
+
+    expect(sends(), hasLength(1), reason: '裸命令失败后不能再发正文');
+    expect(fieldText(tester), '重要正文', reason: '正文必须回到输入框');
+    expect(chips(), findsOneWidget, reason: '命令 chip 也回到草稿,便于重发');
+    expect(find.descendant(of: chips().first, matching: find.text('compact')), findsOneWidget);
+    expect(work.items.value.where((i) => i.kind == 'command'), isEmpty,
+        reason: '失败的裸命令乐观行必须撤掉,避免重发双份');
+  });
+
+  testWidgets('㉔ 手选 compact 即使 host 未声明 inputMode,也按内置 standalone 本地拆分', (tester) async {
+    await pumpChat(tester);
+    failSends = 1;
+    await pickCommand(tester); // host 未声明 inputMode
+    await tester.enterText(field(), '整理一下');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    await tester.pump();
+
+    final sent = sends().toList();
+    expect(sent, hasLength(1), reason: '先发裸命令;它失败后正文不能继续发');
+    expect(sent[0]['text'], '/compact');
+    expect(fieldText(tester), '整理一下', reason: '裸命令失败必须把正文还回草稿');
+    expect(find.descendant(of: chips().first, matching: find.text('compact')), findsOneWidget);
+    expect(work.items.value.where((i) => i.kind == 'command'), isEmpty,
+        reason: '失败的裸命令乐观行必须撤掉');
+  });
+
+  testWidgets('㉔-a 手输 /compact 正文且 host 无 inputMode → 内置规则先裸命令再正文', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '/compact 整理一下');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    final sent = sends().toList();
+    expect(sent, hasLength(2), reason: '手输命令没有 chip,也必须命中内置 standalone 规则');
+    expect(sent[0]['text'], '/compact');
+    expect(sent[0]['clientOrdinal'], 0);
+    expect(sent[1]['text'], '整理一下');
+    expect(sent[1]['clientOrdinal'], 1);
+    expect(sent[0]['clientGroupId'], sent[1]['clientGroupId']);
+  });
+
+  testWidgets('㉔-b 未知第三方命令仍走 host commandPlan 兜底拆分', (tester) async {
+    hostCommands = ['deploy'];
+    await pumpChat(tester);
+    failSends = 1;
+    nextSendPlan = {'action': 'split', 'command': '/deploy', 'prompt': '整理一下'};
+    await pickCommandNamed(tester, '/dep', 'deploy');
+    await tester.enterText(field(), '整理一下');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    await tester.pump();
+
+    final sent = sends().toList();
+    expect(sent, hasLength(3), reason: '整条(失败) + 裸命令 + 正文');
+    expect(sent[0]['text'], '/deploy 整理一下');
+    expect(sent[1]['text'], '/deploy');
+    expect(sent[1]['clientOrdinal'], 0);
+    expect(sent[2]['text'], '整理一下');
+    expect(sent[2]['clientOrdinal'], 1);
+    expect(sent[1]['clientGroupId'], sent[2]['clientGroupId']);
+    expect(work.items.value.where((i) => i.text == '/deploy 整理一下'), isEmpty,
+        reason: '被拒的整条乐观行必须撤掉,不能和拆分后的裸命令重复');
+  });
+
+  testWidgets('㉕ permission + 未知 preset(目录已加载)→ toast 拦截并保留草稿', (tester) async {
+    hostCommands = ['permission'];
+    hostCommandModes['permission'] = 'parameter';
+    await pumpChat(tester);
+    work.permissionState.value = WorkPermissionState(
+      options: [
+        WorkPermissionOption(value: 'auto', name: '自动'),
+        WorkPermissionOption(value: 'read-only', name: '只读'),
+      ],
+      current: 'auto',
+    );
+    await pickCommandNamed(tester, '/perm', 'permission');
+    await tester.enterText(field(), 'nope');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), isEmpty, reason: '目录已知且 preset 不在 value 集合时必须拦下');
+    expect(find.textContaining('未知权限档位'), findsOneWidget);
+    expect(fieldText(tester), 'nope', reason: '拦截必须保留草稿');
+    expect(chips(), findsOneWidget);
+  });
+
+  testWidgets('㉕-a permission + 已知 preset → 整条发送(正文就是参数)', (tester) async {
+    hostCommands = ['permission'];
+    hostCommandModes['permission'] = 'parameter';
+    await pumpChat(tester);
+    work.permissionState.value = WorkPermissionState(
+      options: [WorkPermissionOption(value: 'auto', name: '自动')],
+      current: 'auto',
+    );
+    await pickCommandNamed(tester, '/perm', 'permission');
+    await tester.enterText(field(), 'auto');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1));
+    expect(sends().single['text'], '/permission auto');
+  });
+
+  testWidgets('㉕-b permission 目录未加载 → 不盲拦,整条发送交给宿主校验', (tester) async {
+    hostCommands = ['permission'];
+    hostCommandModes['permission'] = 'parameter';
+    await pumpChat(tester);
+    expect(work.permissionState.value, isNull);
+    await pickCommandNamed(tester, '/perm', 'permission');
+    await tester.enterText(field(), 'whatever');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1), reason: '目录未加载时不能盲拦合法/非法参数');
+    expect(sends().single['text'], '/permission whatever');
+  });
+
+  testWidgets('㉕-d 手输 /permission 参数也先剥命令前缀再校验', (tester) async {
+    hostCommands = ['permission'];
+    hostCommandModes['permission'] = 'parameter';
+    await pumpChat(tester);
+    work.permissionState.value = WorkPermissionState(
+      options: [
+        WorkPermissionOption(value: 'auto', name: '自动'),
+        WorkPermissionOption(value: 'read-only', name: '只读'),
+      ],
+      current: 'auto',
+    );
+
+    await tester.enterText(field(), '/permission auto');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    expect(sends(), hasLength(1));
+    expect(sends().single['text'], '/permission auto');
+
+    await tester.enterText(field(), '/permission nope');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+    expect(sends(), hasLength(1), reason: '未知 preset 必须就地拦下');
+    expect(find.textContaining('未知权限档位'), findsOneWidget);
+    expect(fieldText(tester), '/permission nope', reason: '拦截后整行草稿保留');
+  });
+
+  testWidgets('㉕-c parameter 命令(goal)+ 正文 → 整条发送,正文就是参数', (tester) async {    hostCommands = ['goal'];
+    hostCommandModes['goal'] = 'parameter';
+    await pumpChat(tester);
+    await pickCommandNamed(tester, '/go', 'goal');
+    await tester.enterText(field(), '把首页改深色');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1), reason: 'parameter 默认整条发送,不能误杀合法参数');
+    expect(sends().single['text'], '/goal 把首页改深色');
+  });
+
+  testWidgets('㉖ commandWithPrompt 整条发送(不拆分);气泡标题去 /、参数保留', (tester) async {
+    hostCommands = ['plan'];
+    hostCommandModes['plan'] = 'commandWithPrompt';
+    await pumpChat(tester);
+    await pickCommandNamed(tester, '/pl', 'plan');
+    await tester.enterText(field(), '做一个计划');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1), reason: 'commandWithPrompt 必须整条发送');
+    expect(sends().single['text'], '/plan 做一个计划');
+    expect(sends().single['slashKind'], 'command');
+    // store 给所有本地命令默认 clientOrdinal=0(裸命令排序修复);正文不拆分。
+    expect(sends().single['clientOrdinal'], 0);
+    // 命令气泡:标题 = plan(不带 /),参数另起一行保留
+    expect(find.text('plan'), findsOneWidget);
+    expect(find.text('/plan'), findsNothing);
+    expect(find.text('做一个计划'), findsOneWidget);
+  });
+
+  testWidgets('㉗ 命令失败:红底仍保留 terminal 图标与去 / 标题(类型色可辨)', (tester) async {
+    await pumpChat(tester);
+    failSends = 1;
+    await pickCommand(tester);
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    final bubble = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_CommandBubble');
+    expect(bubble, findsOneWidget);
+    expect(find.descendant(of: bubble, matching: find.byIcon(Icons.terminal)), findsOneWidget,
+        reason: '错误态类型图标仍在,类型色可辨');
+    expect(find.descendant(of: bubble, matching: find.text('compact')), findsOneWidget);
+    expect(find.text('/compact'), findsNothing);
+    expect(find.text('失败 · 重发'), findsOneWidget);
+  });
+
+  testWidgets('㉘ 手输别名 /压缩 → 气泡标题去 / 显示「压缩」', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '/压缩');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1));
+    expect(sends().single['text'], '/压缩');
+    final bubble = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_CommandBubble');
+    expect(find.descendant(of: bubble, matching: find.text('压缩')), findsOneWidget);
+    expect(find.text('/压缩'), findsNothing);
+    expect(find.text('//压缩'), findsNothing);
+  });
+
+  testWidgets('㉙ 手输 //compact → 只规范化一次,绝不出现 //compact', (tester) async {
+    await pumpChat(tester);
+    await tester.enterText(field(), '//compact');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await tester.pumpAndSettle();
+
+    expect(sends(), hasLength(1));
+    expect(sends().single['text'], '//compact');
+    final bubble = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_CommandBubble');
+    expect(find.descendant(of: bubble, matching: find.text('compact')), findsOneWidget,
+        reason: 'store 已剥一层 + 气泡再规范化一次 → compact');
+    expect(find.text('//compact'), findsNothing);
   });
 }

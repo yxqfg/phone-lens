@@ -5,6 +5,8 @@ import '../../core/api.dart';
 import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
 import '../pair/pair_screen.dart';
+import '../work/work_presets.dart';
+import '../work/work_screen.dart' show showNewSessionModeSheet;
 import '../work/work_store.dart';
 import '../../ui/theme_tokens.dart';
 import 'settings_screen.dart' show SectionHeader;
@@ -16,7 +18,11 @@ import 'settings_screen.dart' show SectionHeader;
 class ConnectionSettingsPage extends StatefulWidget {
   final LensStore store;
   final VoidCallback onChanged;
-  const ConnectionSettingsPage({super.key, required this.store, required this.onChanged});
+  const ConnectionSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
 
   @override
   State<ConnectionSettingsPage> createState() => _ConnectionSettingsPageState();
@@ -82,7 +88,10 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
               onTap: () => Navigator.pop(ctx, 'rename'),
             ),
             ListTile(
-              leading: Icon(Icons.delete_outline, color: PLColors.of(ctx).danger),
+              leading: Icon(
+                Icons.delete_outline,
+                color: PLColors.of(ctx).danger,
+              ),
               title: const Text('删除此配对'),
               onTap: () => Navigator.pop(ctx, 'delete'),
             ),
@@ -103,14 +112,26 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('重命名'),
-          content: TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(hintText: '如:工作电脑')),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: '如:工作电脑'),
+          ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, ctrl.text.trim()), child: const Text('保存')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
           ],
         ),
       );
-      if (name != null && name.isNotEmpty) await widget.store.renameServer(s.id, name);
+      if (name != null && name.isNotEmpty) {
+        await widget.store.renameServer(s.id, name);
+      }
     } else if (action == 'delete') {
       if (!mounted) return;
       final ok = await showDialog<bool>(
@@ -119,8 +140,14 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
           title: Text('删除配对「${s.name}」?'),
           content: const Text('删除后需要重新扫码才能连接这台电脑。'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('删除')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('删除'),
+            ),
           ],
         ),
       );
@@ -133,10 +160,15 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
 
   Future<void> _addPairing() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => PairScreen(store: widget.store, onPaired: () {
-        if (mounted) setState(() {});
-        widget.onChanged();
-      })),
+      MaterialPageRoute(
+        builder: (_) => PairScreen(
+          store: widget.store,
+          onPaired: () {
+            if (mounted) setState(() {});
+            widget.onChanged();
+          },
+        ),
+      ),
     );
     if (mounted) setState(() {});
   }
@@ -157,32 +189,57 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
                 for (final s in servers)
                   ListTile(
                     leading: Icon(
-                      activeId == s.id ? Icons.computer : Icons.computer_outlined,
-                      color: activeId == s.id ? PLColors.of(context).success : null,
+                      activeId == s.id
+                          ? Icons.computer
+                          : Icons.computer_outlined,
+                      color: activeId == s.id
+                          ? PLColors.of(context).success
+                          : null,
                     ),
                     title: Text(s.name),
                     subtitle: Text('${s.host}:${s.port}'),
-                    trailing: activeId == s.id
-                        ? linkChip(link)
-                        : null,
+                    trailing: activeId == s.id ? linkChip(link) : null,
                     onTap: () => _serverActions(s),
                   ),
                 if (activeId != null)
                   Builder(
                     builder: (ctx) {
-                      final mismatch = _hostVersion != null && _appVersion != null && _hostVersion != _appVersion;
+                      final mismatch =
+                          _hostVersion != null &&
+                          _appVersion != null &&
+                          _hostVersion != _appVersion;
                       return ListTile(
                         dense: true,
                         leading: Icon(
-                          mismatch ? Icons.warning_amber_rounded : Icons.verified_user_outlined,
+                          mismatch
+                              ? Icons.warning_amber_rounded
+                              : Icons.verified_user_outlined,
                           size: 20,
-                          color: mismatch ? PLColors.of(ctx).warning : PLColors.of(ctx).textTertiary,
+                          color: mismatch
+                              ? PLColors.of(ctx).warning
+                              : PLColors.of(ctx).textTertiary,
                         ),
-                        title: Text('电脑端版本', style: TextStyle(color: mismatch ? PLColors.of(ctx).warning : null)),
+                        title: Text(
+                          '电脑端版本',
+                          style: TextStyle(
+                            color: mismatch ? PLColors.of(ctx).warning : null,
+                          ),
+                        ),
                         subtitle: mismatch
-                            ? Text('两端版本不一致,建议两端同时更新', style: TextStyle(color: PLColors.of(ctx).warning, fontSize: 11))
+                            ? Text(
+                                '两端版本不一致,建议两端同时更新',
+                                style: TextStyle(
+                                  color: PLColors.of(ctx).warning,
+                                  fontSize: 11,
+                                ),
+                              )
                             : null,
-                        trailing: Text(_hostVersion ?? '—', style: TextStyle(color: PLColors.of(ctx).textSecondary)),
+                        trailing: Text(
+                          _hostVersion ?? '—',
+                          style: TextStyle(
+                            color: PLColors.of(ctx).textSecondary,
+                          ),
+                        ),
                       );
                     },
                   ),
@@ -254,12 +311,14 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
     (LensStore.previewQualityHigh, '高', '720P 10fps'),
   ];
 
-  (String, String, String) get _uploadQualityEntry => _uploadQualityOptions.firstWhere(
+  (String, String, String) get _uploadQualityEntry =>
+      _uploadQualityOptions.firstWhere(
         (e) => e.$1 == widget.store.uploadQuality,
         orElse: () => _uploadQualityOptions[2],
       );
 
-  (String, String, String) get _previewQualityEntry => _previewQualityOptions.firstWhere(
+  (String, String, String) get _previewQualityEntry =>
+      _previewQualityOptions.firstWhere(
         (e) => e.$1 == widget.store.previewQuality,
         orElse: () => _previewQualityOptions[2],
       );
@@ -286,15 +345,28 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                child: Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 16,
+                  ),
+                ),
               ),
               for (final e in options)
                 ListTile(
                   leading: Icon(
-                    current == e.$1 ? Icons.check_circle : Icons.radio_button_unchecked,
-                    color: current == e.$1 ? Theme.of(ctx).colorScheme.primary : null,
+                    current == e.$1
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    color: current == e.$1
+                        ? Theme.of(ctx).colorScheme.primary
+                        : null,
                   ),
-                  title: Text(e.$2, style: const TextStyle(fontWeight: FontWeight.w500)),
+                  title: Text(
+                    e.$2,
+                    style: const TextStyle(fontWeight: FontWeight.w500),
+                  ),
                   subtitle: Text(e.$3),
                   onTap: () => Navigator.pop(ctx, e.$1),
                 ),
@@ -329,7 +401,8 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
   }
 
   String get _wakeFocusLabel =>
-      _wakeFocusOptions[widget.store.wakeFocusDelayMs] ?? '${widget.store.wakeFocusDelayMs} 毫秒';
+      _wakeFocusOptions[widget.store.wakeFocusDelayMs] ??
+      '${widget.store.wakeFocusDelayMs} 毫秒';
 
   Future<void> _pickWakeFocusDelay() async {
     final v = await showModalBottomSheet<int>(
@@ -340,13 +413,20 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(14),
-              child: Text('唤醒后对焦等待', style: TextStyle(fontWeight: FontWeight.w600)),
+              child: Text(
+                '唤醒后对焦等待',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
             for (final e in _wakeFocusOptions.entries)
               ListTile(
                 leading: Icon(
-                  widget.store.wakeFocusDelayMs == e.key ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: widget.store.wakeFocusDelayMs == e.key ? Theme.of(ctx).colorScheme.primary : null,
+                  widget.store.wakeFocusDelayMs == e.key
+                      ? Icons.check_circle
+                      : Icons.radio_button_unchecked,
+                  color: widget.store.wakeFocusDelayMs == e.key
+                      ? Theme.of(ctx).colorScheme.primary
+                      : null,
                 ),
                 title: Text(e.value),
                 onTap: () => Navigator.pop(ctx, e.key),
@@ -362,7 +442,9 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
     }
   }
 
-  String get _idleLabel => _idleOptions[widget.store.cameraIdleTimeoutMin] ?? '${widget.store.cameraIdleTimeoutMin} 分钟';
+  String get _idleLabel =>
+      _idleOptions[widget.store.cameraIdleTimeoutMin] ??
+      '${widget.store.cameraIdleTimeoutMin} 分钟';
 
   Future<void> _pickIdleTimeout() async {
     final v = await showModalBottomSheet<int>(
@@ -373,13 +455,20 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(14),
-              child: Text('空闲自动关闭相机', style: TextStyle(fontWeight: FontWeight.w600)),
+              child: Text(
+                '空闲自动关闭相机',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
             for (final e in _idleOptions.entries)
               ListTile(
                 leading: Icon(
-                  widget.store.cameraIdleTimeoutMin == e.key ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: widget.store.cameraIdleTimeoutMin == e.key ? Theme.of(ctx).colorScheme.primary : null,
+                  widget.store.cameraIdleTimeoutMin == e.key
+                      ? Icons.check_circle
+                      : Icons.radio_button_unchecked,
+                  color: widget.store.cameraIdleTimeoutMin == e.key
+                      ? Theme.of(ctx).colorScheme.primary
+                      : null,
                 ),
                 title: Text(e.value),
                 onTap: () => Navigator.pop(ctx, e.key),
@@ -405,7 +494,10 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
             leading: const Icon(Icons.timer_outlined),
             title: const Text('空闲自动关闭相机'),
             subtitle: const Text('长时间无拍摄自动关闭相机;点拍摄键或「启动预览」恢复'),
-            trailing: Text(_idleLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            trailing: Text(
+              _idleLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
             onTap: _pickIdleTimeout,
           ),
           const SectionHeader('画面'),
@@ -430,18 +522,23 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           ListTile(
             title: const Text('唤醒后对焦等待'),
             subtitle: const Text('远程唤醒后等对焦收敛再拍,避免糊片;0 为直接拍'),
-            trailing: Text(_wakeFocusLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            trailing: Text(
+              _wakeFocusLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
             onTap: _pickWakeFocusDelay,
           ),
           const SectionHeader('裁剪'),
           _buildCropRatioTile(),
-          _buildHandleSizeTile(),
           const SectionHeader('上传画质'),
           ListTile(
             leading: const Icon(Icons.photo_size_select_large),
             title: const Text('上传画质'),
             subtitle: Text(_uploadQualityHint),
-            trailing: Text(_uploadQualityLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            trailing: Text(
+              _uploadQualityLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
             onTap: _pickUploadQuality,
           ),
           const SectionHeader('推流画质'),
@@ -449,14 +546,20 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
             leading: const Icon(Icons.live_tv),
             title: const Text('推流画质'),
             subtitle: Text(_previewQualityHint),
-            trailing: Text(_previewQualityLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            trailing: Text(
+              _previewQualityLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
             onTap: _pickPreviewQuality,
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text(
               '仅影响电脑端实时取景,不影响照片画质。',
-              style: TextStyle(color: PLColors.of(context).textTertiary, fontSize: 12),
+              style: TextStyle(
+                color: PLColors.of(context).textTertiary,
+                fontSize: 12,
+              ),
             ),
           ),
           // 发送历史从设置一级入口移入「拍摄与上传」,作为其子设置
@@ -466,10 +569,15 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
             leading: const Icon(Icons.history),
             title: const Text('发送历史'),
             subtitle: Text('当前:${historyModeLabel(widget.store.historyMode)}'),
-            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            trailing: Icon(
+              Icons.chevron_right,
+              color: PLColors.of(context).textTertiary,
+            ),
             onTap: () async {
               await Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => HistorySettingsPage(store: widget.store)),
+                MaterialPageRoute(
+                  builder: (_) => HistorySettingsPage(store: widget.store),
+                ),
               );
               // 返回后刷新「当前:…」副标题(子页里可能改过保留方式)
               if (mounted) setState(() {});
@@ -488,46 +596,21 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
           leading: const Icon(Icons.crop),
           title: const Text('默认裁剪范围'),
           subtitle: Text('进入裁剪时默认框选的区域比例(${(ratio * 100).round()}%)'),
-          trailing: Text('${(ratio * 100).round()}%', style: TextStyle(color: PLColors.of(context).textSecondary)),
+          trailing: Text(
+            '${(ratio * 100).round()}%',
+            style: TextStyle(color: PLColors.of(context).textSecondary),
+          ),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Slider(
             value: ratio,
             min: 0.2,
-            max: 0.9,
-            divisions: 14,
+            max: 1.0,
+            divisions: 16,
             label: '${(ratio * 100).round()}%',
             onChanged: (v) async {
               await widget.store.setDefaultCropRatio(v);
-              if (mounted) setState(() {});
-            },
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildHandleSizeTile() {
-    final hs = widget.store.handleSize;
-    return Column(
-      children: [
-        ListTile(
-          leading: const Icon(Icons.open_with),
-          title: const Text('裁剪手柄大小'),
-          subtitle: const Text('四角手柄的显示尺寸与触控范围'),
-          trailing: Text('${hs.round()}px', style: TextStyle(color: PLColors.of(context).textSecondary)),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Slider(
-            value: hs,
-            min: 10,
-            max: 22,
-            divisions: 12,
-            label: '${hs.round()}px',
-            onChanged: (v) async {
-              await widget.store.setHandleSize(v);
               if (mounted) setState(() {});
             },
           ),
@@ -555,8 +638,12 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
     (LensStore.historyCleanMonthly, '每月'),
   ];
 
-  String get _cleanLabel =>
-      _cleanOptions.firstWhere((e) => e.$1 == widget.store.historyAutoClean, orElse: () => _cleanOptions.first).$2;
+  String get _cleanLabel => _cleanOptions
+      .firstWhere(
+        (e) => e.$1 == widget.store.historyAutoClean,
+        orElse: () => _cleanOptions.first,
+      )
+      .$2;
 
   Future<void> _pickAutoClean() async {
     final v = await showModalBottomSheet<String>(
@@ -567,13 +654,20 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(14),
-              child: Text('自动清除发送历史', style: TextStyle(fontWeight: FontWeight.w600)),
+              child: Text(
+                '自动清除发送历史',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
             for (final e in _cleanOptions)
               ListTile(
                 leading: Icon(
-                  widget.store.historyAutoClean == e.$1 ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: widget.store.historyAutoClean == e.$1 ? Theme.of(ctx).colorScheme.primary : null,
+                  widget.store.historyAutoClean == e.$1
+                      ? Icons.check_circle
+                      : Icons.radio_button_unchecked,
+                  color: widget.store.historyAutoClean == e.$1
+                      ? Theme.of(ctx).colorScheme.primary
+                      : null,
                 ),
                 title: Text(e.$2),
                 onTap: () => Navigator.pop(ctx, e.$1),
@@ -618,7 +712,10 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
             leading: const Icon(Icons.auto_delete_outlined),
             title: const Text('定期自动清除历史'),
             subtitle: const Text('按周期删除全部发送记录与留档图片;不影响配对与连接记忆'),
-            trailing: Text(_cleanLabel, style: TextStyle(color: PLColors.of(context).textSecondary)),
+            trailing: Text(
+              _cleanLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
             onTap: _pickAutoClean,
           ),
         ],
@@ -630,20 +727,22 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
 /// Connection state chip shared by the settings entry list and the
 /// connection page's device tiles.
 Widget linkChip(LensLinkState link) {
-  return Builder(builder: (context) {
-    final c = PLColors.of(context);
-    final (label, color) = switch (link) {
-      LensLinkState.connected => ('已连接', c.success),
-      LensLinkState.connecting => ('连接中', c.accent),
-      LensLinkState.disconnected => ('未连接', c.textTertiary),
-    };
-    return Chip(
-      label: Text(label, style: TextStyle(color: color, fontSize: 12)),
-      visualDensity: VisualDensity.compact,
-      side: BorderSide(color: color),
-      backgroundColor: color.withValues(alpha: 0.12),
-    );
-  });
+  return Builder(
+    builder: (context) {
+      final c = PLColors.of(context);
+      final (label, color) = switch (link) {
+        LensLinkState.connected => ('已连接', c.success),
+        LensLinkState.connecting => ('连接中', c.accent),
+        LensLinkState.disconnected => ('未连接', c.textTertiary),
+      };
+      return Chip(
+        label: Text(label, style: TextStyle(color: color, fontSize: 12)),
+        visualDensity: VisualDensity.compact,
+        side: BorderSide(color: color),
+        backgroundColor: color.withValues(alpha: 0.12),
+      );
+    },
+  );
 }
 
 /// Quality label helper for the capture entry's summary line.
@@ -709,13 +808,20 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(14),
-              child: Text('主题模式', style: TextStyle(fontWeight: FontWeight.w600)),
+              child: Text(
+                '主题模式',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
             ),
             for (final e in _themeModeOptions)
               ListTile(
                 leading: Icon(
-                  widget.store.themeMode == e.$1 ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: widget.store.themeMode == e.$1 ? Theme.of(ctx).colorScheme.primary : null,
+                  widget.store.themeMode == e.$1
+                      ? Icons.check_circle
+                      : Icons.radio_button_unchecked,
+                  color: widget.store.themeMode == e.$1
+                      ? Theme.of(ctx).colorScheme.primary
+                      : null,
                 ),
                 title: Text(e.$2),
                 onTap: () => Navigator.pop(ctx, e.$1),
@@ -758,11 +864,15 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
   }
 }
 
-/// 工作 (Beta) 设置子页面
+/// 工作 设置子页面
 class WorkBetaSettingsPage extends StatefulWidget {
   final LensStore store;
   final VoidCallback onChanged;
-  const WorkBetaSettingsPage({super.key, required this.store, required this.onChanged});
+  const WorkBetaSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
 
   @override
   State<WorkBetaSettingsPage> createState() => _WorkBetaSettingsPageState();
@@ -780,9 +890,30 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
   /// 省得为"关没关"再进一层。
   String _railSummary() {
     if (!widget.store.workRailEnabled) return '已关闭';
-    final side = widget.store.workRailSide == LensStore.workRailSideRight ? '右侧' : '左侧';
+    final side = widget.store.workRailSide == LensStore.workRailSideRight
+        ? '右侧'
+        : '左侧';
     final compact = widget.store.workRailSkipCompacted ? '压缩前不占刻度' : '全部历史占刻度';
     return '$side · $compact';
+  }
+
+  String _newSessionSummary() {
+    if (widget.store.workNewSessionMode != LensStore.workNewSessionDirect) {
+      return '每次选择模式';
+    }
+    return '直接开始 · ${workPresetName(widget.store.workDefaultPreset)}';
+  }
+
+  Future<void> _openNewSessionSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => NewSessionSettingsPage(
+          store: widget.store,
+          onChanged: widget.onChanged,
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
   }
 
   String _fontSizeLabel(double scale) {
@@ -804,12 +935,20 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(16),
-              child: Text('工作页文字大小', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              child: Text(
+                '工作页文字大小',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
             ),
             for (final opt in _fontSizeOptions)
               ListTile(
                 title: Text(opt.$2),
-                trailing: (opt.$1 - widget.store.workFontSizeScale).abs() < 0.05 ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary) : null,
+                trailing: (opt.$1 - widget.store.workFontSizeScale).abs() < 0.05
+                    ? Icon(
+                        Icons.check,
+                        color: Theme.of(ctx).colorScheme.primary,
+                      )
+                    : null,
                 onTap: () => Navigator.pop(ctx, opt.$1),
               ),
           ],
@@ -821,15 +960,16 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
     if (mounted) setState(() {});
     widget.onChanged();
   }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('工作 (Beta)')),
+      appBar: AppBar(title: const Text('工作')),
       body: ListView(
         children: [
           SwitchListTile(
             secondary: const Icon(Icons.power_settings_new),
-            title: const Text('启用工作 (Beta)'),
+            title: const Text('启用工作'),
             subtitle: const Text('在手机上镜像并操作电脑会话;开启后出现"工作"标签页'),
             value: widget.store.workBetaEnabled,
             // 1.2.0 起默认开启,且不再弹「3 秒确认」——直接拨动即生效。
@@ -852,18 +992,122 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
             onTap: _pickFontSize,
           ),
           ListTile(
+            leading: const Icon(Icons.add_circle_outline),
+            title: const Text('新建会话'),
+            subtitle: Text(_newSessionSummary()),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _openNewSessionSettings,
+          ),
+          ListTile(
             leading: const Icon(Icons.border_left),
             title: const Text('定位条设置'),
             subtitle: Text(_railSummary()),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.of(context).push(
               MaterialPageRoute(
-                builder: (_) => RailSettingsPage(store: widget.store, onChanged: widget.onChanged),
+                builder: (_) => RailSettingsPage(
+                  store: widget.store,
+                  onChanged: widget.onChanged,
+                ),
               ),
             ),
           ),
           // 存储管理已提升为主设置一级入口(2026-11-30 用户要求),
           // 这里不再保留入口,避免两处重复。
+        ],
+      ),
+    );
+  }
+}
+
+/// 新建会话设置：点击工作区加号时直接使用默认模式，或先手动选择。
+class NewSessionSettingsPage extends StatefulWidget {
+  final LensStore store;
+  final VoidCallback onChanged;
+  const NewSessionSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
+
+  @override
+  State<NewSessionSettingsPage> createState() => _NewSessionSettingsPageState();
+}
+
+class _NewSessionSettingsPageState extends State<NewSessionSettingsPage> {
+  bool get _direct =>
+      widget.store.workNewSessionMode == LensStore.workNewSessionDirect;
+
+  Future<void> _setStartMode(String value) async {
+    if (value == widget.store.workNewSessionMode) return;
+    await widget.store.setWorkNewSessionMode(value);
+    if (mounted) setState(() {});
+    widget.onChanged();
+  }
+
+  Future<void> _pickDefaultPreset() async {
+    final preset = await showNewSessionModeSheet(
+      context,
+      initialPreset: widget.store.workDefaultPreset,
+    );
+    if (preset == null ||
+        preset == widget.store.workDefaultPreset ||
+        !mounted) {
+      return;
+    }
+    await widget.store.setWorkDefaultPreset(preset);
+    if (mounted) setState(() {});
+    widget.onChanged();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = widget.store.workNewSessionMode;
+    return Scaffold(
+      appBar: AppBar(title: const Text('新建会话')),
+      body: ListView(
+        children: [
+          const SectionHeader('点击加号后'),
+          RadioListTile<String>(
+            value: LensStore.workNewSessionDirect,
+            // ignore: deprecated_member_use
+            groupValue: current,
+            title: const Text('使用默认模式'),
+            subtitle: const Text('不弹模式选择，直接创建并进入会话'),
+            // ignore: deprecated_member_use
+            onChanged: (v) {
+              if (v != null) _setStartMode(v);
+            },
+          ),
+          RadioListTile<String>(
+            value: LensStore.workNewSessionAsk,
+            // ignore: deprecated_member_use
+            groupValue: current,
+            title: const Text('每次选择模式'),
+            subtitle: const Text('先选择标准、PTC、极简或创造模式，再进入会话'),
+            // ignore: deprecated_member_use
+            onChanged: (v) {
+              if (v != null) _setStartMode(v);
+            },
+          ),
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.smart_toy_outlined),
+            title: const Text('默认模式'),
+            subtitle: Text(
+              _direct
+                  ? workPresetById(widget.store.workDefaultPreset)
+                            ?.description ??
+                        '点击工作区加号时使用此模式'
+                  : '先切换为「使用默认模式」后再调整',
+            ),
+            trailing: Text(
+              workPresetName(widget.store.workDefaultPreset) ?? '标准模式',
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
+            enabled: _direct,
+            onTap: _direct ? _pickDefaultPreset : null,
+          ),
         ],
       ),
     );
@@ -877,7 +1121,11 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
 class RailSettingsPage extends StatefulWidget {
   final LensStore store;
   final VoidCallback onChanged;
-  const RailSettingsPage({super.key, required this.store, required this.onChanged});
+  const RailSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
 
   @override
   State<RailSettingsPage> createState() => _RailSettingsPageState();
@@ -908,12 +1156,20 @@ class _RailSettingsPageState extends State<RailSettingsPage> {
           children: [
             const Padding(
               padding: EdgeInsets.all(16),
-              child: Text('定位条位置', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              child: Text(
+                '定位条位置',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
             ),
             for (final opt in _railSideOptions)
               ListTile(
                 title: Text(opt.$2),
-                trailing: widget.store.workRailSide == opt.$1 ? Icon(Icons.check, color: Theme.of(ctx).colorScheme.primary) : null,
+                trailing: widget.store.workRailSide == opt.$1
+                    ? Icon(
+                        Icons.check,
+                        color: Theme.of(ctx).colorScheme.primary,
+                      )
+                    : null,
                 onTap: () => Navigator.pop(ctx, opt.$1),
               ),
           ],

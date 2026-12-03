@@ -125,14 +125,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => _pushSub(DisplaySettingsPage(store: widget.store)),
           ),
-          // 工作 (Beta) 归入上面的「功能设置」组,紧随显示:默认开启后它是
+          // 工作 归入上面的「功能设置」组,紧随显示:默认开启后它是
           // 一级页签,入口不该沉在检查更新/关于之后(2026-11-28 用户要求)。
           ListTile(
             leading: const Icon(Icons.workspaces_outline),
-            title: const Text('工作 (Beta)'),
+            title: const Text('工作'),
             subtitle: Text(widget.store.workBetaEnabled ? '已启用' : '未启用'),
             trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => _pushSub(WorkBetaSettingsPage(store: widget.store, onChanged: widget.onChanged)),
+          ),
+          // 存储管理提升为主设置一级入口(清理对象含缓存/下载/历史/队列),
+          // 不再只属于工作设置。紧跟「工作」之下(2026-12-02 用户要求)。
+          ListTile(
+            leading: const Icon(Icons.storage_outlined),
+            title: const Text('存储管理'),
+            subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
+            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
+            onTap: () => _pushSub(StorageSettingsPage(
+              store: widget.store,
+              onChanged: widget.onChanged,
+            )),
           ),
           Divider(color: PLColors.of(context).divider, height: 1),
           // 检查更新 stays a standalone top-level action by design.
@@ -160,18 +172,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   : Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             ),
             onTap: _manualCheckUpdate,
-          ),
-          // 存储管理提升为主设置一级入口(清理对象含缓存/下载/历史/队列,
-          // 不再只属于工作设置)。放在「关于和帮助」之上(2026-11-30 用户要求)。
-          ListTile(
-            leading: const Icon(Icons.storage_outlined),
-            title: const Text('存储管理'),
-            subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
-            trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
-            onTap: () => _pushSub(StorageSettingsPage(
-              store: widget.store,
-              onChanged: widget.onChanged,
-            )),
           ),
           ListTile(
             leading: const Icon(Icons.info_outline),

@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 class PairedServer {
   /// Unique record id (the deviceId issued at pairing time).
   final String id;
+
   /// User-editable display name (defaults to "host:port").
   String name;
   String host;
@@ -33,20 +34,20 @@ class PairedServer {
   });
 
   Map<String, String> get authHeaders => {
-        'X-LM-Device': deviceId,
-        'X-LM-Token': token,
-      };
+    'X-LM-Device': deviceId,
+    'X-LM-Token': token,
+  };
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'host': host,
-        'port': port,
-        'deviceId': deviceId,
-        'deviceName': deviceName,
-        'deviceModel': deviceModel,
-        'token': token,
-      };
+    'id': id,
+    'name': name,
+    'host': host,
+    'port': port,
+    'deviceId': deviceId,
+    'deviceName': deviceName,
+    'deviceModel': deviceModel,
+    'token': token,
+  };
 
   static PairedServer? fromJson(Map<String, dynamic>? json) {
     if (json == null) return null;
@@ -114,7 +115,11 @@ class LensApi {
           headers: {'content-type': 'application/json'},
           body: jsonEncode({
             'code': code,
-            'device': {'id': deviceId, 'name': deviceName, 'model': deviceModel},
+            'device': {
+              'id': deviceId,
+              'name': deviceName,
+              'model': deviceModel,
+            },
           }),
         )
         .timeout(const Duration(seconds: 8));
@@ -124,11 +129,17 @@ class LensApi {
     try {
       body = jsonDecode(resp.body) as Map<String, dynamic>;
     } catch (_) {
-      throw LensApiError('PAIR_FAILED', 'HTTP ${resp.statusCode}: 该地址不是有效的配对服务');
+      throw LensApiError(
+        'PAIR_FAILED',
+        'HTTP ${resp.statusCode}: 该地址不是有效的配对服务',
+      );
     }
     if (resp.statusCode != 200) {
       final err = body['error'] as Map<String, dynamic>?;
-      throw LensApiError(err?['code'] as String? ?? 'PAIR_FAILED', err?['message'] as String? ?? 'pairing failed');
+      throw LensApiError(
+        err?['code'] as String? ?? 'PAIR_FAILED',
+        err?['message'] as String? ?? 'pairing failed',
+      );
     }
     final info = (body['serverInfo'] as Map<String, dynamic>?) ?? const {};
     final preview = (info['preview'] as Map<String, dynamic>?) ?? const {};
@@ -166,17 +177,20 @@ class LensApi {
     required String name,
     String? note,
     String? captureId,
+
     /// Idempotency key: the receiver replays the original receipt for a
     /// repeated [uploadId], so queue retries never double-store.
     String? uploadId,
     http.Client? client,
   }) async {
-    final uri = Uri.parse('${server.baseUrl}/upload').replace(queryParameters: {
-      'name': name,
-      if (note?.isNotEmpty == true) 'note': note!,
-      if (captureId != null) 'captureId': captureId,
-      if (uploadId != null) 'uploadId': uploadId,
-    });
+    final uri = Uri.parse('${server.baseUrl}/upload').replace(
+      queryParameters: {
+        'name': name,
+        if (note?.isNotEmpty == true) 'note': note!,
+        if (captureId != null) 'captureId': captureId,
+        if (uploadId != null) 'uploadId': uploadId,
+      },
+    );
     final resp = await (client ?? _http)
         .post(
           uri,
@@ -193,7 +207,11 @@ class LensApi {
     }
     if (resp.statusCode != 200) {
       final err = body['error'] as Map<String, dynamic>?;
-      return UploadReceipt(ok: false, reason: err?['message'] as String?, errorCode: err?['code'] as String? ?? 'UPLOAD_FAILED');
+      return UploadReceipt(
+        ok: false,
+        reason: err?['message'] as String?,
+        errorCode: err?['code'] as String? ?? 'UPLOAD_FAILED',
+      );
     }
     return UploadReceipt(
       ok: true,
@@ -219,7 +237,10 @@ class LensApi {
         throw LensApiError('STATUS_FAILED', 'HTTP ${resp.statusCode}');
       }
       final err = body['error'] as Map<String, dynamic>?;
-      throw LensApiError(err?['code'] as String? ?? 'STATUS_FAILED', err?['message'] as String? ?? 'status failed');
+      throw LensApiError(
+        err?['code'] as String? ?? 'STATUS_FAILED',
+        err?['message'] as String? ?? 'status failed',
+      );
     }
     return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
   }
@@ -228,7 +249,10 @@ class LensApi {
   /// Two independent checkboxes plus the folder target.
   Future<HostCaptureSettings> appSettings(PairedServer server) async {
     final resp = await _http
-        .get(Uri.parse('${server.baseUrl}/app-settings'), headers: server.authHeaders)
+        .get(
+          Uri.parse('${server.baseUrl}/app-settings'),
+          headers: server.authHeaders,
+        )
         .timeout(const Duration(seconds: 5));
     if (resp.statusCode != 200) {
       throw LensApiError('SETTINGS_FAILED', 'HTTP ${resp.statusCode}');
@@ -258,8 +282,8 @@ class LensApi {
               'saveMode': saveToComposer && saveToFolder
                   ? 'both'
                   : saveToFolder
-                      ? 'folder'
-                      : 'composer',
+                  ? 'folder'
+                  : 'composer',
             if (saveDir != null) 'saveDir': saveDir,
           }),
         )
@@ -293,7 +317,10 @@ class LensApi {
   Future<bool> reachable(PairedServer server) async {
     try {
       final resp = await _http
-          .get(Uri.parse('${server.baseUrl}/status'), headers: server.authHeaders)
+          .get(
+            Uri.parse('${server.baseUrl}/status'),
+            headers: server.authHeaders,
+          )
           .timeout(const Duration(seconds: 3));
       return resp.statusCode == 200;
     } catch (_) {
@@ -302,7 +329,18 @@ class LensApi {
   }
 
   /// Ports the receiver's host may have fallen back to (EADDRINUSE on 8791).
-  static const fallbackPorts = [8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798, 8799, 8800];
+  static const fallbackPorts = [
+    8791,
+    8792,
+    8793,
+    8794,
+    8795,
+    8796,
+    8797,
+    8798,
+    8799,
+    8800,
+  ];
 
   /// Port-fallback rescan: probe candidate ports on [s.host] with AUTHED
   /// /status calls — a bare /info cannot distinguish OUR receiver from
@@ -372,13 +410,12 @@ class HostCaptureSettings {
     bool? saveToFolder,
     String? saveDir,
     String? effectiveSaveDir,
-  }) =>
-      HostCaptureSettings(
-        saveToComposer: saveToComposer ?? this.saveToComposer,
-        saveToFolder: saveToFolder ?? this.saveToFolder,
-        saveDir: saveDir ?? this.saveDir,
-        effectiveSaveDir: effectiveSaveDir ?? this.effectiveSaveDir,
-      );
+  }) => HostCaptureSettings(
+    saveToComposer: saveToComposer ?? this.saveToComposer,
+    saveToFolder: saveToFolder ?? this.saveToFolder,
+    saveDir: saveDir ?? this.saveDir,
+    effectiveSaveDir: effectiveSaveDir ?? this.effectiveSaveDir,
+  );
 }
 
 /// One GET /fs/dirs listing: the current dir, its parent, drive roots and the
@@ -400,13 +437,13 @@ class HostDirListing {
   });
 
   factory HostDirListing.fromJson(Map<String, dynamic> j) => HostDirListing(
-        path: (j['path'] as String?) ?? '',
-        parent: j['parent'] as String?,
-        home: (j['home'] as String?) ?? '',
-        roots: (j['roots'] as List?)?.whereType<String>().toList() ?? const [],
-        dirs: (j['dirs'] as List?)?.whereType<String>().toList() ?? const [],
-        error: j['error'] as String?,
-      );
+    path: (j['path'] as String?) ?? '',
+    parent: j['parent'] as String?,
+    home: (j['home'] as String?) ?? '',
+    roots: (j['roots'] as List?)?.whereType<String>().toList() ?? const [],
+    dirs: (j['dirs'] as List?)?.whereType<String>().toList() ?? const [],
+    error: j['error'] as String?,
+  );
 }
 
 /// Shared long-lived API client for the app's permanent consumers
@@ -425,7 +462,11 @@ class LensStore {
   static const _kPreviewParams = 'lens.previewParams';
   static const _kHistoryMode = 'lens.historyMode';
   static const _kCropRatio = 'lens.cropRatio';
-  static const _kHandleSize = 'lens.handleSize';
+
+  /// 1.2.3: 旧版裁剪上限被卡在 90%（手柄贴边拖不动的妥协值）。
+  /// 旧值 ≤90% 且未迁移过的一律按 100% 展示；用户在新版拖动滑块后
+  /// （setDefaultCropRatio）打上标记，此后完全尊重用户选择。
+  static const _kCropRatioMigrated = 'lens.cropRatioMigrated100';
   static const _kFocusEnabled = 'lens.focusEnabled';
   static const _kRemoteCaptureAlert = 'lens.remoteCaptureAlert';
   static const _kWakeFocusDelayMs = 'lens.wakeFocusDelayMs';
@@ -465,7 +506,8 @@ class LensStore {
     return qualityMedium;
   }
 
-  Future<void> setUploadQuality(String v) => _prefs.setString(_kUploadQuality, v);
+  Future<void> setUploadQuality(String v) =>
+      _prefs.setString(_kUploadQuality, v);
 
   static const _kPreviewQuality = 'lens.previewQuality';
 
@@ -494,7 +536,8 @@ class LensStore {
     return previewQualityMedium;
   }
 
-  Future<void> setPreviewQuality(String v) => _prefs.setString(_kPreviewQuality, v);
+  Future<void> setPreviewQuality(String v) =>
+      _prefs.setString(_kPreviewQuality, v);
 
   /// Stable device identity: REUSED across pairings so re-pairing the same
   /// PC refreshes the token on the SAME host-side device record instead of
@@ -512,13 +555,15 @@ class LensStore {
     final raw = decode(_prefs.getString(_kLimits));
     if (raw == null) return null;
     return {
-      if (raw['maxUploadBytes'] != null) 'maxUploadBytes': (raw['maxUploadBytes'] as num).toInt(),
+      if (raw['maxUploadBytes'] != null)
+        'maxUploadBytes': (raw['maxUploadBytes'] as num).toInt(),
     };
   }
 
-  Future<void> saveLimits(int maxUploadBytes) => _prefs.setString(_kLimits, jsonEncode({
-        'maxUploadBytes': maxUploadBytes,
-      }));
+  Future<void> saveLimits(int maxUploadBytes) => _prefs.setString(
+    _kLimits,
+    jsonEncode({'maxUploadBytes': maxUploadBytes}),
+  );
 
   /// Tap-to-focus + long-press lock on the viewfinder. Off by default (pure
   /// mode: no focus interaction, plain auto-focus).
@@ -530,7 +575,8 @@ class LensStore {
   /// camera tools). ON by default: the phone must speak up when someone else
   /// drives its camera; this toggle is the opt-OUT.
   bool get remoteCaptureAlert => _prefs.getBool(_kRemoteCaptureAlert) ?? true;
-  Future<void> setRemoteCaptureAlert(bool v) => _prefs.setBool(_kRemoteCaptureAlert, v);
+  Future<void> setRemoteCaptureAlert(bool v) =>
+      _prefs.setBool(_kRemoteCaptureAlert, v);
 
   /// Pause after the camera is WOKEN by a remote shutter before taking the
   /// shot: a freshly-initialized camera hasn't converged auto-focus yet, so
@@ -543,7 +589,8 @@ class LensStore {
     return wakeFocusSteps.contains(v) ? v : 1500;
   }
 
-  Future<void> setWakeFocusDelayMs(int v) => _prefs.setInt(_kWakeFocusDelayMs, wakeFocusSteps.contains(v) ? v : 1500);
+  Future<void> setWakeFocusDelayMs(int v) =>
+      _prefs.setInt(_kWakeFocusDelayMs, wakeFocusSteps.contains(v) ? v : 1500);
 
   /// Auto-select an available paired receiver when the current one becomes
   /// unreachable. Off by default; the user opts in from Settings.
@@ -559,11 +606,54 @@ class LensStore {
   bool get workBetaEnabled => _prefs.getBool(_kWorkBeta) ?? true;
   Future<void> setWorkBetaEnabled(bool v) => _prefs.setBool(_kWorkBeta, v);
 
+  // ── 新建会话方式与默认 Agent 模式 ──────────────────────────────────────────
+  // String enum 保持 prefs 可读；缺省 ask/standard 与旧版加号行为一致，
+  // 因此不需要迁移标记。非法值在读写两侧都退化，避免脏数据阻断新建会话。
+  static const _kWorkNewSessionMode = 'lens.workNewSessionMode';
+  static const _kWorkDefaultPreset = 'lens.workDefaultPreset';
+  static const workNewSessionAsk = 'ask';
+  static const workNewSessionDirect = 'direct';
+  static const workPresetStandard = 'standard';
+  static const workPresetPtc = 'ptc';
+  static const workPresetMinimal = 'minimal';
+  static const workPresetCordis = 'cordis';
+
+  static const workDefaultPresets = <String>[
+    workPresetStandard,
+    workPresetPtc,
+    workPresetMinimal,
+    workPresetCordis,
+  ];
+
+  /// ask = 点击加号先选模式（默认，兼容旧行为）；direct = 直接用默认模式。
+  String get workNewSessionMode {
+    final v = _prefs.getString(_kWorkNewSessionMode);
+    return v == workNewSessionDirect ? workNewSessionDirect : workNewSessionAsk;
+  }
+
+  Future<void> setWorkNewSessionMode(String v) => _prefs.setString(
+    _kWorkNewSessionMode,
+    v == workNewSessionDirect ? workNewSessionDirect : workNewSessionAsk,
+  );
+
+  /// 仅 direct 启动方式使用；内置模式 id 与 work_presets.dart / dsh 对齐。
+  String get workDefaultPreset {
+    final v = _prefs.getString(_kWorkDefaultPreset);
+    return workDefaultPresets.contains(v) ? v! : workPresetStandard;
+  }
+
+  Future<void> setWorkDefaultPreset(String v) => _prefs.setString(
+    _kWorkDefaultPreset,
+    workDefaultPresets.contains(v) ? v : workPresetStandard,
+  );
 
   static const _kWorkFontSizeScale = 'lens.workFontSizeScale';
+
   /// 工作标签页专属文字大小缩放比例: 0.85(小) / 1.0(标准/默认) / 1.15(大) / 1.3(超大)
-  double get workFontSizeScale => (_prefs.getDouble(_kWorkFontSizeScale) ?? 1.0).clamp(0.7, 1.6);
-  Future<void> setWorkFontSizeScale(double v) => _prefs.setDouble(_kWorkFontSizeScale, v);
+  double get workFontSizeScale =>
+      (_prefs.getDouble(_kWorkFontSizeScale) ?? 1.0).clamp(0.7, 1.6);
+  Future<void> setWorkFontSizeScale(double v) =>
+      _prefs.setDouble(_kWorkFontSizeScale, v);
 
   // ── 工作标签页定位条左右位置 ──────────────────────────────────────────────
   // String 枚举（'left'/'right'）保持 prefs 可读，与 themeMode/uploadQuality
@@ -580,8 +670,10 @@ class LensStore {
   }
 
   /// 白名单写入：非法值按 left 落盘（调用方不必先校验）。
-  Future<void> setWorkRailSide(String v) =>
-      _prefs.setString(_kWorkRailSide, v == workRailSideRight ? workRailSideRight : workRailSideLeft);
+  Future<void> setWorkRailSide(String v) => _prefs.setString(
+    _kWorkRailSide,
+    v == workRailSideRight ? workRailSideRight : workRailSideLeft,
+  );
 
   // ── 工作页定位条总开关 & 压缩段裁剪 ────────────────────────────────────────
   static const _kWorkRailEnabled = 'lens.workRailEnabled';
@@ -590,13 +682,16 @@ class LensStore {
   /// 定位条总开关：默认开（老用户行为不变）。关掉后对话页不再渲染贴边定位
   /// 条，连常驻手势命中层一并摘除，纵向拖动全部交还列表滚动。
   bool get workRailEnabled => _prefs.getBool(_kWorkRailEnabled) ?? true;
-  Future<void> setWorkRailEnabled(bool v) => _prefs.setBool(_kWorkRailEnabled, v);
+  Future<void> setWorkRailEnabled(bool v) =>
+      _prefs.setBool(_kWorkRailEnabled, v);
 
   /// 压缩前历史不进定位条：默认开。会话被 /compact 压缩后，压缩之前的回合
   /// 不再生成刻度——那些内容仍在正文里可滚，但定位条不会随反复压缩无限增长。
   /// 关闭后恢复"全部历史都占刻度"的旧行为。
-  bool get workRailSkipCompacted => _prefs.getBool(_kWorkRailSkipCompacted) ?? true;
-  Future<void> setWorkRailSkipCompacted(bool v) => _prefs.setBool(_kWorkRailSkipCompacted, v);
+  bool get workRailSkipCompacted =>
+      _prefs.getBool(_kWorkRailSkipCompacted) ?? true;
+  Future<void> setWorkRailSkipCompacted(bool v) =>
+      _prefs.setBool(_kWorkRailSkipCompacted, v);
 
   // ── theme mode (Settings → 显示; R6 浅色模式三档) ──────────────────────────
   // String enum ('system'/'light'/'dark') so prefs stay human-readable, same
@@ -613,20 +708,33 @@ class LensStore {
   /// honoured forever once written; unknown values degrade to system.
   String get themeMode {
     final v = _prefs.getString(_kThemeMode);
-    if (v != null && (v == themeDark || v == themeLight || v == themeSystem)) return v;
+    if (v != null && (v == themeDark || v == themeLight || v == themeSystem)) {
+      return v;
+    }
     return themeSystem;
   }
 
   Future<void> setThemeMode(String v) => _prefs.setString(_kThemeMode, v);
 
   /// Default crop frame = a box of this fraction of the image, centered
-  /// (0.9 → the outer 90%, leaving a light margin). Configurable from Settings.
-  double get defaultCropRatio => (_prefs.getDouble(_kCropRatio) ?? 0.9).clamp(0.2, 0.9);
-  Future<void> setDefaultCropRatio(double v) => _prefs.setDouble(_kCropRatio, v.clamp(0.2, 0.9));
+  /// (1.0 → the whole image; 1.2.3 起手柄贴边也能拖，不再需要留边)。
+  double get defaultCropRatio {
+    final stored = _prefs.getDouble(_kCropRatio);
+    if (stored == null) return 1.0;
+    // 一次性迁移：旧版滑块上限 0.9，存量值几乎都是被迫妥协的默认值。
+    if (!(_prefs.getBool(_kCropRatioMigrated) ?? false) && stored <= 0.9) {
+      return 1.0;
+    }
+    return stored.clamp(0.2, 1.0);
+  }
 
-  /// Crop-frame corner-handle size in px (visual + grab radius).
-  double get handleSize => (_prefs.getDouble(_kHandleSize) ?? 14).clamp(10, 22);
-  Future<void> setHandleSize(double v) => _prefs.setDouble(_kHandleSize, v.clamp(10, 22));
+  Future<void> setDefaultCropRatio(double v) async {
+    await _prefs.setDouble(_kCropRatio, v.clamp(0.2, 1.0));
+    await _prefs.setBool(_kCropRatioMigrated, true);
+  }
+
+  // 1.2.3: 手柄尺寸固定为 crop_screen.dart 内的常量，旧 `lens.handleSize`
+  // 配置不再读取（保留在 prefs 里无害）。
 
   // ── camera idle auto-off (heat management) ────────────────────────────────
   // Minutes without a capture before the viewfinder shuts the camera (and the
@@ -634,12 +742,14 @@ class LensStore {
   // shutter / 启动预览 tap.
   static const _kCameraIdleMin = 'lens.cameraIdleTimeoutMin';
   int get cameraIdleTimeoutMin => _prefs.getInt(_kCameraIdleMin) ?? 5;
-  Future<void> setCameraIdleTimeoutMin(int v) => _prefs.setInt(_kCameraIdleMin, v);
+  Future<void> setCameraIdleTimeoutMin(int v) =>
+      _prefs.setInt(_kCameraIdleMin, v);
 
   // ── update availability (startup check result → Settings amber badge) ────
   static const _kUpdateAvailable = 'lens.updateAvailable';
   bool get updateAvailable => _prefs.getBool(_kUpdateAvailable) ?? false;
-  Future<void> setUpdateAvailable(bool v) => _prefs.setBool(_kUpdateAvailable, v);
+  Future<void> setUpdateAvailable(bool v) =>
+      _prefs.setBool(_kUpdateAvailable, v);
 
   // ── update-dialog "ignore today" ─────────────────────────────────────────
   // The date (yyyy-mm-dd, local) the user last tapped 今日忽略. While it equals
@@ -668,19 +778,24 @@ class LensStore {
   static const historyCleanDaily = 'daily';
   static const historyCleanWeekly = 'weekly';
   static const historyCleanMonthly = 'monthly';
-  String get historyAutoClean => _prefs.getString(_kHistoryAutoClean) ?? historyCleanOff;
+  String get historyAutoClean =>
+      _prefs.getString(_kHistoryAutoClean) ?? historyCleanOff;
 
   /// Persist the mode; periodic modes start counting from NOW so the first
   /// wipe lands one full period later (not instantly).
   Future<void> setHistoryAutoClean(String v) async {
     await _prefs.setString(_kHistoryAutoClean, v);
     if (v != historyCleanOff) {
-      await _prefs.setInt(_kHistoryLastCleanAt, DateTime.now().millisecondsSinceEpoch);
+      await _prefs.setInt(
+        _kHistoryLastCleanAt,
+        DateTime.now().millisecondsSinceEpoch,
+      );
     }
   }
 
   int get historyLastCleanAt => _prefs.getInt(_kHistoryLastCleanAt) ?? 0;
-  Future<void> setHistoryLastCleanAt(int v) => _prefs.setInt(_kHistoryLastCleanAt, v);
+  Future<void> setHistoryLastCleanAt(int v) =>
+      _prefs.setInt(_kHistoryLastCleanAt, v);
 
   /// Run at app start: wipe send history when the selected period is due.
   Future<void> maybeAutoCleanHistory() async {
@@ -716,7 +831,9 @@ class LensStore {
     try {
       final list = jsonDecode(raw) as List;
       return list
-          .map((e) => PairedServer.fromJson(Map<String, dynamic>.from(e as Map)))
+          .map(
+            (e) => PairedServer.fromJson(Map<String, dynamic>.from(e as Map)),
+          )
           .whereType<PairedServer>()
           .toList();
     } catch (_) {
@@ -727,7 +844,8 @@ class LensStore {
   PairedServer? get server {
     final active = _prefs.getString(_kActive);
     final all = servers();
-    return all.firstWhereOrNull((s) => s.id == active) ?? (all.isNotEmpty ? all.first : null);
+    return all.firstWhereOrNull((s) => s.id == active) ??
+        (all.isNotEmpty ? all.first : null);
   }
 
   /// Register a freshly paired receiver and make it active. Records for the
@@ -770,13 +888,19 @@ class LensStore {
       );
       all.add(stored);
     }
-    await _prefs.setString(_kServers, jsonEncode(all.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kServers,
+      jsonEncode(all.map((e) => e.toJson()).toList()),
+    );
     await _prefs.setString(_kActive, stored.id);
   }
 
   Future<void> removeServer(String id) async {
     final all = servers()..removeWhere((s) => s.id == id);
-    await _prefs.setString(_kServers, jsonEncode(all.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kServers,
+      jsonEncode(all.map((e) => e.toJson()).toList()),
+    );
     if (_prefs.getString(_kActive) == id) {
       await _prefs.setString(_kActive, all.isNotEmpty ? all.first.id : '');
     }
@@ -787,7 +911,10 @@ class LensStore {
     for (final s in all) {
       if (s.id == id) s.name = name;
     }
-    await _prefs.setString(_kServers, jsonEncode(all.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kServers,
+      jsonEncode(all.map((e) => e.toJson()).toList()),
+    );
   }
 
   /// Update the stored port of a paired receiver (port-fallback rescan hit).
@@ -804,7 +931,10 @@ class LensStore {
       s.port = port;
       if (defaultedName) s.name = '${s.host}:$port';
     }
-    await _prefs.setString(_kServers, jsonEncode(all.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kServers,
+      jsonEncode(all.map((e) => e.toJson()).toList()),
+    );
   }
 
   Future<void> setActive(String id) => _prefs.setString(_kActive, id);
@@ -812,7 +942,9 @@ class LensStore {
   /// Legacy single-server key → list + active pointer.
   void _migrateLegacy() {
     if (_prefs.containsKey(_kServers)) return;
-    final legacy = PairedServer.fromJson(decode(_prefs.getString(_kLegacyServer)));
+    final legacy = PairedServer.fromJson(
+      decode(_prefs.getString(_kLegacyServer)),
+    );
     if (legacy == null) return;
     _prefs.setString(_kServers, jsonEncode([legacy.toJson()]));
     _prefs.setString(_kActive, legacy.id);
@@ -866,12 +998,17 @@ class LensStore {
         File(p).delete().ignore();
       }
     }
-    if (changed) await _prefs.setString(_kHistory, jsonEncode({'items': items}));
+    if (changed) {
+      await _prefs.setString(_kHistory, jsonEncode({'items': items}));
+    }
   }
 
   List<Map<String, dynamic>> get history {
     final raw = decode(_prefs.getString(_kHistory));
-    return (raw?['items'] as List?)?.map((e) => Map<String, dynamic>.from(e as Map)).toList() ?? [];
+    return (raw?['items'] as List?)
+            ?.map((e) => Map<String, dynamic>.from(e as Map))
+            .toList() ??
+        [];
   }
 
   /// Stable per-entry key: entries written before ids existed fall back to a
@@ -946,7 +1083,8 @@ class LensStore {
 
   List<WorkDownloadItem> workDownloads() {
     final cached = _workDownloadsCache;
-    if (cached != null && _workDownloadsCacheVersion == globalWorkDownloadsVersion.value) {
+    if (cached != null &&
+        _workDownloadsCacheVersion == globalWorkDownloadsVersion.value) {
       return cached;
     }
     final raw = _prefs.getString(_kWorkDownloads);
@@ -956,7 +1094,11 @@ class LensStore {
       try {
         final list = jsonDecode(raw) as List;
         final decoded = list
-            .map((e) => WorkDownloadItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .map(
+              (e) => WorkDownloadItem.fromJson(
+                Map<String, dynamic>.from(e as Map),
+              ),
+            )
             .toList();
         final alive = decoded
             .where((e) => e.id.isNotEmpty && File(e.localPath).existsSync())
@@ -966,7 +1108,12 @@ class LensStore {
           // dead records (files deleted outside the app) used to be filtered
           // out of the cache on every read while the persisted JSON grew
           // forever — write the survivors back once, right here
-          _prefs.setString(_kWorkDownloads, jsonEncode(alive.map((e) => e.toJson()).toList())).ignore();
+          _prefs
+              .setString(
+                _kWorkDownloads,
+                jsonEncode(alive.map((e) => e.toJson()).toList()),
+              )
+              .ignore();
         }
       } catch (_) {
         _workDownloadsCache = [];
@@ -977,9 +1124,17 @@ class LensStore {
   }
 
   Future<void> addWorkDownload(WorkDownloadItem item) async {
-    final list = workDownloads()..removeWhere((x) => x.id == item.id || (x.workspace == item.workspace && x.remotePath == item.remotePath));
+    final list = workDownloads()
+      ..removeWhere(
+        (x) =>
+            x.id == item.id ||
+            (x.workspace == item.workspace && x.remotePath == item.remotePath),
+      );
     list.insert(0, item);
-    await _prefs.setString(_kWorkDownloads, jsonEncode(list.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kWorkDownloads,
+      jsonEncode(list.map((e) => e.toJson()).toList()),
+    );
     globalWorkDownloadsVersion.value++;
   }
 
@@ -993,8 +1148,36 @@ class LensStore {
       } catch (_) {}
     }
     list.removeWhere((x) => x.id == id);
-    await _prefs.setString(_kWorkDownloads, jsonEncode(list.map((e) => e.toJson()).toList()));
+    await _prefs.setString(
+      _kWorkDownloads,
+      jsonEncode(list.map((e) => e.toJson()).toList()),
+    );
     globalWorkDownloadsVersion.value++;
+  }
+
+  /// 批量删除下载记录与本机文件（历史页每个工作区折叠组单独删除）。
+  /// 一次写盘 + 一次 version bump，避免循环调用 [removeWorkDownload] 造成
+  /// N 次全量 JSON 覆写。单文件 IO 失败沿用单删的容错语义（跳过文件、
+  /// 记录仍移除）。返回真正删除的记录数。
+  Future<int> removeWorkDownloads(Iterable<String> ids) async {
+    final idSet = ids.toSet();
+    if (idSet.isEmpty) return 0;
+    final list = workDownloads();
+    final doomed = list.where((x) => idSet.contains(x.id)).toList();
+    if (doomed.isEmpty) return 0;
+    for (final item in doomed) {
+      try {
+        final f = File(item.localPath);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+    list.removeWhere((x) => idSet.contains(x.id));
+    await _prefs.setString(
+      _kWorkDownloads,
+      jsonEncode(list.map((e) => e.toJson()).toList()),
+    );
+    globalWorkDownloadsVersion.value++;
+    return doomed.length;
   }
 
   Future<void> clearWorkDownloads() async {
@@ -1011,7 +1194,9 @@ class LensStore {
 
   bool isWorkFileDownloaded(String workspace, String remotePath) {
     final list = workDownloads();
-    final it = list.firstWhereOrNull((x) => x.workspace == workspace && x.remotePath == remotePath);
+    final it = list.firstWhereOrNull(
+      (x) => x.workspace == workspace && x.remotePath == remotePath,
+    );
     if (it == null) return false;
     if (!File(it.localPath).existsSync()) {
       removeWorkDownload(it.id).ignore();
@@ -1022,7 +1207,9 @@ class LensStore {
 
   String? getDownloadedLocalPath(String workspace, String remotePath) {
     final list = workDownloads();
-    final it = list.firstWhereOrNull((x) => x.workspace == workspace && x.remotePath == remotePath);
+    final it = list.firstWhereOrNull(
+      (x) => x.workspace == workspace && x.remotePath == remotePath,
+    );
     if (it == null) return null;
     if (!File(it.localPath).existsSync()) {
       removeWorkDownload(it.id).ignore();
@@ -1037,7 +1224,9 @@ class LensStore {
   /// 过期判定是读语义，不应有删除副作用。
   WorkDownloadItem? getWorkDownload(String workspace, String remotePath) {
     final list = workDownloads();
-    return list.firstWhereOrNull((x) => x.workspace == workspace && x.remotePath == remotePath);
+    return list.firstWhereOrNull(
+      (x) => x.workspace == workspace && x.remotePath == remotePath,
+    );
   }
 
   /// 已过期判定（1.2.2 起双口径）：远端 size 或 mtime 与下载记录不一致。
@@ -1051,11 +1240,19 @@ class LensStore {
   /// 与旧 host（不回 mtime）都会退化为 size-only，零 JSON 迁移、零误报。
   /// 同大小改写就靠这条检出（批量「增量更新」只挑 stale 项，不重复下载）。
   /// 重新下载必须用户点击触发（不做自动重下、不 prune 记录）。
-  bool isWorkFileStale(String workspace, String remotePath, int? remoteSize, {int? remoteMtimeMs}) {
+  bool isWorkFileStale(
+    String workspace,
+    String remotePath,
+    int? remoteSize, {
+    int? remoteMtimeMs,
+  }) {
     final it = getWorkDownload(workspace, remotePath);
     if (it == null) return false;
     final sizeDiff = it.size > 0 && remoteSize != null && remoteSize != it.size;
-    final mtimeDiff = it.remoteMtimeMs != null && remoteMtimeMs != null && remoteMtimeMs != it.remoteMtimeMs;
+    final mtimeDiff =
+        it.remoteMtimeMs != null &&
+        remoteMtimeMs != null &&
+        remoteMtimeMs != it.remoteMtimeMs;
     return sizeDiff || mtimeDiff;
   }
 
@@ -1108,6 +1305,7 @@ class WorkDownloadItem {
   final String fileName;
   final int size;
   final int downloadedAt;
+
   /// 远端文件 mtime（ms），1.2.2 起随下载记录写入。旧记录/旧 host 为 null
   /// ——[LensStore.isWorkFileStale] 只在双侧已知时才用它判定，不产生误报。
   final int? remoteMtimeMs;
@@ -1124,17 +1322,18 @@ class WorkDownloadItem {
   });
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'workspace': workspace,
-        'remotePath': remotePath,
-        'localPath': localPath,
-        'fileName': fileName,
-        'size': size,
-        'downloadedAt': downloadedAt,
-        if (remoteMtimeMs != null) 'remoteMtimeMs': remoteMtimeMs,
-      };
+    'id': id,
+    'workspace': workspace,
+    'remotePath': remotePath,
+    'localPath': localPath,
+    'fileName': fileName,
+    'size': size,
+    'downloadedAt': downloadedAt,
+    if (remoteMtimeMs != null) 'remoteMtimeMs': remoteMtimeMs,
+  };
 
-  factory WorkDownloadItem.fromJson(Map<String, dynamic> json) => WorkDownloadItem(
+  factory WorkDownloadItem.fromJson(Map<String, dynamic> json) =>
+      WorkDownloadItem(
         id: json['id'] as String? ?? '',
         workspace: json['workspace'] as String? ?? '默认工作区',
         remotePath: json['remotePath'] as String? ?? '',

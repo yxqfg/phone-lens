@@ -89,7 +89,7 @@ void main() {
     expect(find.byType(ActionChip), findsNWidgets(4));
     expect(find.widgetWithText(ActionChip, '快速上手'), findsOneWidget);
     expect(find.widgetWithText(ActionChip, '常用设置'), findsOneWidget);
-    expect(find.widgetWithText(ActionChip, '工作 (Beta)'), findsOneWidget);
+    expect(find.widgetWithText(ActionChip, '工作'), findsOneWidget);
     expect(find.widgetWithText(ActionChip, '连接与异常处理'), findsOneWidget);
 
     // Chips step aside while searching so they don't compete with results.
@@ -105,7 +105,7 @@ void main() {
     // 注意用正文片段断言:find.text 会连搜索框里的输入文本一起命中。
     await tester.enterText(helpSearchField(), '定位条');
     await tester.pumpAndSettle();
-    expect(find.text('工作 (Beta)'), findsOneWidget); // group heading kept
+    expect(find.text('工作'), findsOneWidget); // group heading kept
     expect(find.textContaining('贴边定位条'), findsOneWidget);
     expect(find.text('闪光灯'), findsNothing);
 

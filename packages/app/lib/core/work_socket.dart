@@ -65,6 +65,15 @@ class WorkSocket {
 
   bool get isConnected => _ws != null;
 
+  /// A socket object can outlive the link it represents (Windows S0 sleep,
+  /// Wi-Fi power-save, a suspended host): the sink still accepts writes but
+  /// nothing reaches the other side. Treat 30s without ANY inbound frame as
+  /// stale — the host answers the 10s app ping, so a healthy link never gets
+  /// close to this threshold.
+  bool get isLinkStale =>
+      _ws != null &&
+      DateTime.now().difference(_lastInbound) > _halfOpenAfter;
+
   Future<void> connect() async {
     if (_disposed) return;
     if (_connecting || _ws != null) return;
@@ -160,15 +169,42 @@ class WorkSocket {
 
   void _tick() {
     if (_ws == null) return;
-    // half-open verdict needs BOTH conditions (same doctrine as CameraSocket):
-    // app-level silence past the watchdog AND evidence the host answers pings.
-    // A single lost ping (worst inbound gap 20s) can never trip the 30s gate.
     final silentFor = DateTime.now().difference(_lastInbound);
-    if (_pongSeen && silentFor > _halfOpenAfter) {
+    // With a pong seen, silence is conclusive at 30s. Without one (host asleep
+    // before the first pong ever arrived) the old gate disabled recovery
+    // forever; fall back to a slightly longer 45s verdict, still far below the
+    // 90s host eviction and the user's "message swallowed" tolerance.
+    if ((_pongSeen && silentFor > _halfOpenAfter) ||
+        (!_pongSeen && silentFor > _noPongAfter)) {
       _teardown(reconnect: true);
       return;
     }
     send({'type': 'ping'});
+  }
+
+  static const _noPongAfter = Duration(seconds: 45);
+
+  /// Foreground/send preflight: a healthy socket is reused; a stale one is
+  /// torn down and redialed synchronously so the caller's next write cannot
+  /// disappear into a dead sink.
+  Future<bool> revive({Duration timeout = const Duration(seconds: 6)}) async {
+    if (_disposed) return false;
+    if (_ws != null && !isLinkStale) return true;
+    if (_ws != null) _teardown(reconnect: false);
+    _reconnect?.cancel();
+    _reconnect = null;
+    _hostRefused = false;
+    final deadline = DateTime.now().add(timeout);
+    if (_connecting) {
+      while (_connecting && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      }
+    }
+    if (_ws == null) await connect();
+    while (_ws == null && _connecting && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    return _ws != null;
   }
 
   void send(Map<String, dynamic> frame) {
@@ -223,6 +259,12 @@ class WorkSocket {
   void kick() {
     if (_disposed) return;
     if (_ws != null) {
+      // Foreground return: a stale object means the OS/network suspended the
+      // link; redial instead of feeding a ping into a dead sink.
+      if (isLinkStale) {
+        unawaited(revive());
+        return;
+      }
       // connected: probe liveness immediately instead of waiting for the next
       // heartbeat tick (same as CameraSocket.kick) — a pong refreshes
       // _lastInbound; a dead link lets the watchdog converge sooner

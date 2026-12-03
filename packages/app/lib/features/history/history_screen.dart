@@ -7,6 +7,7 @@ import 'package:gal/gal.dart';
 
 import '../../core/api.dart';
 import '../../core/open_with.dart';
+import '../../ui/focus.dart';
 import '../../ui/theme_tokens.dart';
 
 /// 历史记录页:
@@ -33,6 +34,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
 
   // 工作下载:分组折叠(默认全折叠) + 搜索(文件名/工作区名/文件夹名)
   final Set<String> _expandedWorkspaces = <String>{};
+  String? _deletingWorkspace; // 正在删除的折叠组 key（防重复点击 + 局部 loading）
   final TextEditingController _downloadSearchCtrl = TextEditingController();
   String _downloadQuery = '';
 
@@ -225,6 +227,61 @@ class _HistoryScreenState extends State<HistoryScreen> {
     }
   }
 
+  /// 删除某个工作区折叠组下的全部下载文件（本地文件 + 持久化记录）。
+  /// [visibleCount] 是当前搜索命中的条数，仅用于文案；实际删除范围始终是
+  /// 该工作区的全部下载（用户要的是「删掉这个工作区」而不是「删掉搜索结果」）。
+  Future<void> _deleteWorkspaceDownloads(String key, int visibleCount) async {
+    if (_deletingWorkspace != null) return;
+    dismissKeyboard(); // 开确认弹窗前先清焦点,关闭后输入法不回弹
+    final all = widget.store
+        .workDownloads()
+        .where((it) => _downloadGroupKey(it) == key)
+        .toList(growable: false);
+    if (all.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除「$key」的下载文件？'),
+        content: Text(
+          visibleCount == all.length
+              ? '将删除该工作区保存在本机的 ${all.length} 个下载文件及记录,电脑端原文件不受影响。'
+              : '当前搜索命中 $visibleCount 个；本次会删除该工作区的全部 ${all.length} 个下载文件及记录,电脑端原文件不受影响。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _deletingWorkspace = key);
+    try {
+      final removed = await widget.store.removeWorkDownloads(all.map((e) => e.id));
+      if (!mounted) return;
+      setState(() {
+        _deletingWorkspace = null;
+        _expandedWorkspaces.remove(key); // 组已消失,清掉过期折叠记忆
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已删除「$key」的 $removed 个下载文件')),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _deletingWorkspace = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('删除失败,请重试')),
+      );
+    }
+  }
+
+  /// 分组 key：工作区显示名；空名归入「默认工作区」。
+  static String _downloadGroupKey(WorkDownloadItem it) =>
+      it.workspace.isNotEmpty ? it.workspace : '默认工作区';
+
   static bool _isImageFile(String name) {
     final ext = name.split('.').last.toLowerCase();
     return {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'}.contains(ext);
@@ -236,6 +293,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   Future<void> _openDownloadedFileViewer(WorkDownloadItem item) async {
+    dismissKeyboard(); // 开查看弹窗前先清焦点,关闭后输入法不回弹
     final file = File(item.localPath);
     if (!file.existsSync()) {
       await widget.store.removeWorkDownload(item.id);
@@ -452,11 +510,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
       children: [
         InkWell(
           borderRadius: BorderRadius.circular(8),
-          onTap: () => setState(() {
-            _currentTab = 0;
-            _selected.clear();
-            _selecting = false;
-          }),
+          onTap: () {
+            dismissKeyboard();
+            setState(() {
+              _currentTab = 0;
+              _selected.clear();
+              _selecting = false;
+            });
+          },
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
             child: Text(
@@ -474,11 +535,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
         const SizedBox(width: 4),
         InkWell(
           borderRadius: BorderRadius.circular(8),
-          onTap: () => setState(() {
-            _currentTab = 1;
-            _selected.clear();
-            _selecting = false;
-          }),
+          onTap: () {
+            dismissKeyboard();
+            setState(() {
+              _currentTab = 1;
+              _selected.clear();
+              _selecting = false;
+            });
+          },
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
             child: Text(
@@ -697,7 +761,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
     // 各组总数:搜索态组头显示「命中 / 总数」
     final totalByGroup = <String, int>{};
     for (final it in downloads) {
-      final key = it.workspace.isNotEmpty ? it.workspace : '默认工作区';
+      final key = _downloadGroupKey(it);
       totalByGroup[key] = (totalByGroup[key] ?? 0) + 1;
     }
 
@@ -705,7 +769,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
     final filtered = _filterDownloads(downloads);
     final groups = <String, List<WorkDownloadItem>>{};
     for (final it in filtered) {
-      final key = it.workspace.isNotEmpty ? it.workspace : '默认工作区';
+      final key = _downloadGroupKey(it);
       groups.putIfAbsent(key, () => []).add(it);
     }
 
@@ -758,6 +822,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                 totalByGroup[entry.key] ?? entry.value.length,
                                 expanded: searching || _expandedWorkspaces.contains(entry.key),
                                 searching: searching,
+                                deleting: _deletingWorkspace == entry.key,
+                                onDelete: () => _deleteWorkspaceDownloads(entry.key, entry.value.length),
                               ),
                               // 默认全部折叠;搜索时穿透折叠自动展开
                               if (searching || _expandedWorkspaces.contains(entry.key))
@@ -779,6 +845,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
         controller: _downloadSearchCtrl,
         onChanged: _onDownloadSearchChanged,
         textInputAction: TextInputAction.search,
+        // 点页面其它地方/按搜索键立即收键盘,避免焦点残留:之后点折叠头、
+        // 删除按钮或关闭弹窗时输入法又自己弹出来。
+        onTapOutside: unfocusOnTapOutside,
+        onSubmitted: (_) => dismissKeyboard(),
         style: const TextStyle(fontSize: 13),
         decoration: InputDecoration(
           hintText: '搜索文件名 / 工作区 / 文件夹',
@@ -818,6 +888,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
     int total, {
     required bool expanded,
     required bool searching,
+    required bool deleting,
+    required VoidCallback onDelete,
   }) {
     final c = PLColors.of(context);
     return InkWell(
@@ -844,6 +916,26 @@ class _HistoryScreenState extends State<HistoryScreen> {
             Text(
               searching ? '$count / $total' : '$count',
               style: TextStyle(fontSize: 11, color: c.textDisabled),
+            ),
+            const SizedBox(width: 2),
+            // 单独删除该工作区下的全部下载(组头次要操作,不抢展开点击)。
+            SizedBox(
+              width: 30,
+              height: 30,
+              child: deleting
+                  ? const Padding(
+                      padding: EdgeInsets.all(7),
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : IconButton(
+                      tooltip: '删除该工作区的全部下载',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      splashRadius: 16,
+                      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                      icon: Icon(Icons.delete_sweep_outlined, size: 17, color: c.textDisabled),
+                      onPressed: onDelete,
+                    ),
             ),
           ],
         ),

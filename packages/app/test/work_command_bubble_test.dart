@@ -180,4 +180,33 @@ void main() {
     // 态展示 commandText，非空时覆盖兜底的「已执行」）
     expect(cmds.single.commandText, contains('已压缩对话'));
   });
+
+  testWidgets('④ 技能发送失败后重试:asPrompt 与 slashKind=skill 都不丢', (tester) async {
+    await attachAndAwaitLink(tester);
+    final sent = <Map<String, dynamic>>[];
+    var fail = true;
+    work.sendSinkForTest = (frame) {
+      if (frame['type'] != 'work_send') return;
+      sent.add(Map<String, dynamic>.from(frame));
+      work.feedFrameForTest({
+        'type': 'work_ack',
+        'reqId': frame['reqId'],
+        'ok': !fail,
+        if (fail) 'reason': '发送失败',
+        'data': {'requestId': frame['requestId']},
+      });
+      fail = false;
+    };
+
+    final err = await work.send('/code-review 看下', asPrompt: true, slashKind: 'skill');
+    expect(err, '发送失败');
+    final row = work.items.value.firstWhere((i) => i.slashKind == 'skill');
+    expect(row.asPrompt, isTrue, reason: '乐观技能行必须保留 asPrompt');
+    expect(row.kind, 'user', reason: '技能是普通 user 行,不是 command');
+
+    await work.retry(row);
+    expect(sent, hasLength(2));
+    expect(sent[1]['asPrompt'], isTrue, reason: '重试不能退化成命令执行');
+    expect(sent[1]['slashKind'], 'skill', reason: '重试必须保留技能身份');
+  });
 }

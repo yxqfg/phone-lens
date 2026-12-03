@@ -42,73 +42,113 @@ class WorkItem {
     this.toolPath,
     this.group,
     this.asPrompt = false,
+    this.slashKind,
+    this.clientGroupId,
+    this.clientOrdinal,
   });
 
   final String key;
+
   /// user | assistant | tool | context | command | reasoning
   /// (reasoning = 需求3 思维链行,只归 WorkTurnGroup.reasoningRows / loose
   /// flush,永不作为正文渲染)
   final String kind;
   String text;
   String? toolName;
+
   /// tool rows only: the host `callId` this row was folded from (links the
   /// row back to its tool/call). UI never renders it and must not depend on
   /// it for layout.
   final String? callId;
   String? argsText;
   String? resultText;
+
   /// tool rows only: null while running, true/false after the result lands.
   bool? toolOk;
+
   /// durable seq this row came from (-1 for local/live echoes).
   int? seq;
+
   /// user rows only: sending → sent → failed (optimistic rows only).
   String? sendState;
+
   /// user rows only: the prompt idempotency key we minted.
   String? requestId;
+
   /// user/command rows: the session this row was sent to. Pending rows live
   /// across re-entries of the SAME session (a failed message must not vanish
   /// just because the user backed out and came back); rows of other sessions
   /// are dropped on subscribe so they never leak across chats.
   String? sessionKey;
   bool interrupted;
+
   /// assistant rows only: token usage summary, when the event carried one.
   String? usage;
+
   /// assistant rows only: the dsh step this message belongs to (`data.step`).
   /// Null on old hosts / shapes without the field. Kept for diagnostics;
   /// the answer rule keys off [hasToolCall], not the step number.
   final int? step;
+
   /// assistant rows only: whether the message's `content` carries a tool-call
   /// block. Text in such a step is process narration ("let me search…"), not
   /// answer content — [WorkTurnGroup.notes] keeps it folded.
   final bool hasToolCall;
+
   /// context rows only: human label of the injected message's source kind.
   String? contextLabel;
+
   /// user rows: images that rode the message. Optimistic rows carry the real
   /// bytes (sent from this phone); rows rebuilt from durable events carry the
   /// durable ref only — the store fills their bytes lazily from the asset
   /// cache / `attachment_read`, never eagerly for the whole history.
   List<WorkImage> images;
+
   /// user rows: arbitrary files that rode the message (`file` content blocks).
   List<WorkFileAttachment> files;
+
   /// command rows (/xxx): parsed pieces + execution outcome.
   String? commandName;
   String? commandArgs;
   String? commandId;
+
   /// success | error, null while executing.
   String? commandKind;
   String? commandText;
+
   /// dsh turn number this row belongs to (-1 for live rows without one);
   /// null = outside any turn (compact commands, orphan errors).
   int? turn;
+
   /// mutation tool rows only: target file path parsed from the call arguments
   /// (drives the "edited N files" card).
   String? toolPath;
+
   /// turnGroup rows only: the turn's folded content.
   WorkTurnGroup? group;
+
   /// user rows: sent with `asPrompt` (skill text, not a command) — retry must
   /// carry the same flag or the host would route the resend through
   /// commands.execute and fail with "未知命令".
   final bool asPrompt;
+
+  /// user/command rows: which slash surface produced this send —
+  /// 'command' (host executes it) or 'skill' (sent as an ordinary prompt and
+  /// injected host-side on the next turn). Null on plain text and on rows
+  /// folded from hosts/events that carry no slash information.
+  String? slashKind;
+
+  /// Optimistic rows only: the UI's grouping key for a split send (a bare
+  /// `/command` + its trailing body, or a skill prompt). Rows sharing it are
+  /// rendered as one adjacent block; [_refold] sorts them by
+  /// [clientOrdinal] and anchors the block next to the durable rows of the
+  /// same local send — ack arrival order must never reorder them.
+  String? clientGroupId;
+
+  /// Optimistic rows only: position inside [clientGroupId] (0 = command /
+  /// leading slash token, 1 = trailing body). Null when the caller does not
+  /// split the send.
+  int? clientOrdinal;
 }
 
 /// File touched by a mutation tool call inside one turn (write/edit/
@@ -129,46 +169,77 @@ class WorkFileEdit {
 /// content. Rebuilt from scratch on every _refold; expand overrides and the
 /// changes summary live on the store so they survive rebuilds.
 class WorkTurnGroup {
-  WorkTurnGroup({required this.key, required this.startSeq, this.turn, this.startTime});
+  WorkTurnGroup({
+    required this.key,
+    required this.startSeq,
+    this.turn,
+    this.startTime,
+    this.localRequestId,
+    this.placeholder = false,
+  });
+
   /// Stable across refolds: `t<turn>` or `t<startSeq>` when the turn number
   /// is unavailable — expand overrides key off this.
   final String key;
   final int startSeq;
-  final int? turn;
+
+  /// Mutable because a locally-created placeholder starts before the host has
+  /// assigned a turn; the first stream/turn start fills it in without
+  /// replacing the group (which would lose an expand override mid-flight).
+  int? turn;
+
+  /// Local send that owns this group. The placeholder survives until its
+  /// durable turn takes over; host turns alone never need this identity.
+  final String? localRequestId;
+
+  /// True only before host stream/turn activity has been observed. Such a
+  /// group is collapsed, non-expandable and says 「等待回复…」.
+  bool placeholder;
+
   /// Unix ms from turn/start (turn/end − start = elapsed).
   final int? startTime;
   int? endTime;
+
   /// completed | aborted | interrupted | error | max-tokens | forked | …
   String? endReason;
   bool get open => endReason == null;
+
   /// Call-order tool rows (the expandable detail lines).
   final List<WorkItem> toolRows = [];
+
   /// 需求3:本回合思维链行(durable assistant/message 的 reasoning 块 + live
   /// 归档段兜底)。永不进 [notes]/[answer]——纯思考回合不吞行、也绝不把
   /// 思维链提升成正文;展开区「思考 N 段」小节逐条渲染。
   final List<WorkItem> reasoningRows = [];
+
   /// 思维链总字符数(各段 text 长度和,getter 即时汇总)。
   int get reasoningChars => reasoningRows.fold(0, (n, r) => n + r.text.length);
+
   /// Intermediate assistant narration + final answer text, in event order.
   /// On turn/end, EVERY note with non-blank text and NO tool-call block is
   /// promoted out as answer content ([answer]); notes carrying a tool-call
   /// block are process narration and stay folded here. When no such note
   /// exists, the legacy rule (last non-empty note) keeps a bubble visible.
   final List<WorkItem> notes = [];
+
   /// Assistant rows promoted OUT of this group: the promoted answer is
   /// removed from [notes] and emitted as a top-level `kind == 'assistant'`
   /// row after the wrapper; the group-side handle stays here so the rail's
   /// summary can fall back to it once [notes] is empty. UI is read-only on
   /// this list.
   final List<WorkItem> answer = [];
+
   /// Whether the group's trailing row is a tool row (summary-line fold
   /// bookkeeping; defaults false).
   bool trailerIsTool = false;
+
   /// seq of the newest workspace/changes event inside this turn (the phone
   /// pulls the host's line-count summary against it).
   int? changesSeq;
+
   /// Derived from successful mutation calls, deduped per file (last wins).
   final List<WorkFileEdit> fileEdits = [];
+
   /// Category counts for the collapsed summary line (中文标签 → count).
   final Map<String, int> categoryCounts = {};
 }
@@ -265,7 +336,11 @@ class WorkFileAttachment {
 
 /// Outgoing image attachment (pre-compressed on the phone, base64 on the wire).
 class WorkSendAttachment {
-  const WorkSendAttachment({required this.bytes, required this.name, this.mediaType = 'image/jpeg'});
+  const WorkSendAttachment({
+    required this.bytes,
+    required this.name,
+    this.mediaType = 'image/jpeg',
+  });
   final Uint8List bytes;
   final String name;
   final String mediaType;
@@ -294,6 +369,7 @@ class WorkCommandInfo {
     this.kind = WorkSlashKind.command,
     this.modelInvocable = true,
     this.whenToUse,
+    this.inputMode,
   });
   final String name;
   final String? description;
@@ -301,9 +377,17 @@ class WorkCommandInfo {
   final bool attachments;
   final String? hint;
   final WorkSlashKind kind;
+
   /// Skills only: false = user-only invocation (hidden from the model).
   final bool modelInvocable;
   final String? whenToUse;
+
+  /// Host-declared input contract for slash commands — `standalone` /
+  /// `parameter` / `commandText` / `commandWithPrompt` / `clientAction` when
+  /// the catalog carries it. The composer uses it to decide whether a selected
+  /// command takes the draft body as its argument or the body has to ride as
+  /// a second, ordinary prompt send. Null on hosts that omit it.
+  final String? inputMode;
   bool get isSkill => kind == WorkSlashKind.skill;
 }
 
@@ -319,28 +403,47 @@ class WorkMentionSession {
   WorkMentionSession({required this.label, this.title, required this.mention});
   final String label;
   final String? title;
+
   /// Canonical @[label](dsh-session:…) text to insert.
   final String mention;
 }
 
 class WorkMentionResult {
-  WorkMentionResult({required this.files, required this.sessions, this.degraded});
+  WorkMentionResult({
+    required this.files,
+    required this.sessions,
+    this.degraded,
+  });
   final List<WorkMentionFile> files;
   final List<WorkMentionSession> sessions;
+
   /// 1.2.0:host 的降级标记。`'no-agent'` = 会话在电脑端尚未激活,文件候选
   /// 来自工作目录直读(会话候选为空)——面板据此给出原因而不是「无匹配」。
   final String? degraded;
 }
 
 class WorkSessionRow {
-  WorkSessionRow({required this.sessionId, this.title, this.updatedAt = 0, this.running = false, this.blank = false, this.cwd});
+  WorkSessionRow({
+    required this.sessionId,
+    this.title,
+    this.updatedAt = 0,
+    this.running = false,
+    this.blank = false,
+    this.cwd,
+    this.preset,
+  });
   String sessionId;
   String? title;
   int updatedAt;
   bool running;
   bool blank;
+
   /// Working directory (host-side grouping key).
   String? cwd;
+
+  /// 1.2.3 Agent preset hint from session_list (usually absent — the
+  /// authoritative read is the create ack / subscribe push / preset_req).
+  String? preset;
 }
 
 /// One workspace row riding `session_list.workspaces` (contract A1): the
@@ -362,13 +465,21 @@ class WorkWorkspaceRow {
 /// (pure function, unit-testable). 0-member groups (registry rows without
 /// sessions) still render a header with "+" — empty-group hardening (V1 P6).
 class WorkSessionGroup {
-  WorkSessionGroup({required this.key, required this.title, this.repPath, required this.members});
+  WorkSessionGroup({
+    required this.key,
+    required this.title,
+    this.repPath,
+    required this.members,
+  });
+
   /// Group key = WorkStore.normPath(cwd / registry path), or the literal
   /// [WorkStore.ungroupedGroupKey] for the trailing ungrouped pseudo-group
   /// (all bare-cwd sessions fold there — desktop-tree "未分组" parity).
   final String key;
+
   /// Header display name: registry title first, else cwd basename.
   final String title;
+
   /// Representative path for the header "+" (createSession cwd): registry
   /// path first, else the first member's cwd; null for the ungrouped
   /// pseudo-group (no single cwd to create a session in, no "+")
@@ -379,10 +490,16 @@ class WorkSessionGroup {
 
 /// Mutable accumulation bucket behind [WorkStore.buildSessionGroups].
 class _SessionGroupDraft {
-  _SessionGroupDraft({required this.key, required this.title, this.repPath, this.registry = false});
+  _SessionGroupDraft({
+    required this.key,
+    required this.title,
+    this.repPath,
+    this.registry = false,
+  });
   final String key;
   final String title;
   final String? repPath;
+
   /// true = bucket seeded from a registry row (0 members still render).
   final bool registry;
   final List<WorkSessionRow> members = [];
@@ -394,11 +511,19 @@ class _SessionGroupDraft {
 /// younger than PRESENCE_FRESH_MS=25s). The three-tier emphasis is computed
 /// on THIS side per-viewer — the broadcast frame has no reference point.
 class WorkDeviceRow {
-  WorkDeviceRow({required this.deviceId, required this.name, this.sessionId, this.cwd, this.online = false});
+  WorkDeviceRow({
+    required this.deviceId,
+    required this.name,
+    this.sessionId,
+    this.cwd,
+    this.online = false,
+  });
   final String deviceId;
   final String name;
+
   /// Session this device is subscribed to; null = sitting on the list page.
   final String? sessionId;
+
   /// cwd of that session (host cwdCache); null = unknown.
   final String? cwd;
   final bool online;
@@ -413,6 +538,28 @@ class _PendingAck {
   _PendingAck(this.completer, this.deadline);
   final Completer<Map<String, dynamic>?> completer;
   final DateTime deadline;
+}
+
+/// Client-side bookkeeping for ONE local send, keyed by its idempotent
+/// requestId (never by the transport reqId — that is minted per frame).
+/// [_seq] is the store-local monotonic send order: it lets [_refold] anchor a
+/// still-pending optimistic block next to the durable rows produced by LATER
+/// local sends (a command's ack/journal can land after the body it precedes).
+/// [groupId]/[ordinal]/[slashKind] survive the optimistic row being replaced
+/// by its durable echo, so the rebuilt row keeps its bubble type and group.
+class _ClientSendMeta {
+  _ClientSendMeta({
+    required this.sessionKey,
+    required this.seq,
+    this.groupId,
+    this.ordinal,
+    this.slashKind,
+  });
+  final String sessionKey;
+  final int seq;
+  final String? groupId;
+  final int? ordinal;
+  final String? slashKind;
 }
 
 /// One row of the host's `approval_state.pending[]` (需求4:富化后含
@@ -432,15 +579,19 @@ class WorkApproval {
   final String id;
   final String? toolName;
   final String? reason;
+
   /// 'approval' | 'question';null = host 未标注(旧 host)。
   final String? kind;
   final String? displayReason;
+
   /// question 待办里的问题数(只读镜像显示用;null = host 未给)。
   final int? questionCount;
+
   /// null = host 未标注(旧 host 或未知);false = 手机腿已超时,本机不可
   /// 代答(只读镜像);true = 本机可答 —— 此时真卡片应经 approval_request
   /// 落在 [WorkStore.pendingRequests],这里只作镜像。
   final bool? answerable;
+
   /// host 侧到期毫秒时间戳;null = host 未给。
   final int? expiresAt;
 }
@@ -469,15 +620,18 @@ class WorkInteraction {
     this.answerable,
   });
   final String id;
+
   /// 'approval' | 'question'
   final String kind;
   final String? toolName;
+
   /// Links to the already-streamed tool row (desktop parity: never a second
   /// copy of the arguments — the timeline owns them).
   final String? callId;
   final String? reason;
   final String? displayReason;
   final List<WorkQuestion> questions;
+
   /// 需求4:null = 可答(默认);false = 手机腿已超时,真卡片降级只读态
   /// (answerApproval/answerQuestion 收到「已超时关闭」时本端就地翻转)。
   bool? answerable;
@@ -489,7 +643,14 @@ class WorkInteraction {
 
 /// One prompt inside a question card.
 class WorkQuestion {
-  WorkQuestion({required this.id, required this.question, this.detail, this.header, this.multiSelect = false, this.options = const []});
+  WorkQuestion({
+    required this.id,
+    required this.question,
+    this.detail,
+    this.header,
+    this.multiSelect = false,
+    this.options = const [],
+  });
   final String id;
   final String question;
   final String? detail;
@@ -505,7 +666,13 @@ class WorkQuestionOption {
 }
 
 class WorkModelInfo {
-  WorkModelInfo({required this.id, required this.name, this.description, this.efforts = const [], this.defaultEffort});
+  WorkModelInfo({
+    required this.id,
+    required this.name,
+    this.description,
+    this.efforts = const [],
+    this.defaultEffort,
+  });
   final String id;
   final String name;
   final String? description;
@@ -528,9 +695,14 @@ class WorkModelGroup {
 }
 
 class WorkModelCatalog {
-  WorkModelCatalog({required this.groups, this.defaultSelection, this.failures = const []});
+  WorkModelCatalog({
+    required this.groups,
+    this.defaultSelection,
+    this.failures = const [],
+  });
   final List<WorkModelGroup> groups;
-  final Map<String, String>? defaultSelection; // {provider, model, reasoningEffort?}
+  final Map<String, String>?
+  defaultSelection; // {provider, model, reasoningEffort?}
   final List<String> failures;
 
   WorkModelInfo? find(String provider, String model) {
@@ -556,8 +728,12 @@ class WorkModelCatalog {
         out.add(g);
         continue;
       }
-      final models = g.models.where((m) => hit(m.name) || hit(m.id) || hit(m.description)).toList();
-      if (models.isNotEmpty) out.add(WorkModelGroup(id: g.id, name: g.name, models: models));
+      final models = g.models
+          .where((m) => hit(m.name) || hit(m.id) || hit(m.description))
+          .toList();
+      if (models.isNotEmpty) {
+        out.add(WorkModelGroup(id: g.id, name: g.name, models: models));
+      }
     }
     return out;
   }
@@ -566,7 +742,11 @@ class WorkModelCatalog {
 /// 需求2:permission_catalog_req ack 里一个可选权限档位。value 是 host 白名单
 /// 键(work_select_permission 原样回传),name 是 host 给的显示名。
 class WorkPermissionOption {
-  WorkPermissionOption({required this.value, required this.name, this.description});
+  WorkPermissionOption({
+    required this.value,
+    required this.name,
+    this.description,
+  });
   final String value;
   final String name;
   final String? description;
@@ -581,16 +761,25 @@ class WorkPermissionState {
     this.defaultPreset,
     this.writable = false,
   });
+
   /// 可选档位(host 目录为空时可能是空列表——UI 兜底提示)。
   final List<WorkPermissionOption> options;
+
   /// 当前档位键;host 约定无预设匹配时为 'custom'。
   final String current;
+
   /// 未来会话的默认档位(进程级,非本会话)。
   final String? defaultPreset;
+
   /// false = 会话未激活或宿主写路径不可用——卡片只读。
   final bool writable;
 
-  WorkPermissionState copyWith({List<WorkPermissionOption>? options, String? current, String? defaultPreset, bool? writable}) {
+  WorkPermissionState copyWith({
+    List<WorkPermissionOption>? options,
+    String? current,
+    String? defaultPreset,
+    bool? writable,
+  }) {
     return WorkPermissionState(
       options: options ?? this.options,
       current: current ?? this.current,
@@ -601,7 +790,12 @@ class WorkPermissionState {
 }
 
 class WorkFileEntry {
-  WorkFileEntry({required this.name, required this.type, this.size, this.mtimeMs});
+  WorkFileEntry({
+    required this.name,
+    required this.type,
+    this.size,
+    this.mtimeMs,
+  });
   final String name;
   final String type; // file | directory | other
   final int? size;
@@ -696,15 +890,19 @@ class WorkSessionStats {
 
   /// 最新路由的上下文容量(provider 在 `request/context` 里声明)。
   final int? contextWindow;
+
   /// 最近一次 provider 采样的 request prompt 规模(输入 + 缓存读 + 缓存写)。
   final int? pressureTokens;
+
   /// pressureTokens + 采样后 surface 增减的启发式重估;压缩后会变小。
   final int? projectedTokens;
+
   /// 整条日志的四个互斥桶。
   final int? uncachedInputTokens;
   final int? outputTokens;
   final int? cacheReadTokens;
   final int? cacheWriteTokens;
+
   /// 整条日志的回合/步数与墙钟(毫秒)。
   final int? turns;
   final int? steps;
@@ -748,7 +946,11 @@ class WorkSessionStats {
   }
 
   /// 是否至少有一组可展示的读数(全空 = ack 声称成功但没数据)。
-  bool get isEmpty => contextPercent == null && cacheHitPercent == null && tokensPerSecond == null && turns == null;
+  bool get isEmpty =>
+      contextPercent == null &&
+      cacheHitPercent == null &&
+      tokensPerSecond == null &&
+      turns == null;
 }
 
 /// 需求6:快照加载阶段(加载文案分级)。旧 host 无 session_snapshot_begin/
@@ -756,12 +958,16 @@ class WorkSessionStats {
 enum WorkSnapshotPhase {
   /// 未在加载。
   idle,
+
   /// 已收到 session_snapshot_begin(host 正在读会话文件,首片未到)。
   readingHost,
+
   /// full 语义首帧已到,分片下载中(转圈已撤,UI 切进度文案)。
   downloadingFull,
+
   /// 增量合并中(有缓存 hydrate / delta 帧)。
   applyingDelta,
+
   /// 快照完成。
   done,
 }
@@ -812,6 +1018,7 @@ class WorkStore {
   Timer? _kickDebounce;
 
   final ValueNotifier<List<WorkSessionRow>> sessions = ValueNotifier([]);
+
   /// Desktop workspace-registry rows riding `session_list.workspaces`
   /// (contract A1): the session-list groups are keyed against these — a
   /// 0-member registry row still renders a header with "+" (empty-group
@@ -828,9 +1035,12 @@ class WorkStore {
   final ValueNotifier<String?> snapshotError = ValueNotifier(null);
   // 需求6:加载文案分级——phase/进度/慢提示三个 notifier + 停滞看门狗
   // (原「订阅后 12 秒硬超时」改为「每收到帧重置、连续约 10 秒无帧才报」)。
-  final ValueNotifier<WorkSnapshotPhase> snapshotPhase = ValueNotifier(WorkSnapshotPhase.idle);
-  final ValueNotifier<WorkSnapshotProgress> snapshotProgress =
-      ValueNotifier(const WorkSnapshotProgress());
+  final ValueNotifier<WorkSnapshotPhase> snapshotPhase = ValueNotifier(
+    WorkSnapshotPhase.idle,
+  );
+  final ValueNotifier<WorkSnapshotProgress> snapshotProgress = ValueNotifier(
+    const WorkSnapshotProgress(),
+  );
   final ValueNotifier<String?> snapshotSlowHint = ValueNotifier(null);
   Timer? _snapshotStallTimer;
 
@@ -840,16 +1050,19 @@ class WorkStore {
   int _subscribeGen = 0;
   String? _subscribeReqId;
   bool _subscribeDelta = false;
+
   /// 本次订阅周期内本地是否拥有(或将收到)完整视图——只有 true 才允许在
   /// done 时 markComplete,防止「只收到 delta 的残缺事件集」被标成完整缓存。
   bool _snapshotOwnsFull = false;
   int _snapshotReceived = 0;
   int _snapshotBytesSeen = 0;
+
   /// 本次订阅周期内已收到的快照分片序号(host 1-based:chunkIndex/chunkTotal)。
   /// 大快照被 host 按字节切成多片时,每片都带 kind/reset=false 语义——封口必须
   /// 等分片到齐,否则「只剩最后一片」会被误标成完整缓存。每次发起订阅
   /// (_sendSubscribe)与首片重置时清空。
   final Set<int> _snapshotChunksSeen = {};
+
   /// distrust 且本帧是 delta 时已重发过一次全量订阅的会话:每个订阅周期最多
   /// 重试一次(防 host 持续回 delta 时无限重订);全量基线封口后复位。
   final Set<String> _distrustRetried = {};
@@ -863,46 +1076,135 @@ class WorkStore {
   String? _cacheServerKey;
 
   final ValueNotifier<List<WorkItem>> items = ValueNotifier([]);
+
   /// Live streaming buffer for the in-flight assistant reply (the phone's own
   /// conflate: chunks land here and the UI reads the latest value per frame).
   final ValueNotifier<String> streamingText = ValueNotifier('');
+
   /// G1(B5-1·M1): 思维链实时缓冲——上游协议里 reasoning-delta 与 text-delta
   /// 的文本字段同名都叫 text，按字段取值会把思维链混进正文流（直出+裸拼接）。
   /// 分道后思维链进独立 notifier，由渲染层自监听（work_screen _StreamingRow
   /// 分区渲染：默认收起为固定占位行），不再推动正文流高度。
   final ValueNotifier<String> streamingReasoning = ValueNotifier('');
+
   /// 需求3:live 思维链段归档,`<sessionId>:t<turn>` → 文本。turn 边界
   /// (stream start / stream end→tail refresh 双清)把 [streamingReasoning]
   /// 的当前值转入此 map,供 _refold 在 durable journal 缺该回合 reasoning 时
   /// 兜底并入组(防重复:durable 已折叠即跳过并入);durable turn/end、
   /// detach、subscribe(其他会话)清理——会话命名空间规则与 [_liveTurn] 同款。
   final Map<String, String> _liveReasoningByTurn = {};
+
+  /// Live reasoning segments, namespaced by session and grouped by local
+  /// requestId. Unlike the turn-level fallback above, this keeps every step:
+  /// the first segment is folded as soon as its first delta flushes, and a
+  /// later start cannot overwrite it. `live-reasoning-step:*` rows carry the
+  /// same stable identity so durable step merges can replace them in place.
+  final Map<String, Map<String, WorkItem>> _liveReasoningSegments = {};
+
+  /// Local prompt → process-group handoff. One group is shared by the send
+  /// placeholder, stream starts and durable turn/start; the turn remains
+  /// unknown until the host supplies it. No second synthetic group is minted.
+  final Map<String, WorkTurnGroup> _pendingProcessGroups = {};
+
+  /// Turn → local requestId, retained after the placeholder key is replaced
+  /// by `t<turn>` so expand overrides and later steps keep the same owner.
+  final Map<String, String> _processRequestByTurn = {};
+
+  String? _liveReasoningOwner(String sid) {
+    final turn = _liveTurn[sid];
+    if (turn != null) {
+      final byTurn = _processRequestByTurn['$sid:t$turn'];
+      if (byTurn != null) return byTurn;
+    }
+    final owners = _pendingProcessGroups.entries
+        .where((e) => e.value.turn == turn && e.value.turn != null)
+        .map((e) => e.key)
+        .toList();
+    if (owners.isNotEmpty) return owners.last;
+    final unattached = _pendingProcessGroups.entries
+        .where((e) => e.value.turn == null)
+        .map((e) => e.key)
+        .toList();
+    return unattached.isEmpty ? null : unattached.last;
+  }
+
+  /// Stable step identity for hosts whose start frame omits `step`: count
+  /// starts per local send instead of reusing one segment for every step.
+  String _nextReasoningStep(String? requestId) {
+    final sid = subscribedId.value ?? '';
+    final key = '$sid:${requestId ?? ''}';
+    final next = (_activeReasoningStep[key] ?? 0) + 1;
+    _activeReasoningStep[key] = next;
+    return 's$next';
+  }
+
+  final Map<String, int> _activeReasoningStep = {};
+
+  void _clearProcessStateForSession(String keepSessionId) {
+    _pendingProcessGroups.removeWhere(
+      (_, g) => g.localRequestId != null &&
+          _clientSends[g.localRequestId]?.sessionKey != keepSessionId,
+    );
+    _processRequestByTurn.removeWhere(
+      (k, _) => !k.startsWith('$keepSessionId:'),
+    );
+    _liveReasoningSegments.removeWhere(
+      (k, _) => !k.startsWith('$keepSessionId:'),
+    );
+    _activeReasoningStep.removeWhere(
+      (k, _) => !k.startsWith('$keepSessionId:'),
+    );
+  }
+
   final ValueNotifier<bool> agentRunning = ValueNotifier(false);
+
   /// Reason of the last observed turn/end (completed / interrupted / error /
   /// max-tokens / aborted …), surfaced as a status chip under the timeline.
   final ValueNotifier<String?> lastTurnEnd = ValueNotifier(null);
   final ValueNotifier<List<WorkApproval>> approvals = ValueNotifier([]);
+
   /// Interactive cards (approval/question) with real payloads — the old
   /// kind-only [approvals] mirror stays as the fallback for old hosts.
-  final ValueNotifier<List<WorkInteraction>> pendingRequests = ValueNotifier([]);
+  final ValueNotifier<List<WorkInteraction>> pendingRequests = ValueNotifier(
+    [],
+  );
+
   /// 需求4:只读镜像待办 —— [approvals] 里「手机腿已超时(answerable:false)」
   /// 或「没有对应真卡片」的条目,由 _rederiveInformational 从 approvals ×
   /// pendingRequests 派生。绝不并进 [pendingRequests]:那里的卡会被
   /// _hasPendingQuestion 当真提问消费、也会被 approval_state 的
   /// interactionIds 对账(744-757 段)当作已 settle 删掉。
-  final ValueNotifier<List<WorkApproval>> informationalPending = ValueNotifier([]);
+  final ValueNotifier<List<WorkApproval>> informationalPending = ValueNotifier(
+    [],
+  );
+
   /// Devices currently connected to the host (work_devices broadcast, lane-08
   /// §3.1) — data source for the in-chat devices sheet. Cleared on detach.
   final ValueNotifier<List<WorkDeviceRow>> devices = ValueNotifier([]);
   final ValueNotifier<WorkModelCatalog?> catalog = ValueNotifier(null);
   final ValueNotifier<Map<String, String>?> currentModel = ValueNotifier(null);
+
   /// 需求2:权限卡快照(PermissionSnapshot)。null = 未拉取/旧 host——入口 sheet
   /// 权限卡显示兜底文案。detach/subscribe 清空(会话命名空间规则同 currentModel)。
-  final ValueNotifier<WorkPermissionState?> permissionState = ValueNotifier(null);
+  final ValueNotifier<WorkPermissionState?> permissionState = ValueNotifier(
+    null,
+  );
+
   /// 1.2.1:会话统计(上下文占比 / 缓存命中 / 输出速度)。null = 未拉取或旧
   /// host 静默丢弃 `session_stats_req`(入口卡显示「—」)。detach/subscribe
   /// 清空——同一个 notifier 绝不跨会话残留(同 permissionState 的命名空间规则)。
   final ValueNotifier<WorkSessionStats?> sessionStats = ValueNotifier(null);
+
+  /// 1.2.3: the subscribed session's Agent preset id (standard/ptc/minimal/
+  /// cordis or a custom id). null = old host / not read yet — the settings
+  /// sheet title then stays plain「会话设置」. Namespaced like the other
+  /// per-session notifiers (cleared on detach/subscribe).
+  final ValueNotifier<String?> sessionPreset = ValueNotifier(null);
+
+  /// sid → preset confirmed by the host (create ack / session_preset push).
+  /// Only host-confirmed values land here, so a user's choice against an old
+  /// host never masquerades as the session's actual mode.
+  final Map<String, String> _presetHints = {};
   final ValueNotifier<bool> loadingOlder = ValueNotifier(false);
   bool hasMoreHistory = false;
 
@@ -911,6 +1213,7 @@ class WorkStore {
   /// session's numbers silently swallow another session's events. Echoes
   /// (seq=-1) bypass this.
   final Map<String, Set<int>> _seenSeqs = {};
+
   /// Turn number of the agent turn currently streaming, PER SESSION (dsh
   /// counts turns per session — same D4 namespace rule as _seenSeqs above:
   /// keyed by bare sessionId, values never mix across sessions). Recorded
@@ -920,25 +1223,60 @@ class WorkStore {
   /// detach — a mid-turn stream `end` or a running:false session_state does
   /// NOT clear it: a multi-stream turn is not over at its first segment.
   final Map<String, int> _liveTurn = {};
+
   /// Durable events not yet folded into rows (refold happens per frame tick).
   final List<Map<String, dynamic>> _pendingEvents = [];
+
   /// Live echoes (seq=-1), folded AFTER every durable event so an echo can
   /// never fold ahead of its durable twin and reorder the timeline.
   final List<Map<String, dynamic>> _pendingEchoes = [];
+
   /// reqId → in-flight request (completer + timeout deadline) for
   /// request/response messages (files, model catalog…).
   final Map<String, _PendingAck> _pendingAcks = {};
+
   /// reqIds whose caller wants the WHOLE ack frame (`ok`/`reason`/data
   /// merged) instead of the legacy bare-payload shape — without this the
   /// ok/reason envelope is lost and success reads as failure.
   final Set<String> _statusAcks = {};
+
   /// Optimistic user rows awaiting their durable echo, by requestId.
   final Map<String, WorkItem> _pendingRows = {};
+
+  /// Prompt sends whose work_ack timed out. They remain retryable with the
+  /// SAME requestId after reconnect (the host's prompt persistence dedupes it).
+  /// Commands are deliberately excluded unless the host advertises command
+  /// idempotency; blindly replaying /compact could compact twice.
+  final Map<String, Map<String, dynamic>> _uncertainPromptSends = {};
+
+  /// requestId → local send bookkeeping (monotonic order, client group,
+  /// ordinal, slashKind). Entries outlive the optimistic row: the durable row
+  /// rebuilt from the journal must keep the group/skill identity and must be
+  /// orderable against newer pending sends. Pruned to the current session on
+  /// subscribe and cleared on detach; capped so a long-lived store cannot grow
+  /// without bound.
+  final Map<String, _ClientSendMeta> _clientSends = {};
+  int _localSendSeq = 0;
+  static const int _clientSendsCap = 4000;
+
+  /// requestIds whose command/run already adopted their optimistic row. The
+  /// row stays in [_pendingRows] (so a later ack can still settle kind/text on
+  /// the SAME object); the tail merge skips it because command/run re-adds it
+  /// at its durable position on every refold.
+  final Set<String> _clientCommandFolded = {};
+
+  /// Last `commandPlan` the host attached to a work_send ack (split-send
+  /// hint). Public read-only accessor: [lastCommandPlan] /
+  /// [commandPlanReason]. send() clears it when a new send starts.
+  Map<String, dynamic>? _lastCommandPlan;
+  String? _lastCommandPlanReason;
+
   /// Image bytes THIS phone attached to each send, keyed by requestId. When
   /// the durable user/message later rebuilds the row (the optimistic row was
   /// already adopted by the live echo), the real thumbnails are restored from
   /// here — the durable event carries only attachment names, no bytes.
   final Map<String, List<WorkImage>> _sentImageBytes = {};
+
   /// Per-turn expand overrides (group key → user's manual open/closed), KEYS
   /// NAMESPACED PER SESSION as `<sessionId>:<groupKey>` — dsh restarts turn
   /// numbers per session, so bare keys like `t1` let session A's tap pop
@@ -947,16 +1285,32 @@ class WorkStore {
   /// (no rule auto-expands a turn); cleared for other sessions on subscribe
   /// and entirely on detach.
   final Map<String, bool> _turnExpand = {};
+
   /// Namespaced map key for [groupKey] — the ONLY way [_turnExpand] is read
   /// or written, so the key format never leaks to callers (UI keeps passing
   /// the bare group.key).
-  String _turnExpandKey(String groupKey) => '${subscribedId.value ?? ''}:$groupKey';
+  String _turnExpandKey(String groupKey) =>
+      '${subscribedId.value ?? ''}:$groupKey';
+
+  /// A local placeholder and its durable turn use different keys. Carry BOTH
+  /// directions so a user tap is never lost at handoff (including a stale
+  /// placeholder that arrives after the durable group).
+  void _handoffTurnExpand(String from, String to) {
+    final sid = subscribedId.value ?? '';
+    final fromKey = '$sid:$from';
+    final toKey = '$sid:$to';
+    final override = _turnExpand.remove(fromKey);
+    if (override == null) return;
+    _turnExpand[toKey] = _turnExpand[toKey] ?? override;
+  }
+
   /// 问题 4：已判定「提问结束」而全量提升正文的回合（键与 [_turnExpand] 相同：
   /// `<sessionId>:<groupKey>`）。粘性写：一旦该回合在提问待答期间被判定并
   /// 提升，后续用户回答/模型续写的 refold 仍保持正文在组外，不会折回去
   /// 闪烁。纯内存态——detach 清空、subscribe 按会话前缀过滤（同 [_turnExpand]
   /// 的 S2-03 隔离教训）。
   final Map<String, bool> _planExposed = {};
+
   /// Session-list group fold overrides (group key → user's manual
   /// open/closed), keys are the BARE group key (WorkStore.normPath cwd /
   /// registry path, or the literal ungroupedGroupKey) — the session list is not scoped
@@ -969,13 +1323,16 @@ class WorkStore {
   /// clear-lists deliberately DON'T touch this map (the _turnExpand
   /// precedent: fold overrides survive re-subscribe of the same list).
   final Map<String, bool> _groupExpand = {};
+
   /// workspace-changes line-count summaries keyed by `<sessionId>:<seq>` —
   /// seq is per-session (recheck-3), so a bare-seq key leaked one session's
   /// "edited N files" summary into another (lane-06 issue-1).
   final Map<String, Map<String, dynamic>> _changesCache = {};
+
   /// Same `<sessionId>:<seq>` key as the cache: a bare-seq inflight set let
   /// one session's pending summary suppress the same seq in another session.
   final Set<String> _changesInflight = {};
+
   /// Coalescing buffers for stream chunks (see _ingestStreamFrame) — chunks
   /// land here and a 50ms timer flushes them into streamingText /
   /// streamingReasoning once. G1(B5-1·M1): 双缓冲按 chunk type 分道（正文 /
@@ -983,18 +1340,42 @@ class WorkStore {
   final StringBuffer _streamBufText = StringBuffer();
   final StringBuffer _streamBufReasoning = StringBuffer();
   Timer? _streamFlushTimer;
+
   /// True while the work WS is down mid-session: the chat view shows an
   /// inline banner (the top-bar link chip lives on the session list only) and
   /// the composer's stop button explains itself — nothing can reach the host.
   final ValueNotifier<bool> linkDown = ValueNotifier(false);
+
   /// Mirrors WorkSocket.hostRefused (the live socket swaps on re-attach, so
   /// the UI can't hold the socket's notifier directly): 4003 = the PC side's
   /// beta switch is off, which deserves its own hint, not a generic "未连接".
   final ValueNotifier<bool> hostRefused = ValueNotifier(false);
+
+  /// Capability flags from the current host's work_hello. Empty on legacy
+  /// hosts. Never infer these from the package version: a profile can contain
+  /// an old build whose package.json was already bumped.
+  final ValueNotifier<Map<String, bool>> hostCapabilities = ValueNotifier({});
+
+  bool get hostSupportsCommandInputModes =>
+      hostCapabilities.value['commandInputModes'] == true;
+
   /// Non-null = the session being viewed was archived on the desktop while
   /// the phone sat in it: persistent banner in the chat view, sends are
   /// rejected by the host with the same reason.
   final ValueNotifier<String?> archivedBanner = ValueNotifier(null);
+
+  /// Public read-only view of the split-send hint carried by the most recent
+  /// work_send ack (`data.commandPlan`). Null until an ack supplies one;
+  /// cleared at the start of every [send]. The composer reads it after a
+  /// failed send to finish a command/body split retry.
+  Map<String, dynamic>? get lastCommandPlan => _lastCommandPlan;
+
+  /// Convenience: the reason inside [lastCommandPlan] (or the flat
+  /// `commandPlanReason` field some hosts may send). Null when absent.
+  String? get commandPlanReason => _lastCommandPlanReason;
+
+  /// Alias kept for callers that name it explicitly.
+  String? get lastCommandPlanReason => _lastCommandPlanReason;
 
   String? _host;
   int _port = 0;
@@ -1009,11 +1390,13 @@ class WorkStore {
   // captures what the store would send instead of touching WorkSocket.
   void feedFrameForTest(Map<String, dynamic> frame) => _onFrame(frame);
   void Function(Map<String, dynamic> frame)? sendSinkForTest;
+
   /// Test-only: drive one durable-shaped event through the normal ingest
   /// path (merge → sort → refold) without a socket — same entry the
   /// session_event/work_hello frames reach via [feedFrameForTest].
   @visibleForTesting
   void debugIngestEventForTest(Map<String, dynamic> ev) => _ingestEvent(ev);
+
   /// Test-only: 注入带 rootOverride 目录的 WorkCache(生产走 attach 的
   /// serverKey 懒初始化;测试环境没有 path_provider 平台通道)。
   @visibleForTesting
@@ -1025,8 +1408,8 @@ class WorkStore {
   /// Test-only seam for [_messageParts]: the durable content-block parser is
   /// private, and its behaviour (which ref fields survive, how file blocks are
   /// split out) is exactly what the attachment cache depends on.
-  (List<String>, List<WorkImage>, List<WorkFileAttachment>) debugParseMessagePartsForTest(dynamic msg) =>
-      _messageParts(msg);
+  (List<String>, List<WorkImage>, List<WorkFileAttachment>)
+  debugParseMessagePartsForTest(dynamic msg) => _messageParts(msg);
 
   /// 存储管理:清空全部工作会话缓存(含其他电脑/旧 IP 遗留的目录)。
   /// 纯本地操作,不影响电脑端会话;下次进入会话按全量重新拉取。
@@ -1051,7 +1434,13 @@ class WorkStore {
     }
     final s = store.server;
     if (s == null) return;
-    if (_socket != null && _host == s.host && _port == s.port && s.deviceId == _deviceId && s.token == _token) return;
+    if (_socket != null &&
+        _host == s.host &&
+        _port == s.port &&
+        s.deviceId == _deviceId &&
+        s.token == _token) {
+      return;
+    }
     detach();
     // 组折叠跨启动记忆：重新绑定时从 prefs 预载（幂等 no-op return 已在上
     // 方短路，不会重复读）。detach 不清 _groupExpand——这里是唯一的重载点。
@@ -1064,7 +1453,11 @@ class WorkStore {
     _token = s.token;
     // 需求6:serverKey 变化则切缓存目录并预热索引(fire-and-forget——未就绪
     // 时 subscribe 的 hydrate 直接跳过,退化全量直连,不阻塞 UI)。
-    final cacheKey = WorkCache.serverKeyFor(host: s.host, port: s.port, deviceId: s.deviceId);
+    final cacheKey = WorkCache.serverKeyFor(
+      host: s.host,
+      port: s.port,
+      deviceId: s.deviceId,
+    );
     if (_cacheServerKey != cacheKey) {
       _cacheServerKey = cacheKey;
       final cache = _cache ??= WorkCache();
@@ -1072,14 +1465,36 @@ class WorkStore {
     }
     loadingSessions.value = sessions.value.isEmpty;
     sessionListError.value = null;
-    _socket = WorkSocket(host: s.host, port: s.port, deviceId: s.deviceId, token: s.token, onFrame: _onFrame)
-      ..onDisconnected = _onLinkDown;
+    _socket = WorkSocket(
+      host: s.host,
+      port: s.port,
+      deviceId: s.deviceId,
+      token: s.token,
+      onFrame: _onFrame,
+    )..onDisconnected = _onLinkDown;
     _socket!.hostRefused.addListener(_syncHostRefused);
     _socket!.connect();
   }
 
   String _deviceId = '';
   String _token = '';
+
+  void _discardPendingProcessGroup(String requestId, {String? reason}) {
+    final sid = subscribedId.value;
+    final pending = _pendingProcessGroups.remove(requestId);
+    final turn = pending?.turn;
+    if (pending != null && turn != null) {
+      final turnKey = '$sid:t$turn';
+      _processRequestByTurn.remove(turnKey);
+      _liveReasoningSegments.remove('$sid:$requestId');
+      _activeReasoningStep.remove('$sid:$requestId');
+      if (reason != null) pending.endReason = reason;
+      _turnExpand.remove('$sid:${pending.key}');
+      return;
+    }
+    _liveReasoningSegments.remove('$sid:$requestId');
+    _activeReasoningStep.remove('$sid:$requestId');
+  }
 
   void detach() {
     _sessionListTimer?.cancel();
@@ -1100,6 +1515,7 @@ class WorkStore {
     _kickDebounce = null;
     linkDown.value = false;
     hostRefused.value = false;
+    hostCapabilities.value = {};
     loadingSessions.value = false;
     sessionListError.value = null;
     loadingSnapshot.value = false;
@@ -1126,11 +1542,22 @@ class WorkStore {
     currentModel.value = null;
     permissionState.value = null; // 需求2:权限快照随 detach 全清
     sessionStats.value = null; // 1.2.1:统计同属会话命名空间
+    sessionPreset.value = null; // 1.2.3:模式同属会话命名空间
+    _presetHints.clear();
+    _pendingTailSeq = null;
+    _tailClearPending = false;
+    _tailRequireTurnEnd = false;
     devices.value = [];
     _seenSeqs.clear();
     _pendingEvents.clear();
     _pendingEchoes.clear();
     _pendingRows.clear();
+    _uncertainPromptSends.clear();
+    _clientSends.clear();
+    _clientCommandFolded.clear();
+    _localSendSeq = 0;
+    _lastCommandPlan = null;
+    _lastCommandPlanReason = null;
     _sentImageBytes.clear();
     _snapshotChunksSeen.clear();
     _distrustRetried.clear();
@@ -1154,6 +1581,10 @@ class WorkStore {
     _planExposed.clear();
     _liveTurn.clear();
     _liveReasoningByTurn.clear(); // 需求3:归档思维链随 detach 全清
+    _liveReasoningSegments.clear();
+    _pendingProcessGroups.clear();
+    _processRequestByTurn.clear();
+    _activeReasoningStep.clear();
   }
 
   /// The beta switch flipped: on → bind (live, no restart), off → unbind.
@@ -1173,6 +1604,11 @@ class WorkStore {
     // 顺手对齐一次。attach 幂等，配置没变是 no-op。
     final st = _store;
     if (st != null) attach(st);
+    final socket = _socket;
+    if (socket != null && socket.isLinkStale) {
+      unawaited(_reviveAndResubscribe());
+      return;
+    }
     _socket?.kick();
     final sid = subscribedId.value;
     if (sid != null && _socket?.isConnected == true) {
@@ -1187,6 +1623,17 @@ class WorkStore {
     }
   }
 
+  Future<void> _reviveAndResubscribe() async {
+    final socket = _socket;
+    if (socket == null) return;
+    if (!await socket.revive()) return;
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    _sendSubscribe(sid, since: _maxSeenSeq());
+    unawaited(requestPendingInteractions());
+    _replayUncertainPromptSends();
+  }
+
   /// Leave the session back to the list: clear the local subscription AND
   /// tell the host (empty sessionId normalizes to null host-side
   /// bridge.ts:1001, so no dedicated unsubscribe type is needed). Without the
@@ -1196,6 +1643,24 @@ class WorkStore {
   /// Safe with no socket: _send is a no-op then (detach never routes here).
   void leaveSession() {
     subscribedId.value = null;
+    sessionPreset.value = null;
+    _pendingTailSeq = null;
+    _tailClearPending = false;
+    _tailRequireTurnEnd = false;
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    _streamBufText.clear();
+    _streamBufReasoning.clear();
+    streamingText.value = '';
+    streamingReasoning.value = '';
+    agentRunning.value = false;
+    items.value = [];
+    _liveTurn.clear();
+    _liveReasoningByTurn.clear();
+    _liveReasoningSegments.clear();
+    _pendingProcessGroups.clear();
+    _processRequestByTurn.clear();
+    _activeReasoningStep.clear();
     _send({'type': 'session_subscribe', 'reqId': _newReqId(), 'sessionId': ''});
   }
 
@@ -1205,7 +1670,9 @@ class WorkStore {
     // reap finished AND timed-out requests: the completer never completes on
     // timeout, so isCompleted alone leaked one map entry per lost ack
     final now = DateTime.now();
-    _pendingAcks.removeWhere((_, p) => p.completer.isCompleted || now.isAfter(p.deadline));
+    _pendingAcks.removeWhere(
+      (_, p) => p.completer.isCompleted || now.isAfter(p.deadline),
+    );
     // status acks ride the same lifecycle: a reqId with no live request is dead
     _statusAcks.removeWhere((r) => !_pendingAcks.containsKey(r));
     return const Uuid().v4();
@@ -1220,7 +1687,11 @@ class WorkStore {
     _socket?.send(frame);
   }
 
-  Future<Map<String, dynamic>?> _request(Map<String, dynamic> frame, {Duration timeout = const Duration(seconds: 12), bool statusFrame = false}) {
+  Future<Map<String, dynamic>?> _request(
+    Map<String, dynamic> frame, {
+    Duration timeout = const Duration(seconds: 12),
+    bool statusFrame = false,
+  }) {
     final reqId = frame['reqId'] as String? ?? _newReqId();
     frame['reqId'] = reqId;
     if (statusFrame) _statusAcks.add(reqId);
@@ -1233,8 +1704,17 @@ class WorkStore {
   void _onFrame(Map<String, dynamic> frame) {
     switch (frame['type'] as String?) {
       case 'work_hello':
-        // fresh link: refresh the world, then re-subscribe if we had a session
+        // fresh link: refresh the world, then re-subscribe if we had a session.
+        // Missing capabilities means a legacy host, even if its version string
+        // looks current. Read only boolean flags; malformed values stay false.
         linkDown.value = false;
+        final rawCapabilities = frame['capabilities'];
+        hostCapabilities.value = rawCapabilities is Map
+            ? <String, bool>{
+                for (final entry in rawCapabilities.entries)
+                  if (entry.value is bool) entry.key.toString(): entry.value as bool,
+              }
+            : <String, bool>{};
         // Cards we held may have been settled while the link was down (the
         // resolved broadcast missed us) — drop them BEFORE the re-subscribe;
         // the host's subscribe-replay rebuilds still-live ones (id-idempotent).
@@ -1249,6 +1729,7 @@ class WorkStore {
           // 才能通过对账)
           _sendSubscribe(sid, since: _maxSeenSeq());
         }
+        _replayUncertainPromptSends();
         break;
       case 'session_list':
         _sessionListTimer?.cancel();
@@ -1260,18 +1741,20 @@ class WorkStore {
         _ingestWorkspaces(frame['workspaces'] as List<dynamic>?);
         // 需求6 GC:归档集合命中即删缓存;「明确不在列表也不在归档集合」
         // 连续 2 次确认后删(旧 host 无归档集合字段 → null,只按列表对账)
-        final archivedIds = (frame['archivedSessionIds'] as List<dynamic>?)?.map((e) => e.toString()).toSet();
-        _gcCacheOnSessionList(
-          {for (final r in sessions.value) r.sessionId},
-          archivedIds,
-        );
+        final archivedIds = (frame['archivedSessionIds'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toSet();
+        _gcCacheOnSessionList({
+          for (final r in sessions.value) r.sessionId,
+        }, archivedIds);
         break;
       case 'session_snapshot_begin':
         // 需求6:新 host 在推快照分片前先发 begin(host 正在读会话文件)——
         // UI 切「电脑端正在读取会话」文案;旧 host 无此帧,天然不触发。
         final bsid = frame['sessionId'] as String?;
         final breq = frame['reqId']?.toString();
-        if (bsid == subscribedId.value && (breq == null || breq == _subscribeReqId)) {
+        if (bsid == subscribedId.value &&
+            (breq == null || breq == _subscribeReqId)) {
           _snapshotStartAt ??= DateTime.now();
           _armSnapshotStallWatch();
           snapshotPhase.value = WorkSnapshotPhase.readingHost;
@@ -1291,15 +1774,44 @@ class WorkStore {
         if (ev != null && sid == subscribedId.value) _ingestEvent(ev);
         break;
       case 'stream_frame':
-        if (frame['sessionId'] == subscribedId.value) _ingestStreamFrame(frame['frame'] as Map<String, dynamic>?);
+        if (frame['sessionId'] == subscribedId.value) {
+          _ingestStreamFrame(frame['frame'] as Map<String, dynamic>?);
+        }
         break;
       case 'session_state':
         if (frame['sessionId'] != subscribedId.value) break;
         final running = frame['running'] == true;
         agentRunning.value = running;
         final status = frame['status'] as String?;
-        if (!running && status != null && status.isNotEmpty) lastTurnEnd.value = status;
-        if (!running) _refreshTail();
+        if (!running && status != null && status.isNotEmpty) {
+          lastTurnEnd.value = status;
+        }
+        // 1.2.3: a run ending is also a tail handoff — clear the live buffer
+        // only after the durable answer is confirmed folded (see _refreshTail).
+        // Without this a lost stream `end` left the truncated live line stuck
+        // at the bottom forever.
+        if (!running) _refreshTail(clearStreaming: true, requireTurnEnd: true);
+        break;
+      case 'session_tail_done':
+        // 1.2.3 late handoff (new host): turn/end is durable now. NOT folded
+        // into _seenSeqs — only a trigger for the verified tail refresh.
+        if (frame['sessionId'] != subscribedId.value) break;
+        _refreshTail(
+          clearStreaming: true,
+          requireTurnEnd: true,
+          expectSeq: frame['endSeq'] is num
+              ? (frame['endSeq'] as num).toInt()
+              : null,
+        );
+        break;
+      case 'session_preset':
+        // 1.2.3: the subscribed session's Agent preset (settings-sheet title).
+        if (frame['sessionId'] != subscribedId.value) break;
+        final preset = frame['preset']?.toString() ?? '';
+        if (preset.isNotEmpty) {
+          sessionPreset.value = preset;
+          _presetHints[frame['sessionId']!.toString()] = preset;
+        }
         break;
       case 'approval_state':
         if (frame['sessionId'] != subscribedId.value) break;
@@ -1309,23 +1821,35 @@ class WorkStore {
         // 随 approvals 写入经 _rederiveInformational 自动重算。
         approvals.value = ((frame['pending'] as List<dynamic>? ?? []))
             .whereType<Map<String, dynamic>>()
-            .map((p) => WorkApproval(
-                  id: p['id']?.toString() ?? '',
-                  toolName: p['toolName']?.toString(),
-                  reason: p['reason']?.toString(),
-                  kind: p['kind']?.toString(),
-                  displayReason: p['displayReason']?.toString(),
-                  questionCount: p['questionCount'] is num ? (p['questionCount'] as num).toInt() : null,
-                  answerable: p['answerable'] is bool ? p['answerable'] as bool : null,
-                  expiresAt: p['expiresAt'] is num ? (p['expiresAt'] as num).toInt() : null,
-                ))
+            .map(
+              (p) => WorkApproval(
+                id: p['id']?.toString() ?? '',
+                toolName: p['toolName']?.toString(),
+                reason: p['reason']?.toString(),
+                kind: p['kind']?.toString(),
+                displayReason: p['displayReason']?.toString(),
+                questionCount: p['questionCount'] is num
+                    ? (p['questionCount'] as num).toInt()
+                    : null,
+                answerable: p['answerable'] is bool
+                    ? p['answerable'] as bool
+                    : null,
+                expiresAt: p['expiresAt'] is num
+                    ? (p['expiresAt'] as num).toInt()
+                    : null,
+              ),
+            )
             .toList();
         // contract 4 reconciliation: when the frame carries the host's live
         // interaction ids, drop our settled cards the resolved broadcast
         // failed to reach us for. Old hosts omit the field — leave the cards.
         if (frame['interactionIds'] is List) {
-          final live = (frame['interactionIds'] as List).map((e) => e.toString()).toSet();
-          pendingRequests.value = pendingRequests.value.where((c) => live.contains(c.id)).toList();
+          final live = (frame['interactionIds'] as List)
+              .map((e) => e.toString())
+              .toSet();
+          pendingRequests.value = pendingRequests.value
+              .where((c) => live.contains(c.id))
+              .toList();
         }
         break;
       case 'approval_request':
@@ -1353,16 +1877,18 @@ class WorkStore {
         // connection gets it; tiering happens per-viewer in deviceTier()
         devices.value = ((frame['devices'] as List<dynamic>? ?? []))
             .whereType<Map<String, dynamic>>()
-            .map((d) => WorkDeviceRow(
-                  deviceId: d['deviceId']?.toString() ?? '',
-                  // lane-08 names the field `name`; the shared contract wrote
-                  // `deviceName` — accept either so both host spellings feed
-                  // the UI until they converge
-                  name: (d['name'] ?? d['deviceName'])?.toString() ?? '未知设备',
-                  sessionId: d['sessionId']?.toString(),
-                  cwd: d['cwd']?.toString(),
-                  online: d['online'] == true,
-                ))
+            .map(
+              (d) => WorkDeviceRow(
+                deviceId: d['deviceId']?.toString() ?? '',
+                // lane-08 names the field `name`; the shared contract wrote
+                // `deviceName` — accept either so both host spellings feed
+                // the UI until they converge
+                name: (d['name'] ?? d['deviceName'])?.toString() ?? '未知设备',
+                sessionId: d['sessionId']?.toString(),
+                cwd: d['cwd']?.toString(),
+                online: d['online'] == true,
+              ),
+            )
             .toList();
         break;
       case 'work_ack':
@@ -1376,7 +1902,8 @@ class WorkStore {
           currentModel.value = {
             'provider': frame['provider']?.toString() ?? '',
             'model': frame['model']?.toString() ?? '',
-            if (frame['reasoningEffort'] != null) 'reasoningEffort': frame['reasoningEffort'].toString(),
+            if (frame['reasoningEffort'] != null)
+              'reasoningEffort': frame['reasoningEffort'].toString(),
           };
         }
         break;
@@ -1388,7 +1915,9 @@ class WorkStore {
         if (frame['sessionId'] == subscribedId.value) {
           final cur = permissionState.value;
           final p = frame['permission']?.toString() ?? '';
-          if (cur != null && p.isNotEmpty) permissionState.value = cur.copyWith(current: p);
+          if (cur != null && p.isNotEmpty) {
+            permissionState.value = cur.copyWith(current: p);
+          }
         }
         break;
       case 'commands_changed':
@@ -1430,23 +1959,47 @@ class WorkStore {
     // requestId). Matching by reqId here meant this whole block never ran:
     // command rows never settled off the ack and later duplicated the
     // journal's command/run row after a snapshot rebuild.
+    // Split-send hint: the host may answer a combined "/cmd body" send with a
+    // commandPlan instead of executing it. Keep it read-only for the composer
+    // (send() cleared it before this request went out).
+    final plan = data?['commandPlan'];
+    if (plan is Map) {
+      _lastCommandPlan = {
+        for (final e in plan.entries) e.key.toString(): e.value,
+      };
+      final planReason = _lastCommandPlan!['reason']?.toString();
+      _lastCommandPlanReason = planReason != null && planReason.isNotEmpty
+          ? planReason
+          : null;
+    }
+    final flatPlanReason = data?['commandPlanReason']?.toString();
+    if (flatPlanReason != null && flatPlanReason.isNotEmpty) {
+      _lastCommandPlanReason = flatPlanReason;
+    }
     final rid = data?['requestId']?.toString() ?? '';
     final row = rid.isNotEmpty ? _pendingRows[rid] : null;
     if (row != null) {
       if (ok) {
+        _uncertainPromptSends.remove(rid);
         row.sendState = 'sent';
         // A slash command's ack IS its terminal state: the host executed it
         // synchronously and no durable user-message echo will follow.
         final cmd = data?['command'];
         if (row.kind == 'command' && cmd is Map<String, dynamic>) {
-          row.commandId = cmd['commandId']?.toString();
+          // Empty commandId must collapse to null, not "": every pairing
+          // check below keys off non-empty ids, and a literal "" made the
+          // pending twin look unsettled forever (duplicate journal row).
+          final cid = cmd['commandId']?.toString() ?? '';
+          row.commandId = cid.isEmpty ? null : cid;
           row.commandKind = cmd['kind']?.toString();
           row.commandText = cmd['text']?.toString();
           row.sendState = 'delivered';
         }
       } else {
         row.sendState = 'failed';
-        if (row.kind == 'command' && reason != null && reason.isNotEmpty) row.commandText = reason;
+        if (row.kind == 'command' && reason != null && reason.isNotEmpty) {
+          row.commandText = reason;
+        }
       }
       // 行状态在原对象上就地改了，但 items 可能还从未折过这行（send 的乐观
       // 插入现已走 _refold）——用 _refold 而非 _publishItems，保持列表内容与
@@ -1459,26 +2012,39 @@ class WorkStore {
 
   void _ingestSessionList(List<dynamic> rows) {
     final sid = subscribedId.value;
-    final wasListed = sid != null && sessions.value.any((r) => r.sessionId == sid);
-    sessions.value = rows
-        .whereType<Map<String, dynamic>>()
-        .map((r) => WorkSessionRow(
-              sessionId: r['sessionId']?.toString() ?? '',
-              title: r['title']?.toString(),
-              updatedAt: (r['updatedAt'] as num?)?.toInt() ?? 0,
-              running: r['running'] == true,
-              blank: r['blank'] == true,
-              cwd: r['cwd']?.toString(),
-            ))
-        .where((r) => r.sessionId.isNotEmpty)
-        .toList()
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    final wasListed =
+        sid != null && sessions.value.any((r) => r.sessionId == sid);
+    sessions.value =
+        rows
+            .whereType<Map<String, dynamic>>()
+            .map(
+              (r) => WorkSessionRow(
+                sessionId: r['sessionId']?.toString() ?? '',
+                title: r['title']?.toString(),
+                updatedAt: (r['updatedAt'] as num?)?.toInt() ?? 0,
+                running: r['running'] == true,
+                blank: r['blank'] == true,
+                cwd: r['cwd']?.toString(),
+                preset: r['preset']?.toString(),
+              ),
+            )
+            .where((r) => r.sessionId.isNotEmpty)
+            .toList()
+          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    // 1.2.3: list-carried preset is a hint only (dsh omits it from summary
+    // projections) — record it when present; the subscribe push is the truth.
+    for (final r in sessions.value) {
+      final p = r.preset;
+      if (p != null && p.isNotEmpty) _presetHints[r.sessionId] = p;
+    }
     // Desktop archives emit no session_archived frame (lane-02 gap D): the
     // session we are viewing vanishing from the list it was in a moment ago
     // is the only signal the phone gets. Raise the same banner the archived
     // frame would; unarchiving clears it via session_unarchived (contract 2).
     // An empty list (host hiccup) is never treated as "archived everything".
-    if (wasListed && rows.isNotEmpty && !sessions.value.any((r) => r.sessionId == sid)) {
+    if (wasListed &&
+        rows.isNotEmpty &&
+        !sessions.value.any((r) => r.sessionId == sid)) {
       archivedBanner.value = '该会话已在电脑端归档，无法继续对话';
     }
   }
@@ -1490,11 +2056,13 @@ class WorkStore {
   void _ingestWorkspaces(List<dynamic>? rows) {
     workspaces.value = (rows ?? const <dynamic>[])
         .whereType<Map<String, dynamic>>()
-        .map((r) => WorkWorkspaceRow(
-              workspaceId: r['workspaceId']?.toString() ?? '',
-              path: r['path']?.toString() ?? '',
-              title: r['title']?.toString(),
-            ))
+        .map(
+          (r) => WorkWorkspaceRow(
+            workspaceId: r['workspaceId']?.toString() ?? '',
+            path: r['path']?.toString() ?? '',
+            title: r['title']?.toString(),
+          ),
+        )
         .where((r) => r.workspaceId.isNotEmpty && r.path.isNotEmpty)
         .toList();
   }
@@ -1521,17 +2089,35 @@ class WorkStore {
   /// representative path, so the session lands in the same grouping bucket).
   /// Returns the new sessionId, or null on failure/timeout ([error] carries
   /// the reason — an old host silently ignores the unknown request type).
-  Future<String?> createSession(String cwd, {Duration timeout = const Duration(seconds: 15)}) async {
+  Future<String?> createSession(
+    String cwd, {
+    String? preset,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
     // statusFrame:true → res carries {ok, reason?, ...data} (sessionId flat)
-    final res = await _request({'type': 'session_create', 'cwd': cwd}, timeout: timeout, statusFrame: true);
+    final body = <String, dynamic>{
+      'type': 'session_create',
+      'cwd': cwd,
+      if (preset != null && preset.isNotEmpty) 'preset': preset,
+    };
+    final res = await _request(body, timeout: timeout, statusFrame: true);
     if (res == null || res['ok'] != true) {
-      sessionListError.value = res?['reason']?.toString() ?? '新建会话超时，电脑端可能需要升级插件';
+      sessionListError.value =
+          res?['reason']?.toString() ?? '新建会话超时，电脑端可能需要升级插件';
       return null;
     }
     final sessionId = res['sessionId']?.toString();
     if (sessionId == null || sessionId.isEmpty) {
       sessionListError.value = '宿主未返回会话 id';
       return null;
+    }
+    // Only a host echo proves the mode actually took effect. An old host
+    // ignores `preset` and echoes nothing — the settings title then stays
+    // plain instead of claiming a mode that was never applied.
+    final echoed = res['preset']?.toString();
+    if (echoed != null && echoed.isNotEmpty) {
+      _presetHints[sessionId] = echoed;
+      sessionPreset.value = echoed;
     }
     // NO await refreshSessions() here: the host acks only after its own list
     // push chain runs (which can take seconds on metadata enrichment), and
@@ -1543,13 +2129,22 @@ class WorkStore {
   /// Fork the session at [atSeq] (inclusive — desktop turn-tail parity).
   /// [sourceTitle] drives the desktop-style "标题 (1)" child rename. Returns
   /// (childSessionId | null, errorReason | null).
-  Future<(String?, String?)> forkSession(String sessionId, {int? atSeq, String? sourceTitle}) async {
-    final res = await _request({
-      'type': 'session_fork',
-      'sessionId': sessionId,
-      if (atSeq != null) 'atSeq': atSeq,
-      if (sourceTitle != null && sourceTitle.trim().isNotEmpty) 'title': sourceTitle.trim(),
-    }, timeout: const Duration(seconds: 30), statusFrame: true);
+  Future<(String?, String?)> forkSession(
+    String sessionId, {
+    int? atSeq,
+    String? sourceTitle,
+  }) async {
+    final res = await _request(
+      {
+        'type': 'session_fork',
+        'sessionId': sessionId,
+        if (atSeq != null) 'atSeq': atSeq,
+        if (sourceTitle != null && sourceTitle.trim().isNotEmpty)
+          'title': sourceTitle.trim(),
+      },
+      timeout: const Duration(seconds: 30),
+      statusFrame: true,
+    );
     if (res == null || res['ok'] != true) {
       return (null, res?['reason']?.toString() ?? '分叉超时，电脑端可能需要升级插件');
     }
@@ -1563,12 +2158,19 @@ class WorkStore {
 
   /// Archive (or unarchive) a session. Returns null on success, else the
   /// host's rejection reason (e.g. running session without stopActivity).
-  Future<String?> archiveSession(String sessionId, {bool unarchive = false}) async {
-    final res = await _request({
-      'type': 'session_archive',
-      'sessionId': sessionId,
-      if (unarchive) 'unarchive': true,
-    }, timeout: const Duration(seconds: 15), statusFrame: true);
+  Future<String?> archiveSession(
+    String sessionId, {
+    bool unarchive = false,
+  }) async {
+    final res = await _request(
+      {
+        'type': 'session_archive',
+        'sessionId': sessionId,
+        if (unarchive) 'unarchive': true,
+      },
+      timeout: const Duration(seconds: 15),
+      statusFrame: true,
+    );
     if (res == null || res['ok'] != true) {
       return res?['reason']?.toString() ?? '归档超时，电脑端可能需要升级插件';
     }
@@ -1587,10 +2189,11 @@ class WorkStore {
   /// unknown request type) falls back to the upgrade hint — same shape as
   /// archiveSession / createSession above.
   Future<String?> deleteWorkspace(String workspaceId) async {
-    final res = await _request({
-      'type': 'work_delete_workspace',
-      'workspaceId': workspaceId,
-    }, timeout: const Duration(seconds: 15), statusFrame: true);
+    final res = await _request(
+      {'type': 'work_delete_workspace', 'workspaceId': workspaceId},
+      timeout: const Duration(seconds: 15),
+      statusFrame: true,
+    );
     if (res == null || res['ok'] != true) {
       return res?['reason']?.toString() ?? '删除工作区超时，电脑端可能需要升级插件';
     }
@@ -1604,7 +2207,11 @@ class WorkStore {
   /// rolls back ONLY if the optimistic value is still in place (a concurrent
   /// desktop rename / fresh session_list must not be clobbered). Returns null
   /// on success, else the host's rejection reason.
-  Future<String?> renameWorkspace(String workspaceId, String title, {Duration timeout = const Duration(seconds: 15)}) async {
+  Future<String?> renameWorkspace(
+    String workspaceId,
+    String title, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
     final id = workspaceId.trim();
     final next = title.trim();
     if (id.isEmpty || next.isEmpty) return '工作区名称不能为空';
@@ -1617,11 +2224,11 @@ class WorkStore {
     }
     if (target == null) return '工作区不存在';
     _replaceWorkspaceTitle(id, next);
-    final res = await _request({
-      'type': 'work_rename_workspace',
-      'workspaceId': id,
-      'title': next,
-    }, timeout: timeout, statusFrame: true);
+    final res = await _request(
+      {'type': 'work_rename_workspace', 'workspaceId': id, 'title': next},
+      timeout: timeout,
+      statusFrame: true,
+    );
     if (res == null || res['ok'] != true) {
       _restoreWorkspaceTitle(id, target.title, onlyIfCurrent: next);
       return res?['reason']?.toString() ?? '重命名工作区超时，电脑端可能需要升级插件';
@@ -1636,7 +2243,11 @@ class WorkStore {
     workspaces.value = [
       for (final w in workspaces.value)
         if (w.workspaceId == workspaceId)
-          WorkWorkspaceRow(workspaceId: w.workspaceId, path: w.path, title: title)
+          WorkWorkspaceRow(
+            workspaceId: w.workspaceId,
+            path: w.path,
+            title: title,
+          )
         else
           w,
     ];
@@ -1644,11 +2255,19 @@ class WorkStore {
 
   /// Rollback helper: restore [title] only while the row still carries the
   /// optimistic [onlyIfCurrent] value (see [renameWorkspace]).
-  void _restoreWorkspaceTitle(String workspaceId, String? title, {required String onlyIfCurrent}) {
+  void _restoreWorkspaceTitle(
+    String workspaceId,
+    String? title, {
+    required String onlyIfCurrent,
+  }) {
     workspaces.value = [
       for (final w in workspaces.value)
         if (w.workspaceId == workspaceId && (w.title ?? '') == onlyIfCurrent)
-          WorkWorkspaceRow(workspaceId: w.workspaceId, path: w.path, title: title)
+          WorkWorkspaceRow(
+            workspaceId: w.workspaceId,
+            path: w.path,
+            title: title,
+          )
         else
           w,
     ];
@@ -1659,33 +2278,44 @@ class WorkStore {
   void _ingestInteractionRequest(Map<String, dynamic> frame) {
     final id = frame['id']?.toString() ?? '';
     if (id.isEmpty) return;
-    final kind = frame['kind']?.toString() == 'question' ? 'question' : 'approval';
+    final kind = frame['kind']?.toString() == 'question'
+        ? 'question'
+        : 'approval';
     final questions = ((frame['questions'] as List<dynamic>? ?? []))
         .whereType<Map<String, dynamic>>()
-        .map((q) => WorkQuestion(
-              id: q['id']?.toString() ?? '',
-              question: q['question']?.toString() ?? '',
-              detail: q['detail']?.toString(),
-              header: q['header']?.toString(),
-              multiSelect: q['multiSelect'] == true,
-              options: ((q['options'] as List<dynamic>? ?? []))
-                  .whereType<Map<String, dynamic>>()
-                  .map((o) => WorkQuestionOption(label: o['label']?.toString() ?? '', description: o['description']?.toString()))
-                  .where((o) => o.label.isNotEmpty)
-                  .toList(),
-            ))
+        .map(
+          (q) => WorkQuestion(
+            id: q['id']?.toString() ?? '',
+            question: q['question']?.toString() ?? '',
+            detail: q['detail']?.toString(),
+            header: q['header']?.toString(),
+            multiSelect: q['multiSelect'] == true,
+            options: ((q['options'] as List<dynamic>? ?? []))
+                .whereType<Map<String, dynamic>>()
+                .map(
+                  (o) => WorkQuestionOption(
+                    label: o['label']?.toString() ?? '',
+                    description: o['description']?.toString(),
+                  ),
+                )
+                .where((o) => o.label.isNotEmpty)
+                .toList(),
+          ),
+        )
         .where((q) => q.id.isNotEmpty && q.question.isNotEmpty)
         .toList();
     final list = pendingRequests.value.where((r) => r.id != id).toList()
-      ..add(WorkInteraction(
-        id: id,
-        kind: kind,
-        toolName: frame['toolName']?.toString(),
-        callId: frame['callId']?.toString(),
-        reason: frame['reason']?.toString(),
-        displayReason: frame['displayReason']?.toString(),
-        questions: questions,
-      ));
+      ..add(
+        WorkInteraction(
+          id: id,
+          kind: kind,
+          toolName: frame['toolName']?.toString(),
+          callId: frame['callId']?.toString(),
+          reason: frame['reason']?.toString(),
+          displayReason: frame['displayReason']?.toString(),
+          questions: questions,
+        ),
+      );
     pendingRequests.value = list;
   }
 
@@ -1706,17 +2336,27 @@ class WorkStore {
   /// 电脑端已处理)」→ gone=true 并从 pendingRequests 移除该卡(resolved
   /// 广播丢失时的本端兜底);报「该请求已超时关闭」→ 该卡就地转
   /// answerable=false 只读态保留(手机腿过期,本机不可代答)。
-  Future<WorkAnswerOutcome> answerApproval(WorkInteraction card, bool allow) async {
-    final res = await _request({
-      'type': 'approval_answer',
-      'sessionId': subscribedId.value ?? '',
-      'id': card.id,
-      'outcome': allow ? 'allowed-once' : 'rejected',
-    }, timeout: const Duration(seconds: 12), statusFrame: true);
+  Future<WorkAnswerOutcome> answerApproval(
+    WorkInteraction card,
+    bool allow,
+  ) async {
+    final res = await _request(
+      {
+        'type': 'approval_answer',
+        'sessionId': subscribedId.value ?? '',
+        'id': card.id,
+        'outcome': allow ? 'allowed-once' : 'rejected',
+      },
+      timeout: const Duration(seconds: 12),
+      statusFrame: true,
+    );
     // res == null also covers ok:false (reason rides in the status frame but
     // the host has already settled the request either way)
     if (res == null || res['ok'] != true) {
-      return _answerFailureOutcome(card, res?['reason']?.toString() ?? '发送超时，请检查连接');
+      return _answerFailureOutcome(
+        card,
+        res?['reason']?.toString() ?? '发送超时，请检查连接',
+      );
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
@@ -1726,15 +2366,25 @@ class WorkStore {
   /// Submit a question card: one entry per question (selected = option labels,
   /// custom = free text). Returns a [WorkAnswerOutcome] (需求4改动7,语义同
   /// [answerApproval]).
-  Future<WorkAnswerOutcome> answerQuestion(WorkInteraction card, List<Map<String, dynamic>> answers) async {
-    final res = await _request({
-      'type': 'question_answer',
-      'sessionId': subscribedId.value ?? '',
-      'id': card.id,
-      'answers': answers,
-    }, timeout: const Duration(seconds: 12), statusFrame: true);
+  Future<WorkAnswerOutcome> answerQuestion(
+    WorkInteraction card,
+    List<Map<String, dynamic>> answers,
+  ) async {
+    final res = await _request(
+      {
+        'type': 'question_answer',
+        'sessionId': subscribedId.value ?? '',
+        'id': card.id,
+        'answers': answers,
+      },
+      timeout: const Duration(seconds: 12),
+      statusFrame: true,
+    );
     if (res == null || res['ok'] != true) {
-      return _answerFailureOutcome(card, res?['reason']?.toString() ?? '发送超时，请检查连接');
+      return _answerFailureOutcome(
+        card,
+        res?['reason']?.toString() ?? '发送超时，请检查连接',
+      );
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
@@ -1808,9 +2458,15 @@ class WorkStore {
     // 沿用上一会话模型」的既有问题,新会话模型等 model_catalog_req/快照回填。
     permissionState.value = null;
     sessionStats.value = null; // 1.2.1:切会话不沿用上一会话的统计
+    // 1.2.3: create-time/previous-push hint first, host `session_preset` then
+    // corrects it (both are host-confirmed — never the mere user choice).
+    sessionPreset.value = _presetHints[sessionId];
     currentModel.value = null;
     archivedBanner.value = null;
     _seenSeqs.clear();
+    _pendingTailSeq = null;
+    _tailClearPending = false;
+    _tailRequireTurnEnd = false;
     _pendingEvents.clear();
     _pendingEchoes.clear();
     _pendingRows.clear();
@@ -1834,12 +2490,22 @@ class WorkStore {
     // the re-entry (a failed/sending message must not vanish when the user
     // backs out and comes back). A durable echo with the same requestId later
     // adopts the row via _pendingRows.remove(rpcId) — no duplicates.
+    _uncertainPromptSends.removeWhere((rid, _) {
+      final row = _pendingRows[rid];
+      return row == null ||
+          (row.sessionKey != null && row.sessionKey != sessionId);
+    });
     _pendingRows.removeWhere((rid, row) {
       final stale = row.sessionKey != null && row.sessionKey != sessionId;
       // their cached image bytes are dead weight the moment their row dies
       if (stale) _sentImageBytes.remove(rid);
       return stale;
     });
+    // local-send bookkeeping follows the same session isolation: entries of
+    // other sessions die, this session's survive re-entry (the durable rows
+    // rebuilt from the journal still need their group/skill/order identity).
+    _clientSends.removeWhere((rid, meta) => meta.sessionKey != sessionId);
+    _clientCommandFolded.removeWhere((rid) => !_clientSends.containsKey(rid));
     // fold bookkeeping of OTHER sessions dies here; THIS session's entries
     // survive re-entry (same philosophy as the _pendingRows cleanup above).
     // _turnExpand keys are `<sessionId>:<groupKey>` (audit S2-03) — a prefix
@@ -1851,11 +2517,13 @@ class WorkStore {
     // 需求3:归档思维链 key 是 `<sessionId>:t<turn>`,同前缀规则过滤(其他
     // 会话的条目随切会话死亡,本会话条目存活——与 _liveTurn 同哲学)。
     _liveReasoningByTurn.removeWhere((k, _) => !k.startsWith('$sessionId:'));
+    _clearProcessStateForSession(sessionId);
     // 需求6 hydrate 优先:有 complete 缓存 → 先灌缓存再按缓存头部拉增量
     // (loading 语义为 delta,不显示全量转圈);无缓存/缓存不完整 → 现行全量
     // (订阅不带 sinceSeq)。
     final meta = _cache?.metaFor(sessionId);
-    final hydratable = meta != null &&
+    final hydratable =
+        meta != null &&
         meta.complete &&
         meta.foldVersion == kWorkCacheFoldVersion &&
         meta.schemaVersion == kWorkCacheSchemaVersion &&
@@ -1894,7 +2562,11 @@ class WorkStore {
   /// [distrustRetry]=true 是 [_ingestSnapshot] 的 distrust 重订(每个订阅周期
   /// 最多一次):不重置重试预算,其余入口(进入/重连/回前台/hydrate)都算新
   /// 订阅周期,预算复位。
-  void _sendSubscribe(String sessionId, {int? since, bool distrustRetry = false}) {
+  void _sendSubscribe(
+    String sessionId, {
+    int? since,
+    bool distrustRetry = false,
+  }) {
     // 新订阅 = host 的分片编号从 1 重新开始:已见分片集合必须清空,
     // 否则上一轮残留的编号会让封口门(chunksAll)误判。
     _snapshotChunksSeen.clear();
@@ -1904,20 +2576,25 @@ class WorkStore {
     _subscribeDelta = (since ?? 0) > 0;
     final c = Completer<Map<String, dynamic>?>();
     _statusAcks.add(reqId);
-    _pendingAcks[reqId] = _PendingAck(c, DateTime.now().add(const Duration(seconds: 12)));
-    unawaited(c.future.then((res) {
-      if (subscribedId.value != sessionId) return;
-      if (res != null && res['ok'] == false) {
-        final reason = res['reason']?.toString() ?? '';
-        if (reason.contains('会话不存在')) {
-          unawaited(_cache?.delete(sessionId));
-          _snapshotStallTimer?.cancel();
-          loadingSnapshot.value = false;
-          snapshotPhase.value = WorkSnapshotPhase.idle;
-          snapshotError.value = reason;
+    _pendingAcks[reqId] = _PendingAck(
+      c,
+      DateTime.now().add(const Duration(seconds: 12)),
+    );
+    unawaited(
+      c.future.then((res) {
+        if (subscribedId.value != sessionId) return;
+        if (res != null && res['ok'] == false) {
+          final reason = res['reason']?.toString() ?? '';
+          if (reason.contains('会话不存在')) {
+            unawaited(_cache?.delete(sessionId));
+            _snapshotStallTimer?.cancel();
+            loadingSnapshot.value = false;
+            snapshotPhase.value = WorkSnapshotPhase.idle;
+            snapshotError.value = reason;
+          }
         }
-      }
-    }));
+      }),
+    );
     _send({
       'type': 'session_subscribe',
       'reqId': reqId,
@@ -1995,7 +2672,9 @@ class WorkStore {
     // timeline, let alone poison the per-session seq set.
     final fsid = frame['sessionId'] as String?;
     if (fsid == null || fsid != subscribedId.value) {
-      debugPrint('WorkStore: dropped stale snapshot (frame sessionId=$fsid, subscribed=${subscribedId.value})');
+      debugPrint(
+        'WorkStore: dropped stale snapshot (frame sessionId=$fsid, subscribed=${subscribedId.value})',
+      );
       return;
     }
     // 需求6 对账①:帧 reqId 与当前订阅不符 = 上一代订阅的迟到分片,丢弃。
@@ -2003,7 +2682,9 @@ class WorkStore {
     // 跨会话污染)。
     final frameReqId = frame['reqId']?.toString();
     if (frameReqId != null && frameReqId != _subscribeReqId) {
-      debugPrint('WorkStore: dropped snapshot with stale reqId (frame=$frameReqId, current=$_subscribeReqId)');
+      debugPrint(
+        'WorkStore: dropped snapshot with stale reqId (frame=$frameReqId, current=$_subscribeReqId)',
+      );
       return;
     }
     // 需求6 对账②:停滞看门狗重置(每收到帧重新计时,连续约 10 秒无帧才报)。
@@ -2024,7 +2705,9 @@ class WorkStore {
     final chunkIndex = (frame['chunkIndex'] as num?)?.toInt();
     final chunkTotal = (frame['chunkTotal'] as num?)?.toInt();
     final isFirstChunk = chunkIndex == null || chunkIndex <= 1;
-    final anchor = frame['anchor'] is Map ? (frame['anchor'] as Map).cast<String, dynamic>() : null;
+    final anchor = frame['anchor'] is Map
+        ? (frame['anchor'] as Map).cast<String, dynamic>()
+        : null;
 
     // 需求6 对账③(拆分「主机权威声明」与「App 自身 distrust」):
     // - hostReset:host 明确宣告 full/reset → 清空重建是安全的(帧本身是全量);
@@ -2032,7 +2715,8 @@ class WorkStore {
     //   delta,它只含增量,拿它重建 = 前缀永久丢失,必须重发全量订阅。
     final cachedMax = _maxSeenSeq() ?? _cache?.metaFor(fsid)?.cachedMaxSeq;
     final hostReset = reset || kind == 'full';
-    final distrust = (headSeq != null && cachedMax != null && headSeq < cachedMax) ||
+    final distrust =
+        (headSeq != null && cachedMax != null && headSeq < cachedMax) ||
         !_anchorMatches(fsid, anchor);
     final frameIsDelta = kind == 'delta' || (kind == null && _subscribeDelta);
     var degradedNoSeal = false;
@@ -2080,7 +2764,8 @@ class WorkStore {
 
     // 进度与慢提示(需求6 文案分级的数据源)
     _snapshotReceived += events.length;
-    _snapshotBytesSeen = (frame['bytesTotal'] as num?)?.toInt() ?? _snapshotBytesSeen;
+    _snapshotBytesSeen =
+        (frame['bytesTotal'] as num?)?.toInt() ?? _snapshotBytesSeen;
     snapshotProgress.value = WorkSnapshotProgress(
       receivedEvents: _snapshotReceived,
       totalEvents: eventTotal ?? snapshotProgress.value.totalEvents,
@@ -2100,10 +2785,14 @@ class WorkStore {
     // 没有降级 hasMore 窗口、且本订阅拥有完整视图(_snapshotOwnsFull——纯
     // delta 补丁不允许把残缺事件集标成完整缓存)。旧 host 无 chunk 字段且无
     // done 字段(单帧全量)时四门全过 = 保持原行为,不打死旧 host。
-    final isLastChunk = (chunkTotal != null && chunkIndex != null) ? chunkIndex >= chunkTotal : done;
-    final chunksAll = chunkTotal == null || _snapshotChunksSeen.length >= chunkTotal;
+    final isLastChunk = (chunkTotal != null && chunkIndex != null)
+        ? chunkIndex >= chunkTotal
+        : done;
+    final chunksAll =
+        chunkTotal == null || _snapshotChunksSeen.length >= chunkTotal;
     final receivedAll = eventTotal == null || _snapshotReceived >= eventTotal;
-    final canSeal = isLastChunk &&
+    final canSeal =
+        isLastChunk &&
         chunksAll &&
         receivedAll &&
         frame['hasMore'] != true &&
@@ -2122,7 +2811,14 @@ class WorkStore {
             break;
           }
         }
-        unawaited(_cache!.markComplete(fsid, headSeq: headSeq ?? _maxSeenSeq(), title: title, cwd: cwd));
+        unawaited(
+          _cache!.markComplete(
+            fsid,
+            headSeq: headSeq ?? _maxSeenSeq(),
+            title: title,
+            cwd: cwd,
+          ),
+        );
       }
       snapshotPhase.value = WorkSnapshotPhase.done;
       // 全量基线已封口:本会话的 distrust 重试预算复位(下次分叉还能重订)。
@@ -2149,10 +2845,14 @@ class WorkStore {
     if (local == null) return true;
     final anchorType = anchor['type']?.toString();
     final localType = local['type']?.toString();
-    if (anchorType != null && localType != null && anchorType != localType) return false;
+    if (anchorType != null && localType != null && anchorType != localType) {
+      return false;
+    }
     final anchorTime = (anchor['time'] as num?)?.toInt();
     final localTime = (local['time'] as num?)?.toInt();
-    if (anchorTime != null && localTime != null && anchorTime != localTime) return false;
+    if (anchorTime != null && localTime != null && anchorTime != localTime) {
+      return false;
+    }
     return true;
   }
 
@@ -2244,7 +2944,9 @@ class WorkStore {
   }
 
   void _sortPendingEvents() {
-    _pendingEvents.sort((a, b) => ((a['seq'] as num?) ?? 0).compareTo((b['seq'] as num?) ?? 0));
+    _pendingEvents.sort(
+      (a, b) => ((a['seq'] as num?) ?? 0).compareTo((b['seq'] as num?) ?? 0),
+    );
   }
 
   void _ingestEvent(Map<String, dynamic> ev) {
@@ -2253,45 +2955,90 @@ class WorkStore {
     _refold();
   }
 
+  int? _streamTurn;
+  String? _streamRequestId;
+  String? _streamStep;
+
+  /// Associate a stream with the oldest local prompt that still has no host
+  /// turn. Once turn/start claims the owner, later streams use that mapping.
+  String? _resolveStreamRequest(int? turn, Map<String, dynamic> frame) {
+    final sid = subscribedId.value;
+    if (sid == null) return null;
+    final requestId = frame['requestId']?.toString();
+    if (requestId != null && _pendingProcessGroups.containsKey(requestId)) {
+      return requestId;
+    }
+    if (turn != null) {
+      final mapped = _processRequestByTurn['$sid:t$turn'];
+      if (mapped != null) return mapped;
+    }
+    String? owner;
+    for (final entry in _pendingProcessGroups.entries) {
+      final group = entry.value;
+      if (group.turn != null && group.turn != turn) continue;
+      if (group.turn == null) {
+        owner ??= entry.key;
+      } else {
+        owner = entry.key;
+      }
+    }
+    return owner;
+  }
+
+  void _beginProcessStream(Map<String, dynamic> frame) {
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    final turn = (frame['turn'] as num?)?.toInt();
+    final requestId = _resolveStreamRequest(turn, frame);
+    final process = requestId == null
+        ? null
+        : _pendingProcessGroups[requestId];
+    if (requestId != null && process != null) {
+      process.placeholder = false;
+      if (turn != null && process.turn == null) {
+        process.turn = turn;
+        _processRequestByTurn['$sid:t$turn'] = requestId;
+        _handoffTurnExpand(process.key, 't$turn');
+      }
+    }
+    if (turn != null) _liveTurn[sid] = turn;
+    _streamTurn = turn;
+    _streamRequestId = requestId;
+    _streamStep = frame['step']?.toString() ?? _nextReasoningStep(requestId);
+    agentRunning.value = true;
+    // The wrapper now exists (or its turn binding changed) even when no tool
+    // or durable event has arrived. This is the missing first-fold trigger.
+    _refold();
+  }
+
   void _ingestStreamFrame(Map<String, dynamic>? frame) {
     if (frame == null) return;
     switch (frame['type']) {
       case 'start':
+        // Flush the previous attempt before clearing, otherwise a lost end
+        // eats the unflushed tail. Reasoning is retained by step.
         _streamFlushTimer?.cancel();
         _streamFlushTimer = null;
+        _flushStreamBuffer();
         _streamBufText.clear();
         _streamBufReasoning.clear();
-        // G3(B5-1·M3)+G1(B5-1·M1): start 语义拆开——思维链段照常清空（渲染回
-        // 固定占位行），正文保留等待 end→tail refresh 的同帧交换（:1277 一带
-        // _refold 与清空同帧，无重复显示窗口）。防跨 turn 残留：start 带 turn
-        // 字段，turn 变化（含上一 turn 已被 durable turn/end 清出 _liveTurn）
-        // 时连正文一起双清——新回合的流不得叠在上一回合正文上。
-        // 需求3:清空改为先归档再清——step 边界的思维链段转入
-        // _liveReasoningByTurn,供 _refold 在 journal 缺 reasoning 时兜底并入。
+        _archiveLiveReasoning(_liveTurn[subscribedId.value ?? '']);
+        streamingReasoning.value = '';
         final newTurn = (frame['turn'] as num?)?.toInt();
         final prevTurn = _liveTurn[subscribedId.value ?? ''];
-        _archiveLiveReasoning(prevTurn ?? newTurn);
-        streamingReasoning.value = '';
         if (newTurn != null && prevTurn != newTurn) streamingText.value = '';
-        // record the live turn number for _refold's synthetic group; shapes
-        // without it record nothing → the fold degrades to flat rows
-        if (newTurn != null) _liveTurn[subscribedId.value ?? ''] = newTurn;
-        agentRunning.value = true;
+        _beginProcessStream(frame);
         break;
       case 'chunk':
-        // coalesce chunks behind a short timer: each chunk used to fire a
-        // value change immediately (string concat + full-list rebuild + full
-        // markdown reparse) — hundreds of times per second on fast streams
-        // G1(B5-1·M1): 按 chunk type 分道写双缓冲，同一个 50ms 定时器
         final (textPart, reasoningPart) = _extractChunkParts(frame['chunk']);
         if (textPart.isNotEmpty) _streamBufText.write(textPart);
         if (reasoningPart.isNotEmpty) _streamBufReasoning.write(reasoningPart);
-        _streamFlushTimer ??= Timer(const Duration(milliseconds: 50), _flushStreamBuffer);
+        _streamFlushTimer ??= Timer(
+          const Duration(milliseconds: 50),
+          _flushStreamBuffer,
+        );
         break;
       case 'end':
-        // flush synchronously first: the durable rows below replace the live
-        // buffer, and dropping unflushed bytes would eat the reply's tail
-        // G1(B5-1·M1): 双路同步 flush——两路余量各自并入，丢字节即吃尾巴
         _streamFlushTimer?.cancel();
         _streamFlushTimer = null;
         if (_streamBufText.isNotEmpty) {
@@ -2299,35 +3046,68 @@ class WorkStore {
           _streamBufText.clear();
         }
         if (_streamBufReasoning.isNotEmpty) {
-          streamingReasoning.value = streamingReasoning.value + _streamBufReasoning.toString();
+          streamingReasoning.value =
+              streamingReasoning.value + _streamBufReasoning.toString();
           _streamBufReasoning.clear();
         }
         final outcome = frame['outcome'];
-        if (outcome is Map<String, dynamic> && outcome['kind'] == 'abandoned') {
-          // the stream died without a durable record — drop the live buffer
-          // G1(B5-1·M1): 双清（流已死，思维链占位也不留）
+        final abandoned = outcome is Map<String, dynamic> &&
+            outcome['kind'] == 'abandoned';
+        if (abandoned) {
           streamingText.value = '';
           streamingReasoning.value = '';
+          final requestId = _streamRequestId ??
+              _resolveStreamRequest(_streamTurn, const {});
+          if (requestId != null) {
+            _discardPendingProcessGroup(requestId, reason: 'aborted');
+          }
         }
-        // committed: the durable rows arrive via the tail refresh below; the
-        // live buffer must yield to them the moment the merge lands (otherwise
-        // the streaming row and the durable row would coexist forever)
+        final outcomeSeq = outcome is Map ? outcome['seq'] : null;
+        final expectSeq = outcomeSeq is num && outcomeSeq >= 0
+            ? outcomeSeq.toInt()
+            : null;
         agentRunning.value = false;
-        _refreshTail(clearStreaming: true);
+        _refreshTail(clearStreaming: true, expectSeq: expectSeq);
+        _refold();
         break;
     }
   }
 
   void _flushStreamBuffer() {
     _streamFlushTimer = null;
-    // G1(B5-1·M1): 双缓冲同一次 Timer 回调各自 flush（两路 ValueNotifier 同
-    // 帧赋值合并调度，一次 rebuild——无分帧风险）
     if (_streamBufText.isNotEmpty) {
       streamingText.value = streamingText.value + _streamBufText.toString();
       _streamBufText.clear();
     }
     if (_streamBufReasoning.isNotEmpty) {
-      streamingReasoning.value = streamingReasoning.value + _streamBufReasoning.toString();
+      final sid = subscribedId.value;
+      final requestId = _streamRequestId ?? _liveReasoningOwner(sid ?? '');
+      final turn = _streamTurn ?? _liveTurn[sid ?? ''];
+      final step = _streamStep ??
+          _activeReasoningStep['$sid:$requestId']?.toString();
+      if (sid != null && requestId != null) {
+        final segmentKey = 'live-reasoning-step:$requestId:${step ?? 'current'}';
+        final segments = _liveReasoningSegments.putIfAbsent(
+          '$sid:$requestId',
+          () => {},
+        );
+        final row = segments.putIfAbsent(
+          segmentKey,
+          () => WorkItem(
+            key: segmentKey,
+            kind: 'reasoning',
+            text: '',
+            seq: -1,
+            step: step == null ? null : int.tryParse(step),
+            turn: turn,
+          ),
+        );
+        row.text += _streamBufReasoning.toString();
+        row.turn = turn;
+        _refold();
+      }
+      streamingReasoning.value =
+          streamingReasoning.value + _streamBufReasoning.toString();
       _streamBufReasoning.clear();
     }
   }
@@ -2352,54 +3132,127 @@ class WorkStore {
   /// pending refresh.
   bool _tailClearPending = false;
 
-  void _refreshTail({bool clearStreaming = false}) {
+  /// 1.2.3: the durable seq the tail handoff must see folded before it may
+  /// drop the live buffer (stream `end`'s committed `outcome.seq` or the new
+  /// host's `session_tail_done.endSeq`). Retained as the last watermark so a
+  /// following session_state(running:false) can require turn/end as well.
+  /// null = old host, no expectation.
+  int? _pendingTailSeq;
+
+  /// Sticky: when the trigger is「run is over」(session_state running:false /
+  /// session_tail_done), hold the live buffer until the matching `turn/end`
+  /// has folded too — an assistant/message alone leaves the answer under an
+  /// OPEN「执行中…」group. Stream-end refreshes do NOT set this: an attempt's
+  /// assistant record is already the visible answer, and multi-step turns must
+  /// not hold the buffer across steps.
+  bool _tailRequireTurnEnd = false;
+
+  /// sid → newest folded durable `turn/end` seq (see _tailRequireTurnEnd).
+  final Map<String, int> _lastTurnEndSeq = {};
+
+  void _refreshTail({
+    bool clearStreaming = false,
+    int? expectSeq,
+    bool requireTurnEnd = false,
+  }) {
     if (clearStreaming) _tailClearPending = true;
+    if (requireTurnEnd) _tailRequireTurnEnd = true;
+    if (expectSeq != null && expectSeq >= 0) _pendingTailSeq = expectSeq;
     // debounce bursts (turn end + agent status arrive together)
     _kickDebounce?.cancel();
-    _kickDebounce = Timer(const Duration(milliseconds: 400), () async {
-      final clear = _tailClearPending;
-      _tailClearPending = false;
-      final sid = subscribedId.value;
-      if (sid == null || !(_socket?.isConnected ?? false)) {
-        // G1(B5-1·M1): clear 双清（正文/思维链同帧交给 durable 或一起落空）
-        // 需求3:双清前先归档思维链段(turn 边界抢救,键取 _liveTurn 标记)
-        if (clear) {
-          _archiveLiveReasoning(_liveTurn[sid]);
-          streamingText.value = '';
-          streamingReasoning.value = '';
-        }
-        return;
-      }
-      // sample the newest folded seq BEFORE building the request: the host
-      // (bridge.ts handleHistoryPage) then returns only events past it —
-      // the live stream already delivered the rest this turn, so the full
-      // 40-row window was pure bandwidth (H11). Omitted when we hold nothing.
-      final since = _maxSeenSeq();
-      final data = await _request({
-        'type': 'history_page',
-        'sessionId': sid,
-        'maxMessages': 40,
-        if (since != null && since > 0) 'sinceSeq': since,
-      });
-      if (data == null) {
-        // no tail available: still clear the live buffer so the composer's
-        // stop state never sticks on a finished stream
-        // G1(B5-1·M1): 双清兜底(需求3:清前同样先归档)
-        if (clear) {
-          _archiveLiveReasoning(_liveTurn[sid]);
-          streamingText.value = '';
-          streamingReasoning.value = '';
-        }
-        return;
-      }
-      _refold();
-      // G1(B5-1·M1): durable 行落 items 与双清同帧执行（同帧交换，无重复
-      // 显示窗口——G3 语义下正文在这里完成交接）。需求3:清前先归档。
+    _kickDebounce = Timer(
+      const Duration(milliseconds: 400),
+      () => _runTailRefresh(0),
+    );
+  }
+
+  /// One verified tail fetch. The single-shot version used to clear the live
+  /// buffer no matter what came back — when the 400ms fetch raced the durable
+  /// `turn/end` (or the link hiccuped), the last answer stayed folded under
+  /// 「执行中…」and the truncated live line stuck at the bottom until a full
+  /// re-subscribe. Now:
+  ///   attempt 0: incremental (sinceSeq = our newest folded seq)
+  ///   attempt 1-2: NO sinceSeq — recovers seq holes the max-watermark skips
+  ///   final: targeted re-subscribe (readSession delta = the proven "re-enter"
+  ///          channel) and a last check.
+  /// The live buffer is cleared only when the expected seq (or, on old hosts,
+  /// whatever the fetch returned) is actually folded.
+  Future<void> _runTailRefresh(int attempt) async {
+    final sid = subscribedId.value;
+    final clear = _tailClearPending;
+    if (sid == null) {
+      _pendingTailSeq = null;
+      return;
+    }
+    if (!(_socket?.isConnected ?? false)) {
+      // A dead link cannot be reconciled here; the reconnect path re-subscribes.
       if (clear) {
         _archiveLiveReasoning(_liveTurn[sid]);
         streamingText.value = '';
         streamingReasoning.value = '';
+        _tailClearPending = false;
       }
+      return;
+    }
+    final expected = _pendingTailSeq;
+    final since = attempt == 0 ? _maxSeenSeq() : null;
+    final data = await _request({
+      'type': 'history_page',
+      'sessionId': sid,
+      'maxMessages': 40,
+      if (since != null && since > 0) 'sinceSeq': since,
+    });
+    // user switched sessions while the fetch was in flight
+    if (subscribedId.value != sid) return;
+    if (data != null) {
+      _refold();
+      final folded = _seenSeqs[sid] ?? const <int>{};
+      final turnEnd = _lastTurnEndSeq[sid] ?? -1;
+      final satisfied =
+          expected == null ||
+          (folded.contains(expected) &&
+              (!_tailRequireTurnEnd || turnEnd >= expected));
+      if (satisfied) {
+        // Keep the seq as the last handoff watermark: a following
+        // session_state(running:false) reuses it to require turn/end too.
+        _tailRequireTurnEnd = false;
+        if (clear) {
+          _archiveLiveReasoning(_liveTurn[sid]);
+          streamingText.value = '';
+          streamingReasoning.value = '';
+        }
+        _tailClearPending = false;
+        return;
+      }
+    }
+    if (attempt < 2) {
+      // 900ms / 1800ms backoff, each retry drops sinceSeq
+      Timer(Duration(milliseconds: 900 * (attempt + 1)), () {
+        if (subscribedId.value == sid) _runTailRefresh(attempt + 1);
+      });
+      return;
+    }
+    // Last resort: the re-enter channel (subscribe delta). Its snapshot writes
+    // the real durable records; after it settles, re-check the expected seq.
+    _sendSubscribe(sid, since: _maxSeenSeq());
+    Timer(const Duration(milliseconds: 1500), () {
+      if (subscribedId.value != sid) return;
+      final want = _pendingTailSeq;
+      final folded = _seenSeqs[sid] ?? const <int>{};
+      final turnEnd = _lastTurnEndSeq[sid] ?? -1;
+      if (want == null ||
+          (folded.contains(want) &&
+              (!_tailRequireTurnEnd || turnEnd >= want))) {
+        _tailRequireTurnEnd = false;
+        if (_tailClearPending) {
+          _archiveLiveReasoning(_liveTurn[sid]);
+          streamingText.value = '';
+          streamingReasoning.value = '';
+        }
+        _tailClearPending = false;
+      }
+      // Still missing: keep the live tail (better a duplicated-looking line
+      // than a silently swallowed answer); the next turn/reconnect reconciles.
     });
   }
 
@@ -2422,9 +3275,16 @@ class WorkStore {
     // oldest of THIS session's seqs (per-session namespace, recheck-3): the
     // old global-min cursor was polluted by any other session's numbers
     final seen = _seenSeqs[sid];
-    final oldest = (seen == null || seen.isEmpty) ? null : seen.reduce((a, b) => a < b ? a : b);
+    final oldest = (seen == null || seen.isEmpty)
+        ? null
+        : seen.reduce((a, b) => a < b ? a : b);
     loadingOlder.value = true;
-    final data = await _request({'type': 'history_page', 'sessionId': sid, 'beforeSeq': oldest, 'maxMessages': 60});
+    final data = await _request({
+      'type': 'history_page',
+      'sessionId': sid,
+      'beforeSeq': oldest,
+      'maxMessages': 60,
+    });
     loadingOlder.value = false;
     if (data == null) return;
     _refold();
@@ -2464,6 +3324,10 @@ class WorkStore {
     final userRows = <String, WorkItem>{};
     // commandId → folded /command row (run pairs with done across events)
     final commandRows = <String, WorkItem>{};
+    // requestId → command row folded THIS pass: a durable event and its live
+    // echo (seq=-1) both arrive for the same send; the second one must reuse
+    // the row instead of appending a duplicate.
+    final commandRowsByRid = <String, WorkItem>{};
     // Turn folding: tool calls + intermediate narration fold into a
     // WorkTurnGroup behind a summary line. 问题 4 是窄修，不是桌面
     // foldedReplies='all' 的完全对齐：普通回合在 turn/end 时把「所有有正文
@@ -2496,6 +3360,10 @@ class WorkStore {
     // the durable row owns the identity, and get pruned at the end of the pass.
     final durableUserIdentities = <String>{};
     final durableToolCallIds = <String>{};
+    // Catalog-derived skill names: the ONLY way a durable user row rebuilt
+    // after an App restart (no local send metadata) can still read as a skill
+    // bubble. Empty until the composer has fetched the catalog.
+    final skillNames = _skillCatalogNames();
 
     void closeGroup(WorkTurnGroup g, {String? reason, int? endTime}) {
       g.endReason = reason;
@@ -2534,7 +3402,14 @@ class WorkStore {
         g.notes.removeWhere(promoted.contains);
         g.answer.addAll(promoted);
       }
-      rows.add(WorkItem(key: 'turnwrap-${g.key}', kind: 'turnGroup', group: g, seq: g.startSeq));
+      rows.add(
+        WorkItem(
+          key: 'turnwrap-${g.key}',
+          kind: 'turnGroup',
+          group: g,
+          seq: g.startSeq,
+        ),
+      );
       if (exposed) {
         rows.addAll(g.answer);
       } else {
@@ -2554,301 +3429,499 @@ class WorkStore {
       final evTime = (ev['time'] as num?)?.toInt();
       switch (type) {
         case 'user/message':
-        case 'agent/inbox/inserted': {
-          // live echoes carry {message:{…}}; durable events are flattened
-          final msg = (map?['message'] as Map<String, dynamic>?) ?? map;
-          final source = msg?['source'];
-          final sourceKind = source is Map ? source['kind']?.toString() : null;
-          // Prompt injections and synthetic context events are dropped completely
-          // to keep mobile bandwidth low and the chat clean
-          if (sourceKind != null && sourceKind != 'user') {
+        case 'agent/inbox/inserted':
+          {
+            // live echoes carry {message:{…}}; durable events are flattened
+            final msg = (map?['message'] as Map<String, dynamic>?) ?? map;
+            final source = msg?['source'];
+            final sourceKind = source is Map
+                ? source['kind']?.toString()
+                : null;
+            // Prompt injections and synthetic context events are dropped completely
+            // to keep mobile bandwidth low and the chat clean
+            if (sourceKind != null && sourceKind != 'user') {
+              break;
+            }
+            // real user message: fold ONCE per identity
+            final identity = _userIdentity(msg);
+            WorkItem? row = identity != null ? userRows[identity] : null;
+            if (row == null) {
+              final rpcId = _sourceRpcId(msg);
+              final meta = rpcId != null ? _clientSends[rpcId] : null;
+              final pending = rpcId != null ? _pendingRows.remove(rpcId) : null;
+              if (rpcId != null) _uncertainPromptSends.remove(rpcId);
+              if (pending != null) {
+                row = pending..sendState = 'delivered';
+                // asPrompt-only skill sends (older composer) carry no explicit
+                // slashKind; the catalog can still type the bubble correctly.
+                row.slashKind ??= _skillSlashKindForText(row.text, skillNames);
+                // Durable seq upgrade: the adopted object is what this pass
+                // renders; later passes rebuild the row from the event and use
+                // [_clientSends] below to keep group/skill identity.
+                if (seq >= 0) row.seq = seq;
+                // Adopt branch: this row still holds the REAL bytes this phone
+                // sent. The durable event is the first place the attachment ids
+                // appear, so this single instant is the only one where bytes and
+                // ids coexist — bind them here and persist the pixels, then the
+                // row survives every later refold, restart and cache hydration.
+                _bindDurableAttachments(row, msg);
+                // free the per-send byte map or it pins ~1.2MB per image until detach
+                if (rpcId != null) _sentImageBytes.remove(rpcId);
+              } else {
+                final parts = _messageParts(msg);
+                if (parts.$1.isEmpty && parts.$2.isEmpty && parts.$3.isEmpty) {
+                  break; // empty user part (retry marker) — skip
+                }
+                final rowText = parts.$1.join('\n');
+                row = WorkItem(
+                  key: nk(),
+                  kind: 'user',
+                  text: rowText,
+                  images: parts.$2,
+                  files: parts.$3,
+                  seq: seq,
+                  sendState: 'delivered',
+                  // A local send's durable echo must keep the split-send identity
+                  // it was created with (skill bubble / command+body block) even
+                  // though the optimistic object is gone by now. Without local
+                  // metadata (restart / cache hydration) an exact leading
+                  // `/skill-name` token is still recovered from the catalog.
+                  requestId: rpcId,
+                  slashKind:
+                      meta?.slashKind ??
+                      _skillSlashKindForText(rowText, skillNames),
+                  clientGroupId: meta?.groupId,
+                  clientOrdinal: meta?.ordinal,
+                );
+                // this phone sent those images (but the echo got here first):
+                // restore the real thumbnails, then bind their durable ids.
+                final sent = rpcId != null
+                    ? _sentImageBytes.remove(rpcId)
+                    : null;
+                if (sent != null && row.images.length == sent.length) {
+                  row.images = sent;
+                }
+                _bindDurableAttachments(row, msg);
+              }
+              if (identity != null) userRows[identity] = row;
+              if (identity != null && seq >= 0) {
+                durableUserIdentities.add(identity);
+              }
+              rows.add(row);
+            } else if (seq >= 0) {
+              row.seq = seq; // later durable occurrence upgrades the echo row
+              if (identity != null) durableUserIdentities.add(identity);
+            }
             break;
           }
-          // real user message: fold ONCE per identity
-          final identity = _userIdentity(msg);
-          WorkItem? row = identity != null ? userRows[identity] : null;
-          if (row == null) {
-            final rpcId = _sourceRpcId(msg);
-            final pending = rpcId != null ? _pendingRows.remove(rpcId) : null;
-            if (pending != null) {
-              row = pending..sendState = 'delivered';
-              // Adopt branch: this row still holds the REAL bytes this phone
-              // sent. The durable event is the first place the attachment ids
-              // appear, so this single instant is the only one where bytes and
-              // ids coexist — bind them here and persist the pixels, then the
-              // row survives every later refold, restart and cache hydration.
-              _bindDurableAttachments(row, msg);
-              // free the per-send byte map or it pins ~1.2MB per image until detach
-              if (rpcId != null) _sentImageBytes.remove(rpcId);
+        case 'command/run':
+          {
+            // durable journal event written by the host's CommandRuntime when a
+            // /command executes (the phone's own optimistic row settles via the
+            // send ack instead — these rows only appear on snapshot rebuilds)
+            final cid = _nonEmptyId(map?['commandId']);
+            final rid = _eventRequestId(map);
+            final name = map?['name']?.toString() ?? '';
+            if (name.isEmpty) break;
+            // ack may deliver commandId late; an empty id must never pair two
+            // different runs, so only non-empty ids hit the maps
+            if (cid != null && commandRows.containsKey(cid)) {
+              break; // duplicate echo
+            }
+            if (rid != null && commandRowsByRid.containsKey(rid)) {
+              break; // echo twin
+            }
+            // identity-less run (no commandId, no requestId): the durable seq is
+            // the only stable key, so an already-folded run of this seq must not
+            // append a twin on the next refold
+            if (cid == null &&
+                rid == null &&
+                seq >= 0 &&
+                rows.any((r) => r.kind == 'command' && r.seq == seq)) {
+              break;
+            }
+            // The optimistic row to adopt: same requestId first (the reliable
+            // identity when the host omits commandId), then a row already settled
+            // by its ack carrying this commandId, then a single unambiguous
+            // same-session command row of the same name (old hosts).
+            WorkItem? twin = rid != null ? _pendingRows[rid] : null;
+            if (twin != null &&
+                (twin.kind != 'command' ||
+                    (twin.sessionKey != null &&
+                        twin.sessionKey != subscribedId.value))) {
+              twin = null;
+            }
+            if (twin == null && cid != null) {
+              for (final p in _pendingRows.values) {
+                if (p.kind == 'command' &&
+                    p.commandId == cid &&
+                    (p.sessionKey == null ||
+                        p.sessionKey == subscribedId.value)) {
+                  twin = p;
+                  break;
+                }
+              }
+            }
+            if (twin == null) {
+              // Last resort (host minted a commandId that its ack reported as
+              // empty, or an old host omits both ids): only an UNAMBIGUOUS
+              // same-session pending row of the same command name may be
+              // adopted. A row already folded by a previous pass is still the
+              // right twin for THIS run event — re-adopting it keeps the
+              // durable position stable instead of minting a duplicate.
+              final sameName = _pendingRows.values
+                  .where(
+                    (p) =>
+                        p.kind == 'command' &&
+                        p.commandName == name &&
+                        (p.sessionKey == null ||
+                            p.sessionKey == subscribedId.value),
+                  )
+                  .toList();
+              if (sameName.length == 1) {
+                twin = sameName.single;
+              } else if (sameName.length > 1) {
+                final fresh = sameName
+                    .where(
+                      (p) =>
+                          p.requestId == null ||
+                          !_clientCommandFolded.contains(p.requestId),
+                    )
+                    .toList();
+                if (fresh.length == 1) twin = fresh.single;
+              }
+            }
+            WorkItem row;
+            if (twin != null) {
+              // adopt IN PLACE: keep the optimistic key (row identity is stable)
+              // and the object itself, so a later ack can still settle the
+              // outcome on the row the list is rendering.
+              row = twin;
+              if (seq >= 0) row.seq = seq;
+              row.sendState = 'delivered';
+              row.commandName = name;
+              if (cid != null) row.commandId = cid;
+              row.commandArgs ??= map?['args']?.toString();
+              row.requestId ??= rid;
+              row.slashKind ??= 'command';
+              final key = row.requestId ?? rid;
+              if (key != null) _clientCommandFolded.add(key);
             } else {
-              final parts = _messageParts(msg);
-              if (parts.$1.isEmpty && parts.$2.isEmpty && parts.$3.isEmpty) break; // empty user part (retry marker) — skip
+              final meta = rid != null ? _clientSends[rid] : null;
               row = WorkItem(
-                key: nk(),
-                kind: 'user',
-                text: parts.$1.join('\n'),
-                images: parts.$2,
-                files: parts.$3,
+                key: cid != null ? 'cmd-$cid' : nk(),
+                kind: 'command',
+                text: '/$name',
+                commandName: name,
+                commandId: cid,
+                commandArgs: map?['args']?.toString(),
                 seq: seq,
                 sendState: 'delivered',
+                requestId: rid,
+                slashKind: meta?.slashKind ?? 'command',
+                clientGroupId: meta?.groupId,
+                clientOrdinal: meta?.ordinal,
               );
-              // this phone sent those images (but the echo got here first):
-              // restore the real thumbnails, then bind their durable ids.
-              final sent = rpcId != null ? _sentImageBytes.remove(rpcId) : null;
-              if (sent != null && row.images.length == sent.length) row.images = sent;
-              _bindDurableAttachments(row, msg);
             }
-            if (identity != null) userRows[identity] = row;
-            if (identity != null && seq >= 0) durableUserIdentities.add(identity);
-            rows.add(row);
-          } else if (seq >= 0) {
-            row.seq = seq; // later durable occurrence upgrades the echo row
-            if (identity != null) durableUserIdentities.add(identity);
+            if (cid != null) commandRows[cid] = row;
+            // the ack may have supplied the commandId before the journal event;
+            // register it too so a later command/done (which only carries the
+            // commandId) still pairs with this adopted row
+            final rowCid = row.commandId;
+            if (rowCid != null && rowCid.isNotEmpty) commandRows[rowCid] = row;
+            if (rid != null) commandRowsByRid[rid] = row;
+            if (row.requestId != null) commandRowsByRid[row.requestId!] = row;
+            // the same adopted object must not be appended twice in one pass
+            // (durable event + live echo of the same identity-less run)
+            if (!rows.any((r) => identical(r, row))) rows.add(row);
+            break;
           }
-          break;
-        }
-        case 'command/run': {
-          // durable journal event written by the host's CommandRuntime when a
-          // /command executes (the phone's own optimistic row settles via the
-          // send ack instead — these rows only appear on snapshot rebuilds)
-          final cid = map?['commandId']?.toString();
-          final name = map?['name']?.toString() ?? '';
-          if (name.isEmpty) break;
-          if (cid != null && cid.isNotEmpty && commandRows.containsKey(cid)) break; // duplicate echo
-          final row = WorkItem(
-            key: cid != null && cid.isNotEmpty ? 'cmd-$cid' : nk(),
-            kind: 'command',
-            text: '/$name',
-            commandName: name,
-            commandId: cid,
-            commandArgs: map?['args']?.toString(),
-            seq: seq,
-            sendState: 'delivered',
-          );
-          if (cid != null && cid.isNotEmpty) commandRows[cid] = row;
-          rows.add(row);
-          break;
-        }
-        case 'command/done': {
-          final cid = map?['commandId']?.toString();
-          final row = cid != null && cid.isNotEmpty ? commandRows[cid] : null;
-          final text = map?['text']?.toString();
-          // compact 的可辨识落点：成功态气泡本会只显示 host 原文或兜底的
-          // 「已执行」，压缩是否生效无从辨认 —— 命令名为 compact 时给文案
-          // 带「已压缩对话」字样。名字优先取 run 行的 commandName（实测字段），
-          // done-without-run 时退而探测 done 事件的 name（形状未实测，缺了
-          // 就维持原样，绝不 throw）。
-          final name = row?.commandName ?? map?['name']?.toString() ?? '';
-          final suffix = name == 'compact' ? '已压缩对话' : null;
-          String withSuffix(String? base) {
-            if (suffix == null) return base ?? '';
-            if (base == null || base.isEmpty) return suffix;
-            return base.contains(suffix) ? base : '$base · $suffix';
+        case 'command/done':
+          {
+            final cid = _nonEmptyId(map?['commandId']);
+            final rid = _eventRequestId(map);
+            WorkItem? row = cid != null ? commandRows[cid] : null;
+            row ??= rid != null ? commandRowsByRid[rid] : null;
+            if (row == null && rid != null) {
+              // done in a later pass than its run: the run row already lives in
+              // the rebuilt list — pair it through the requestId it kept.
+              for (var i = rows.length - 1; i >= 0; i--) {
+                final r = rows[i];
+                if (r.kind == 'command' && r.requestId == rid) {
+                  row = r;
+                  break;
+                }
+              }
+            }
+            final text = map?['text']?.toString();
+            // compact 的可辨识落点：成功态气泡本会只显示 host 原文或兜底的
+            // 「已执行」，压缩是否生效无从辨认 —— 命令名为 compact 时给文案
+            // 带「已压缩对话」字样。名字优先取 run 行的 commandName（实测字段），
+            // done-without-run 时退而探测 done 事件的 name（形状未实测，缺了
+            // 就维持原样，绝不 throw）。
+            final name = row?.commandName ?? map?['name']?.toString() ?? '';
+            final suffix = name == 'compact' ? '已压缩对话' : null;
+            String withSuffix(String? base) {
+              if (suffix == null) return base ?? '';
+              if (base == null || base.isEmpty) return suffix;
+              return base.contains(suffix) ? base : '$base · $suffix';
+            }
+
+            if (row != null) {
+              row.commandKind = map?['kind']?.toString();
+              if (text != null && text.isNotEmpty) row.commandText = text;
+              if (suffix != null) row.commandText = withSuffix(row.commandText);
+            } else {
+              // done without its run (paging window clipped it) — still show it
+              rows.add(
+                WorkItem(
+                  key: cid != null ? 'cmd-$cid' : nk(),
+                  kind: 'command',
+                  text: '/${cid ?? '命令'}',
+                  commandId: cid,
+                  commandKind: map?['kind']?.toString(),
+                  commandText: text != null || suffix != null
+                      ? withSuffix(text)
+                      : null,
+                  seq: seq,
+                  sendState: 'delivered',
+                  requestId: rid,
+                  slashKind: 'command',
+                ),
+              );
+            }
+            break;
           }
-          if (row != null) {
-            row.commandKind = map?['kind']?.toString();
-            if (text != null && text.isNotEmpty) row.commandText = text;
-            if (suffix != null) row.commandText = withSuffix(row.commandText);
-          } else {
-            // done without its run (paging window clipped it) — still show it
-            rows.add(WorkItem(
-              key: cid != null && cid.isNotEmpty ? 'cmd-$cid' : nk(),
-              kind: 'command',
-              text: '/${cid ?? '命令'}',
-              commandId: cid,
-              commandKind: map?['kind']?.toString(),
-              commandText: text != null || suffix != null ? withSuffix(text) : null,
-              seq: seq,
-              sendState: 'delivered',
-            ));
-          }
-          break;
-        }
         case 'system/message':
         case 'developer/message':
           // System/developer prompt injections dropped
           break;
-        case 'turn/start': {
-          final turn = (map?['turn'] as num?)?.toInt();
-          current = WorkTurnGroup(key: turn != null ? 't$turn' : 't$seq', startSeq: seq, turn: turn, startTime: evTime);
-          break;
-        }
-        case 'assistant/message': {
-          final msg = map?['message'] as Map<String, dynamic>?;
-          final text = _messageText(msg);
-          // 答案口径只需要一条信息：content 是否含工具调用块。带 tool-call
-          // 的文本是过程叙述（"我这就去查…"），不是回答内容。
-          final step = (map?['step'] as num?)?.toInt();
-          final hasToolCall = _hasToolCallBlock(msg);
-          // 需求3:思维链双路——reasoning 块非空即建行(current 归组 / 无组入
-          // looseReasoning),永不进 notes/answer(纯思考回合不吞行、不提升)。
-          final blocks = _reasoningBlocks(msg);
-          if (blocks.isNotEmpty) {
-            final rrow = WorkItem(
-              key: nk(),
-              kind: 'reasoning',
-              text: blocks.join('\n'),
-              seq: seq,
-              turn: (map?['turn'] as num?)?.toInt(),
+        case 'turn/start':
+          {
+            final turn = (map?['turn'] as num?)?.toInt();
+            current = WorkTurnGroup(
+              key: turn != null ? 't$turn' : 't$seq',
+              startSeq: seq,
+              turn: turn,
+              startTime: evTime,
             );
-            if (current != null) {
-              current.reasoningRows.add(rrow);
-            } else {
-              looseReasoning.add(rrow);
-            }
+            break;
           }
-          if (text.isNotEmpty) {
+        case 'assistant/message':
+          {
+            final msg = map?['message'] as Map<String, dynamic>?;
+            final text = _messageText(msg);
+            // 答案口径只需要一条信息：content 是否含工具调用块。带 tool-call
+            // 的文本是过程叙述（"我这就去查…"），不是回答内容。
+            final step = (map?['step'] as num?)?.toInt();
+            final hasToolCall = _hasToolCallBlock(msg);
+            // 需求3:思维链双路——reasoning 块非空即建行(current 归组 / 无组入
+            // looseReasoning),永不进 notes/answer(纯思考回合不吞行、不提升)。
+            final blocks = _reasoningBlocks(msg);
+            if (blocks.isNotEmpty) {
+              final rrow = WorkItem(
+                key: nk(),
+                kind: 'reasoning',
+                text: blocks.join('\n'),
+                seq: seq,
+                turn: (map?['turn'] as num?)?.toInt(),
+              );
+              if (current != null) {
+                current.reasoningRows.add(rrow);
+              } else {
+                looseReasoning.add(rrow);
+              }
+            }
+            if (text.isNotEmpty) {
+              final row = WorkItem(
+                key: nk(),
+                kind: 'assistant',
+                text: text,
+                seq: seq,
+                interrupted: map?['interrupted'] == true,
+                usage: _usageText(map?['usage']),
+                step: step,
+                hasToolCall: hasToolCall,
+                turn: (map?['turn'] as num?)?.toInt(),
+              );
+              if (current != null) {
+                current.notes.add(
+                  row,
+                ); // promoted to the exposed answer at turn/end
+                // 问题 4：组内最新一条是正文行（不是工具行）→ 不构成「提问/工具
+                // 结尾」，普通回合不当场提升。
+                current.trailerIsTool = false;
+              } else {
+                looseNotes.add(row);
+              }
+            }
+            break;
+          }
+        case 'tool/call':
+          {
+            final callId = map?['callId']?.toString() ?? '';
+            // Live echo (seq<0) whose durable twin already folded this pass
+            // (tail refresh lands while _pendingEchoes still holds the
+            // pre-execute copies): skip, or the call renders twice — folded
+            // inside its group AND exposed after the answer. Mirrors the
+            // commandRows.containsKey / userRows identity checks. Live echoes
+            // still build exposed running-detail rows: no durable tool/call
+            // exists yet while the turn is live, so the map has no twin to hit.
+            if (seq < 0 && callId.isNotEmpty && toolRows.containsKey(callId)) {
+              break;
+            }
             final row = WorkItem(
               key: nk(),
-              kind: 'assistant',
-              text: text,
+              kind: 'tool',
+              toolName: map?['name']?.toString() ?? 'tool',
+              // 只有 tool 行携带 callId（界面不读、不参与布局）：留给折叠域把
+              // 工具行与后续结果/卡片配对。
+              callId: callId.isEmpty ? null : callId,
+              argsText: _prettyJson(map?['arguments']),
               seq: seq,
-              interrupted: map?['interrupted'] == true,
-              usage: _usageText(map?['usage']),
-              step: step,
-              hasToolCall: hasToolCall,
-              turn: (map?['turn'] as num?)?.toInt(),
+              turn:
+                  (map?['turn'] as num?)?.toInt() ??
+                  (seq < 0 && current != null ? current.turn : null),
+              toolPath: _mutationPath(
+                map?['name']?.toString() ?? '',
+                map?['arguments'],
+              ),
+            );
+            toolRows[callId] = row;
+            if (seq >= 0 && callId.isNotEmpty) durableToolCallIds.add(callId);
+            if (current != null) {
+              current.toolRows.add(row);
+              // 问题 4：组内最新一条是工具行——ask 工具以本次调用结尾即「提问
+              // 阻塞」，回合在卡片待答期间不会有 turn/end。
+              current.trailerIsTool = true;
+            } else {
+              looseTools.add(row);
+            }
+            break;
+          }
+        case 'tool/result':
+          {
+            final msg = map?['message'];
+            // the pairing id lives at data.callId on some hosts, but the real
+            // dsh shape carries it inside the result message:
+            // message.source.callId == message.toolCallId == the call's callId
+            String? callId = map?['callId']?.toString();
+            if (callId == null || callId.isEmpty) {
+              callId = msg is Map
+                  ? (msg['source'] is Map
+                        ? msg['source']['callId']?.toString()
+                        : null)
+                  : null;
+            }
+            if (callId == null || callId.isEmpty) {
+              callId = msg is Map ? msg['toolCallId']?.toString() : null;
+            }
+            final row = (callId != null && callId.isNotEmpty)
+                ? toolRows[callId]
+                : null;
+            final mt = _messageText(msg);
+            final resultText = mt.isNotEmpty ? mt : _prettyJson(msg);
+            final failed =
+                map?['error'] != null || (msg is Map && msg['isError'] == true);
+            if (row != null) {
+              row.toolOk = !failed;
+              row.resultText = resultText;
+              // 结果落到本回合已有的工具行 = 组内最新一条仍是工具行。只认
+              // current 自己的行：上一回合（已闭合）的结果不得翻转本回合标记。
+              if (current != null && current.toolRows.contains(row)) {
+                current.trailerIsTool = true;
+              }
+            } else if (current != null) {
+              // orphan result inside an active turn (its call fell outside the
+              // paging window) — fold it like a call so the detail stays coherent
+              current.toolRows.add(
+                WorkItem(
+                  key: nk(),
+                  kind: 'tool',
+                  toolName: '(result)',
+                  callId: (callId != null && callId.isNotEmpty) ? callId : null,
+                  resultText: resultText,
+                  toolOk: !failed,
+                  seq: seq,
+                  turn: (map?['turn'] as num?)?.toInt(),
+                ),
+              );
+              current.trailerIsTool = true;
+            } else {
+              looseTools.add(
+                WorkItem(
+                  key: nk(),
+                  kind: 'tool',
+                  toolName: '(result)',
+                  callId: (callId != null && callId.isNotEmpty) ? callId : null,
+                  resultText: resultText,
+                  toolOk: !failed,
+                  seq: seq,
+                ),
+              );
+            }
+            break;
+          }
+        case 'workspace/changes':
+          {
+            // per-turn mutation announcement: just the seq (line counts come
+            // from the host's summary service, fetched lazily by the card)
+            if (current != null) current.changesSeq = seq;
+            // newest this pass, recorded regardless of a durable group: the
+            // synthetic live-turn group hangs it too (V1 P10) so its header
+            // keeps the +X -Y summary while its turn/start stays out of window
+            liveChangesSeq = seq;
+            break;
+          }
+        case 'turn/end':
+          {
+            final reason = map?['reason'];
+            final kind = reason is Map
+                ? (reason['kind']?.toString() ?? reason.toString())
+                : reason?.toString();
+            lastTurnEnd.value = kind;
+            final g = current;
+            current =
+                null; // a duplicate turn/end lands with current==null: no-op
+            if (g != null) {
+              closeGroup(g, reason: kind, endTime: evTime);
+            }
+            // the durable end retires the live-turn marker (journal turn/end
+            // carries data.turn) — a stale marker must never resurrect a
+            // finished turn behind _refold's closedGroups guard
+            final endTurn = (map?['turn'] as num?)?.toInt();
+            final sid = subscribedId.value ?? '';
+            if (seq >= 0) _lastTurnEndSeq[sid] = seq;
+            if (endTurn != null && _liveTurn[sid] == endTurn) {
+              _liveTurn.remove(sid);
+            }
+            // 需求3:回合定稿即退役该 turn 的 live 思维链归档——journal 里该回合
+            // 的 reasoning 要么已折叠(reasoningRows 非空,归档段本就被防重复跳过)
+            // 要么缺失(live 段随回合结束一并丢弃,见 _archiveLiveReasoningInto)。
+            if (endTurn != null) _liveReasoningByTurn.remove('$sid:t$endTurn');
+            break;
+          }
+        case 'agent/error':
+          {
+            final row = WorkItem(
+              key: nk(),
+              kind: 'tool',
+              toolName: '错误',
+              toolOk: false,
+              resultText: map?['error']?.toString() ?? '模型调用出错',
+              seq: seq,
             );
             if (current != null) {
-              current.notes.add(row); // promoted to the exposed answer at turn/end
-              // 问题 4：组内最新一条是正文行（不是工具行）→ 不构成「提问/工具
-              // 结尾」，普通回合不当场提升。
+              current.notes.add(row..text = row.resultText ?? '');
+              // 错误行按正文 note 渲染（不是工具行）→ 不构成工具结尾
               current.trailerIsTool = false;
             } else {
-              looseNotes.add(row);
+              // text is filled: loose rows join a group whose notes render
+              // item.text (flat _ToolRow rendering reads resultText, unaffected)
+              looseNotes.add(row..text = row.resultText ?? '');
             }
+            break;
           }
-          break;
-        }
-        case 'tool/call': {
-          final callId = map?['callId']?.toString() ?? '';
-          // Live echo (seq<0) whose durable twin already folded this pass
-          // (tail refresh lands while _pendingEchoes still holds the
-          // pre-execute copies): skip, or the call renders twice — folded
-          // inside its group AND exposed after the answer. Mirrors the
-          // commandRows.containsKey / userRows identity checks. Live echoes
-          // still build exposed running-detail rows: no durable tool/call
-          // exists yet while the turn is live, so the map has no twin to hit.
-          if (seq < 0 && callId.isNotEmpty && toolRows.containsKey(callId)) break;
-          final row = WorkItem(
-            key: nk(),
-            kind: 'tool',
-            toolName: map?['name']?.toString() ?? 'tool',
-            // 只有 tool 行携带 callId（界面不读、不参与布局）：留给折叠域把
-            // 工具行与后续结果/卡片配对。
-            callId: callId.isEmpty ? null : callId,
-            argsText: _prettyJson(map?['arguments']),
-            seq: seq,
-            turn: (map?['turn'] as num?)?.toInt() ?? (seq < 0 && current != null ? current.turn : null),
-            toolPath: _mutationPath(map?['name']?.toString() ?? '', map?['arguments']),
-          );
-          toolRows[callId] = row;
-          if (seq >= 0 && callId.isNotEmpty) durableToolCallIds.add(callId);
-          if (current != null) {
-            current.toolRows.add(row);
-            // 问题 4：组内最新一条是工具行——ask 工具以本次调用结尾即「提问
-            // 阻塞」，回合在卡片待答期间不会有 turn/end。
-            current.trailerIsTool = true;
-          } else {
-            looseTools.add(row);
-          }
-          break;
-        }
-        case 'tool/result': {
-          final msg = map?['message'];
-          // the pairing id lives at data.callId on some hosts, but the real
-          // dsh shape carries it inside the result message:
-          // message.source.callId == message.toolCallId == the call's callId
-          String? callId = map?['callId']?.toString();
-          if (callId == null || callId.isEmpty) {
-            callId = msg is Map ? (msg['source'] is Map ? msg['source']['callId']?.toString() : null) : null;
-          }
-          if (callId == null || callId.isEmpty) {
-            callId = msg is Map ? msg['toolCallId']?.toString() : null;
-          }
-          final row = (callId != null && callId.isNotEmpty) ? toolRows[callId] : null;
-          final mt = _messageText(msg);
-          final resultText = mt.isNotEmpty ? mt : _prettyJson(msg);
-          final failed = map?['error'] != null || (msg is Map && msg['isError'] == true);
-          if (row != null) {
-            row.toolOk = !failed;
-            row.resultText = resultText;
-            // 结果落到本回合已有的工具行 = 组内最新一条仍是工具行。只认
-            // current 自己的行：上一回合（已闭合）的结果不得翻转本回合标记。
-            if (current != null && current.toolRows.contains(row)) {
-              current.trailerIsTool = true;
-            }
-          } else if (current != null) {
-            // orphan result inside an active turn (its call fell outside the
-            // paging window) — fold it like a call so the detail stays coherent
-            current.toolRows.add(WorkItem(
-              key: nk(),
-              kind: 'tool',
-              toolName: '(result)',
-              callId: (callId != null && callId.isNotEmpty) ? callId : null,
-              resultText: resultText,
-              toolOk: !failed,
-              seq: seq,
-              turn: (map?['turn'] as num?)?.toInt(),
-            ));
-            current.trailerIsTool = true;
-          } else {
-            looseTools.add(WorkItem(
-              key: nk(),
-              kind: 'tool',
-              toolName: '(result)',
-              callId: (callId != null && callId.isNotEmpty) ? callId : null,
-              resultText: resultText,
-              toolOk: !failed,
-              seq: seq,
-            ));
-          }
-          break;
-        }
-        case 'workspace/changes': {
-          // per-turn mutation announcement: just the seq (line counts come
-          // from the host's summary service, fetched lazily by the card)
-          if (current != null) current.changesSeq = seq;
-          // newest this pass, recorded regardless of a durable group: the
-          // synthetic live-turn group hangs it too (V1 P10) so its header
-          // keeps the +X -Y summary while its turn/start stays out of window
-          liveChangesSeq = seq;
-          break;
-        }
-        case 'turn/end': {
-          final reason = map?['reason'];
-          final kind = reason is Map ? (reason['kind']?.toString() ?? reason.toString()) : reason?.toString();
-          lastTurnEnd.value = kind;
-          final g = current;
-          current = null; // a duplicate turn/end lands with current==null: no-op
-          if (g != null) {
-            closeGroup(g, reason: kind, endTime: evTime);
-          }
-          // the durable end retires the live-turn marker (journal turn/end
-          // carries data.turn) — a stale marker must never resurrect a
-          // finished turn behind _refold's closedGroups guard
-          final endTurn = (map?['turn'] as num?)?.toInt();
-          final sid = subscribedId.value ?? '';
-          if (endTurn != null && _liveTurn[sid] == endTurn) _liveTurn.remove(sid);
-          // 需求3:回合定稿即退役该 turn 的 live 思维链归档——journal 里该回合
-          // 的 reasoning 要么已折叠(reasoningRows 非空,归档段本就被防重复跳过)
-          // 要么缺失(live 段随回合结束一并丢弃,见 _archiveLiveReasoningInto)。
-          if (endTurn != null) _liveReasoningByTurn.remove('$sid:t$endTurn');
-          break;
-        }
-        case 'agent/error': {
-          final row = WorkItem(key: nk(), kind: 'tool', toolName: '错误', toolOk: false, resultText: map?['error']?.toString() ?? '模型调用出错', seq: seq);
-          if (current != null) {
-            current.notes.add(row..text = row.resultText ?? '');
-            // 错误行按正文 note 渲染（不是工具行）→ 不构成工具结尾
-            current.trailerIsTool = false;
-          } else {
-            // text is filled: loose rows join a group whose notes render
-            // item.text (flat _ToolRow rendering reads resultText, unaffected)
-            looseNotes.add(row..text = row.resultText ?? '');
-          }
-          break;
-        }
         case 'session/title':
           final sid = subscribedId.value;
           if (sid != null && map?['title'] != null) {
@@ -2858,53 +3931,54 @@ class WorkStore {
             sessions.value = [...sessions.value];
           }
           break;
-        case 'assistant/attempt': {
-          // 需求3:形状同 assistant/message(有 data.message.content 就走同一
-          // helper)——reasoning/text 双路折叠,纯思考 attempt 不再整条被吞
-          // (旧实现该事件落 default 全部丢弃)。interrupted/usage 字段缺失时
-          // 宽容读取(形状未实测,缺省即默认)。
-          final msg = map?['message'] as Map<String, dynamic>?;
-          final text = _messageText(msg);
-          // 与 assistant/message 同口径：attempt 也带 step / content 块，
-          // 纯文本 attempt 与正式消息一样属于回答内容。
-          final step = (map?['step'] as num?)?.toInt();
-          final hasToolCall = _hasToolCallBlock(msg);
-          final blocks = _reasoningBlocks(msg);
-          if (blocks.isNotEmpty) {
-            final rrow = WorkItem(
-              key: nk(),
-              kind: 'reasoning',
-              text: blocks.join('\n'),
-              seq: seq,
-              turn: (map?['turn'] as num?)?.toInt(),
-            );
-            if (current != null) {
-              current.reasoningRows.add(rrow);
-            } else {
-              looseReasoning.add(rrow);
+        case 'assistant/attempt':
+          {
+            // 需求3:形状同 assistant/message(有 data.message.content 就走同一
+            // helper)——reasoning/text 双路折叠,纯思考 attempt 不再整条被吞
+            // (旧实现该事件落 default 全部丢弃)。interrupted/usage 字段缺失时
+            // 宽容读取(形状未实测,缺省即默认)。
+            final msg = map?['message'] as Map<String, dynamic>?;
+            final text = _messageText(msg);
+            // 与 assistant/message 同口径：attempt 也带 step / content 块，
+            // 纯文本 attempt 与正式消息一样属于回答内容。
+            final step = (map?['step'] as num?)?.toInt();
+            final hasToolCall = _hasToolCallBlock(msg);
+            final blocks = _reasoningBlocks(msg);
+            if (blocks.isNotEmpty) {
+              final rrow = WorkItem(
+                key: nk(),
+                kind: 'reasoning',
+                text: blocks.join('\n'),
+                seq: seq,
+                turn: (map?['turn'] as num?)?.toInt(),
+              );
+              if (current != null) {
+                current.reasoningRows.add(rrow);
+              } else {
+                looseReasoning.add(rrow);
+              }
             }
-          }
-          if (text.isNotEmpty) {
-            final row = WorkItem(
-              key: nk(),
-              kind: 'assistant',
-              text: text,
-              seq: seq,
-              interrupted: map?['interrupted'] == true,
-              usage: _usageText(map?['usage']),
-              step: step,
-              hasToolCall: hasToolCall,
-              turn: (map?['turn'] as num?)?.toInt(),
-            );
-            if (current != null) {
-              current.notes.add(row);
-              current.trailerIsTool = false;
-            } else {
-              looseNotes.add(row);
+            if (text.isNotEmpty) {
+              final row = WorkItem(
+                key: nk(),
+                kind: 'assistant',
+                text: text,
+                seq: seq,
+                interrupted: map?['interrupted'] == true,
+                usage: _usageText(map?['usage']),
+                step: step,
+                hasToolCall: hasToolCall,
+                turn: (map?['turn'] as num?)?.toInt(),
+              );
+              if (current != null) {
+                current.notes.add(row);
+                current.trailerIsTool = false;
+              } else {
+                looseNotes.add(row);
+              }
             }
+            break;
           }
-          break;
-        }
         default:
           break; // compaction, sandbox, job/* … stay invisible for now
       }
@@ -2949,12 +4023,20 @@ class WorkStore {
         ..addAll(looseTools);
       _deriveFileEdits(g);
       _countCategories(g);
-      rows.add(WorkItem(key: 'turnwrap-${g.key}', kind: 'turnGroup', group: g, seq: g.startSeq));
+      rows.add(
+        WorkItem(
+          key: 'turnwrap-${g.key}',
+          kind: 'turnGroup',
+          group: g,
+          seq: g.startSeq,
+        ),
+      );
       // 问题 4 主症状修复点：open 回合（提问待答）也把正文提升到组外——
       // 提升行按 items 顺序排在折叠头之后，界面沿用 _AssistantBubble。
       _exposePlan(g);
       if (g.answer.isNotEmpty) rows.addAll(g.answer);
-    } else if (liveTurn != null && !closedGroups.any((cg) => cg.turn == liveTurn)) {
+    } else if (liveTurn != null &&
+        !closedGroups.any((cg) => cg.turn == liveTurn)) {
       rows
         ..addAll(looseReasoning.where((r) => !belongsToSynth(r)))
         ..addAll(looseNotes.where((r) => !belongsToSynth(r)))
@@ -2975,34 +4057,171 @@ class WorkStore {
         ..changesSeq = liveChangesSeq;
       _deriveFileEdits(synth);
       _countCategories(synth);
-      rows.add(WorkItem(key: 'turnwrap-${synth.key}', kind: 'turnGroup', group: synth, seq: synth.startSeq));
+      rows.add(
+        WorkItem(
+          key: 'turnwrap-${synth.key}',
+          kind: 'turnGroup',
+          group: synth,
+          seq: synth.startSeq,
+        ),
+      );
       // 同为提问待答的承载形态（turn/start 落在分页窗口外）：合成组也要
       // 全量提升正文，否则长回合的方案同样被折叠头吞掉。
       _exposePlan(synth);
       if (synth.answer.isNotEmpty) rows.addAll(synth.answer);
     } else {
+      // No durable group and no live turn: a tool echo can still beat the
+      // stream start (tools/pre-execute has no turn on the wire). Attach those
+      // live rows to the newest local process group so the FIRST tool call is
+      // folded too; durable orphan rows from older turns stay flat.
+      final liveProcess = _pendingProcessGroups.values.isEmpty
+          ? null
+          : _pendingProcessGroups.values.last;
+      final liveTools = <WorkItem>[];
+      final flatTools = <WorkItem>[];
+      for (final row in looseTools) {
+        if (liveProcess != null && (row.seq ?? -1) < 0) {
+          liveTools.add(row);
+        } else {
+          flatTools.add(row);
+        }
+      }
+      if (liveProcess != null && liveTools.isNotEmpty) {
+        liveProcess.toolRows.addAll(liveTools);
+        liveProcess.placeholder = false;
+        _countCategories(liveProcess);
+      }
       rows
         ..addAll(looseReasoning)
         ..addAll(looseNotes)
-        ..addAll(looseTools);
+        ..addAll(flatTools);
     }
 
-    // still-unconfirmed optimistic rows stay at the bottom (queue semantics);
-    // rows sent to a DIFFERENT session never leak into this one
+    // Still-unconfirmed optimistic rows. Legacy ungrouped rows keep queue
+    // semantics at the bottom (newest = list tail = visual bottom of the
+    // reverse ListView). Rows carrying a clientGroupId are a split send (bare
+    // /command + trailing body, skill prompt): their order is fixed by
+    // (clientOrdinal, local send order), never by ack arrival, and the block
+    // is anchored next to the durable rows of the SAME local send — a
+    // command's ack/journal can land after the body it precedes, and blindly
+    // appending put the command BELOW its own body.
     final currentSid = subscribedId.value;
+    final pendingGroups = <String, List<WorkItem>>{};
+    final ungroupedPending = <WorkItem>[];
     for (final row in _pendingRows.values) {
-      if (row.sessionKey != null && currentSid != null && row.sessionKey != currentSid) continue;
-      // a command row settled by its ack (delivered, carrying a commandId)
-      // must not duplicate the journal row the same command produced on a
-      // snapshot rebuild — the journal row folds into rows first, so the
-      // ack-settled pending twin is skipped here
-      if (row.kind == 'command' &&
-          row.commandId != null &&
-          row.commandId!.isNotEmpty &&
-          rows.any((r) => r != row && r.kind == 'command' && r.commandId == row.commandId)) {
+      if (row.sessionKey != null &&
+          currentSid != null &&
+          row.sessionKey != currentSid) {
         continue;
       }
-      rows.add(row);
+      if (row.kind == 'command') {
+        // command/run already placed this row in the durable timeline (same
+        // object, same key) — folding it again at the tail would duplicate it.
+        // The marker only holds while the durable row is really present this
+        // pass: a re-subscribe can rebuild from a paging window that clipped
+        // the run event, and the command must then fall back to the tail
+        // instead of vanishing.
+        final rid = row.requestId;
+        if (rid != null && _clientCommandFolded.contains(rid)) {
+          final present = rows.any(
+            (r) =>
+                r.kind == 'command' &&
+                (r.requestId == rid ||
+                    (row.commandId != null && r.commandId == row.commandId)),
+          );
+          if (present) continue;
+          _clientCommandFolded.remove(rid);
+        }
+        // a command row settled by its ack carrying a commandId must not
+        // duplicate the journal row the same command produced on a snapshot
+        // rebuild — the journal row folds into rows first
+        if (row.commandId != null &&
+            row.commandId!.isNotEmpty &&
+            rows.any(
+              (r) =>
+                  r != row &&
+                  r.kind == 'command' &&
+                  r.commandId == row.commandId,
+            )) {
+          continue;
+        }
+      }
+      final gid = row.clientGroupId;
+      if (gid != null && gid.isNotEmpty) {
+        pendingGroups.putIfAbsent(gid, () => []).add(row);
+      } else {
+        ungroupedPending.add(row);
+      }
+    }
+    if (pendingGroups.isEmpty) {
+      rows.addAll(ungroupedPending);
+    } else {
+      // Local send order comes from the requestId bookkeeping, NOT from the
+      // pending map / ack order. Null = a row we did not send (history / other
+      // device); it sorts as "oldest" and never forces an insertion point.
+      int? sendOrderOf(WorkItem r) =>
+          r.requestId != null ? _clientSends[r.requestId]?.seq : null;
+      final insertIndex = <WorkItem, int>{};
+      var pendingIdx = 0;
+      for (final r in _pendingRows.values) {
+        insertIndex[r] = pendingIdx++;
+      }
+      final orderedGroups = <MapEntry<String, List<WorkItem>>>[];
+      for (final entry in pendingGroups.entries) {
+        entry.value.sort((a, b) {
+          final oa = a.clientOrdinal;
+          final ob = b.clientOrdinal;
+          if (oa != ob) {
+            if (oa == null) return 1;
+            if (ob == null) return -1;
+            return oa.compareTo(ob);
+          }
+          final sa = sendOrderOf(a) ?? (1 << 30);
+          final sb = sendOrderOf(b) ?? (1 << 30);
+          if (sa != sb) return sa.compareTo(sb);
+          // Dart's sort is not stable; keep the insertion order as a final
+          // tie-break so identical input always folds byte-identically.
+          return (insertIndex[a] ?? 0).compareTo(insertIndex[b] ?? 0);
+        });
+        orderedGroups.add(entry);
+      }
+      int groupEarliest(List<WorkItem> g) {
+        var m = 1 << 30;
+        for (final r in g) {
+          final o = sendOrderOf(r);
+          if (o != null && o < m) m = o;
+        }
+        return m;
+      }
+
+      orderedGroups.sort((a, b) {
+        final ea = groupEarliest(a.value);
+        final eb = groupEarliest(b.value);
+        if (ea != eb) return ea.compareTo(eb);
+        return a.key.compareTo(b.key); // deterministic tie-break
+      });
+      // Insert each block right before the first durable row produced by a
+      // LATER local send. Durable order itself is never touched.
+      final merged = <WorkItem>[];
+      var gi = 0;
+      for (final durable in rows) {
+        final order = sendOrderOf(durable);
+        while (gi < orderedGroups.length && order != null) {
+          if (groupEarliest(orderedGroups[gi].value) < order) {
+            merged.addAll(orderedGroups[gi++].value);
+          } else {
+            break;
+          }
+        }
+        merged.add(durable);
+      }
+      while (gi < orderedGroups.length) {
+        merged.addAll(orderedGroups[gi++].value);
+      }
+      merged.addAll(ungroupedPending);
+      rows
+        ..clear()
+        ..addAll(merged);
     }
     // Echoes whose durable twin folded THIS pass would only re-evaluate on
     // every future refold (identity map hit → no-op) — pure fold cost that
@@ -3020,11 +4239,75 @@ class WorkStore {
         }
         if (type == 'tool/call') {
           final d = e['data'];
-          final callId = d is Map<String, dynamic> ? (d['callId']?.toString() ?? '') : '';
+          final callId = d is Map<String, dynamic>
+              ? (d['callId']?.toString() ?? '')
+              : '';
           return callId.isNotEmpty && durableToolCallIds.contains(callId);
         }
         return false;
       });
+    }
+    // Attach live first-step reasoning to the group that actually rendered.
+    // Do this before appending placeholders: once a durable/synthetic group
+    // exists, its own wrapper is the one and only process container.
+    final handledProcess = <String>{};
+    final renderedTurns = <int>{};
+    for (final row in rows) {
+      if (row.kind != 'turnGroup' || row.group == null) continue;
+      final group = row.group!;
+      final turn = group.turn;
+      if (turn != null) renderedTurns.add(turn);
+      final owner = _processOwnerForGroup(group);
+      if (owner != null) {
+        handledProcess.add(owner);
+        _attachLiveReasoningInto(group, owner);
+        final pending = _pendingProcessGroups[owner];
+        if (pending != null) pending.placeholder = false;
+      }
+      if (group.endReason != null) {
+        // Durable turn has finalized; the local placeholder and its live
+        // segment cache have handed off completely.
+        if (owner != null) {
+          _pendingProcessGroups.remove(owner);
+          _liveReasoningSegments.remove(
+            '${subscribedId.value ?? ''}:$owner',
+          );
+          _activeReasoningStep.remove('${subscribedId.value ?? ''}:$owner');
+        }
+        _processRequestByTurn.removeWhere((_, rid) => rid == owner);
+      }
+    }
+    // A process placeholder belongs directly under its user message. It is
+    // visible from the instant the user taps send, so the first reasoning
+    // chunk never gets an unprotected white rendering. Failed sends hide it
+    // (the user bubble owns retry/abandon); no-turn hosts still show it.
+    for (final entry in _pendingProcessGroups.entries) {
+      final rid = entry.key;
+      final group = entry.value;
+      if (handledProcess.contains(rid)) continue;
+      if (group.turn != null && renderedTurns.contains(group.turn)) continue;
+      final pendingRow = _pendingRows[rid];
+      if (pendingRow != null && pendingRow.sendState == 'failed') continue;
+      _attachLiveReasoningInto(group, rid);
+      final wrapper = WorkItem(
+        key: 'turnwrap-${group.key}',
+        kind: 'turnGroup',
+        group: group,
+        seq: -1,
+      );
+      var at = -1;
+      for (var i = rows.length - 1; i >= 0; i--) {
+        final row = rows[i];
+        if (row.kind == 'user' && row.requestId == rid) {
+          at = i;
+          break;
+        }
+      }
+      if (at >= 0) {
+        rows.insert(at + 1, wrapper);
+      } else {
+        rows.add(wrapper);
+      }
     }
     // rows without seq (synthetic) keep their position; the list is already
     // seq-ordered because durable events fold first and echoes last
@@ -3051,16 +4334,81 @@ class WorkStore {
   void _archiveLiveReasoningInto(WorkTurnGroup g) {
     if (g.turn == null) return;
     final sid = subscribedId.value ?? '';
+    // Per-step live segments are richer than the turn-level fallback below;
+    // only use that fallback when no step segment was captured.
+    final owner = _processOwnerForGroup(g);
+    if (owner != null &&
+        (_liveReasoningSegments['$sid:$owner']?.isNotEmpty ?? false)) {
+      return;
+    }
     final live = _liveReasoningByTurn['$sid:t${g.turn}'];
     if (live == null || live.isEmpty) return;
     if (g.reasoningRows.isNotEmpty) return; // durable 已覆盖 → 丢弃 live 段,防重复
-    g.reasoningRows.add(WorkItem(
-      key: 'live-reasoning-t${g.turn}',
-      kind: 'reasoning',
-      text: live,
-      seq: -1,
-      turn: g.turn,
-    ));
+    g.reasoningRows.add(
+      WorkItem(
+        key: 'live-reasoning-t${g.turn}',
+        kind: 'reasoning',
+        text: live,
+        seq: -1,
+        turn: g.turn,
+      ),
+    );
+  }
+
+  /// The local send that owns a durable/synthetic turn group: the explicit
+  /// turn map first, then a turn match on a still-pending placeholder.
+  String? _processOwnerForGroup(WorkTurnGroup g) {
+    final sid = subscribedId.value ?? '';
+    final turn = g.turn;
+    if (turn != null) {
+      final mapped = _processRequestByTurn['$sid:t$turn'];
+      if (mapped != null) return mapped;
+      for (final entry in _pendingProcessGroups.entries) {
+        if (entry.value.turn == turn) return entry.key;
+      }
+    }
+    return g.localRequestId;
+  }
+
+  /// Fold the first live reasoning step into the visible group before the
+  /// durable journal catches up. Segments are keyed by requestId + step, so
+  /// later starts no longer overwrite the first one. Once durable reasoning
+  /// has arrived for the group it wins wholesale (the journal is complete and
+  /// mixing both copies would duplicate text).
+  void _attachLiveReasoningInto(WorkTurnGroup g, String? owner) {
+    if (owner == null) return;
+    // Durable journal rows win wholesale. Live rows already attached on this
+    // pass are merged by their stable segment key, so a later step is ADDED
+    // instead of replacing the first one.
+    if (g.reasoningRows.any(
+      (r) => !r.key.startsWith('live-reasoning'),
+    )) {
+      return;
+    }
+    final sid = subscribedId.value ?? '';
+    final segments = _liveReasoningSegments['$sid:$owner'];
+    if (segments == null || segments.isEmpty) return;
+    final ordered = segments.values.toList()
+      ..sort((a, b) {
+        final sa = a.step ?? 0;
+        final sb = b.step ?? 0;
+        return sa.compareTo(sb);
+      });
+    for (final row in ordered) {
+      if (row.text.trim().isEmpty) continue;
+      if (g.reasoningRows.any((existing) => existing.key == row.key)) continue;
+      g.reasoningRows.add(
+        WorkItem(
+          key: row.key,
+          kind: 'reasoning',
+          text: row.text,
+          seq: -1,
+          step: row.step,
+          turn: g.turn ?? row.turn,
+        ),
+      );
+    }
+    if (g.reasoningRows.isNotEmpty) g.placeholder = false;
   }
 
   /// 需求3:归档 map 的测试观测口(私有字段无法被 test 直接引用)。
@@ -3072,16 +4420,45 @@ class WorkStore {
   /// prefixes.
   static String _toolCategory(String name) {
     final n = name.toLowerCase();
-    if (n == 'read' || n.startsWith('read_') || n.contains('_inspect')) return '读取';
-    if (n.contains('grep') || n.contains('glob') || n.contains('search')) return '搜索';
+    if (n == 'read' || n.startsWith('read_') || n.contains('_inspect')) {
+      return '读取';
+    }
+    if (n.contains('grep') || n.contains('glob') || n.contains('search')) {
+      return '搜索';
+    }
     if (n == 'write') return '写入';
-    if (n == 'edit' || n == 'apply_patch' || n.contains('str_replace') || n.contains('notebook')) return '编辑';
-    if (n.contains('bash') || n.contains('pwsh') || n.contains('exec') || n.contains('terminal') || n.contains('command') || n.contains('shell') || n.contains('script')) return '命令';
-    if (n.contains('web_search') || n.contains('webfetch') || n.contains('web_fetch')) return '网络';
+    if (n == 'edit' ||
+        n == 'apply_patch' ||
+        n.contains('str_replace') ||
+        n.contains('notebook')) {
+      return '编辑';
+    }
+    if (n.contains('bash') ||
+        n.contains('pwsh') ||
+        n.contains('exec') ||
+        n.contains('terminal') ||
+        n.contains('command') ||
+        n.contains('shell') ||
+        n.contains('script')) {
+      return '命令';
+    }
+    if (n.contains('web_search') ||
+        n.contains('webfetch') ||
+        n.contains('web_fetch')) {
+      return '网络';
+    }
     if (n.contains('subagent')) return '子代理';
-    if (n.contains('todo') || n.contains('goal') || n.contains('plan')) return '计划';
-    if (n.contains('ask') || n.contains('question') || n.contains('input')) return '提问';
-    if (n.contains('image') || n.contains('screenshot') || n.contains('camera')) return '图像';
+    if (n.contains('todo') || n.contains('goal') || n.contains('plan')) {
+      return '计划';
+    }
+    if (n.contains('ask') || n.contains('question') || n.contains('input')) {
+      return '提问';
+    }
+    if (n.contains('image') ||
+        n.contains('screenshot') ||
+        n.contains('camera')) {
+      return '图像';
+    }
     return '工具';
   }
 
@@ -3089,7 +4466,13 @@ class WorkStore {
   /// arguments JSON. Only these fill the "edited N files" card.
   static String? _mutationPath(String? name, dynamic arguments) {
     final n = (name ?? '').toLowerCase();
-    final isMutation = n == 'write' || n == 'edit' || n == 'apply_patch' || n.contains('str_replace') || n == 'multiedit' || n == 'multi_edit';
+    final isMutation =
+        n == 'write' ||
+        n == 'edit' ||
+        n == 'apply_patch' ||
+        n.contains('str_replace') ||
+        n == 'multiedit' ||
+        n == 'multi_edit';
     if (!isMutation) return null;
     if (arguments is Map) {
       for (final k in ['file_path', 'path', 'notebook_path']) {
@@ -3112,7 +4495,13 @@ class WorkStore {
         // the same way (one row per file, net change)
         continue;
       }
-      final display = p.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty).lastOrNull ?? p;
+      final display =
+          p
+              .replaceAll('\\', '/')
+              .split('/')
+              .where((s) => s.isNotEmpty)
+              .lastOrNull ??
+          p;
       byPath[p] = WorkFileEdit(path: p, display: display);
     }
     g.fileEdits
@@ -3140,26 +4529,34 @@ class WorkStore {
   /// 直接形态：组内最新一条是工具行，且最后一个工具正是提问工具——ask 是
   /// 阻塞工具，用户回答前 step/turn 都不会结束，turn/end 不会到。
   bool _isAskTrailer(WorkTurnGroup g) =>
-      g.trailerIsTool && g.toolRows.isNotEmpty && _askTools.contains(g.toolRows.last.toolName);
+      g.trailerIsTool &&
+      g.toolRows.isNotEmpty &&
+      _askTools.contains(g.toolRows.last.toolName);
 
   /// 卡片形态：待答提问卡的 callId 能配到本回合的工具行。卡片可能先于
   /// tool/call echo 到达、echo 也可能一直没来，任一侧缺 callId 时退化为
   /// 宽松判定（组尾是工具行 + 存在待答提问卡）；两侧都有 callId 却不匹配
   /// = 卡片属于别的回合（timed 模式的旧卡），不得提升本回合。
   bool _hasPendingQuestion(WorkTurnGroup g) {
-    final pending = pendingRequests.value.where((c) => c.kind == 'question').toList();
+    final pending = pendingRequests.value
+        .where((c) => c.kind == 'question')
+        .toList();
     if (pending.isEmpty) return false;
     final callIds = <String>{
       for (final t in g.toolRows)
         if (t.callId != null && t.callId!.isNotEmpty) t.callId!,
     };
-    final cardCallIds = [for (final c in pending) if (c.callId != null && c.callId!.isNotEmpty) c.callId!];
+    final cardCallIds = [
+      for (final c in pending)
+        if (c.callId != null && c.callId!.isNotEmpty) c.callId!,
+    ];
     if (callIds.isEmpty || cardCallIds.isEmpty) return g.trailerIsTool;
     return cardCallIds.any((id) => callIds.contains(id));
   }
 
   /// 问题 4：本回合停在「等用户」上——提问工具结尾，或待答提问卡属于本组。
-  bool _pausedOnUser(WorkTurnGroup g) => _isAskTrailer(g) || _hasPendingQuestion(g);
+  bool _pausedOnUser(WorkTurnGroup g) =>
+      _isAskTrailer(g) || _hasPendingQuestion(g);
 
   /// 问题 4（窄修，非桌面 foldedReplies='all' 完全对齐）：只有提问阻塞/待答
   /// 的回合才把 assistant 正文行全量提升到组外——回答性文本不折叠，只折
@@ -3233,14 +4630,21 @@ class WorkStore {
   /// seq. Returns the cached copy immediately when present. Cache key includes
   /// the session: seq is per-session, a bare-seq key served one session's
   /// summary inside another (lane-06 issue-1).
-  Map<String, dynamic>? changesSummary(String sessionId, int changesSeq) => _changesCache['$sessionId:$changesSeq'];
+  Map<String, dynamic>? changesSummary(String sessionId, int changesSeq) =>
+      _changesCache['$sessionId:$changesSeq'];
 
   Future<void> ensureChangesSummary(String sessionId, int changesSeq) async {
     final key = '$sessionId:$changesSeq';
-    if (_changesCache.containsKey(key) || _changesInflight.contains(key)) return;
+    if (_changesCache.containsKey(key) || _changesInflight.contains(key)) {
+      return;
+    }
     _changesInflight.add(key);
     try {
-      final res = await _request({'type': 'changes_summary', 'sessionId': sessionId, 'seq': changesSeq}, timeout: const Duration(seconds: 8));
+      final res = await _request({
+        'type': 'changes_summary',
+        'sessionId': sessionId,
+        'seq': changesSeq,
+      }, timeout: const Duration(seconds: 8));
       // no statusFrame: _ingestAck's default branch resolves the bare data
       // map (null on failure/timeout) — the {ok, reason, ...data} envelope
       // shape never exists here, so the old res['ok']/res['data'] checks
@@ -3266,7 +4670,9 @@ class WorkStore {
     // always carry source.rpcId (the host mints it), so this rarely fires.
     final parts = _messageParts(msg);
     final text = parts.$1.join('\n');
-    if (text.isNotEmpty || parts.$2.isNotEmpty) return 'hash:${text.hashCode}:${parts.$2.length}';
+    if (text.isNotEmpty || parts.$2.isNotEmpty) {
+      return 'hash:${text.hashCode}:${parts.$2.length}';
+    }
     return null;
   }
 
@@ -3281,9 +4687,13 @@ class WorkStore {
     if (content is List) {
       return content
           .whereType<Map>()
-          .map((c) => c['type'] == 'text'
-              ? (c['text']?.toString() ?? '')
-              : (c['type'] == 'image' ? '[图片]' : (c['type'] == 'file' ? '[文件]' : '')))
+          .map(
+            (c) => c['type'] == 'text'
+                ? (c['text']?.toString() ?? '')
+                : (c['type'] == 'image'
+                      ? '[图片]'
+                      : (c['type'] == 'file' ? '[文件]' : '')),
+          )
           .where((s) => s.isNotEmpty)
           .join('\n');
     }
@@ -3301,7 +4711,9 @@ class WorkStore {
     if (content is! List) return false;
     for (final b in content) {
       if (b is! Map) continue;
-      final kind = b['type']?.toString().toLowerCase().replaceAll(RegExp(r'[-_]'), '') ?? '';
+      final kind =
+          b['type']?.toString().toLowerCase().replaceAll(RegExp(r'[-_]'), '') ??
+          '';
       if (kind == 'toolcall' || kind == 'tooluse') return true;
     }
     return false;
@@ -3332,7 +4744,9 @@ class WorkStore {
   ///
   /// Every ref field is kept (it is the key the asset cache and
   /// `attachment_read` need); only the pixels stay out of this path.
-  (List<String>, List<WorkImage>, List<WorkFileAttachment>) _messageParts(dynamic msg) {
+  (List<String>, List<WorkImage>, List<WorkFileAttachment>) _messageParts(
+    dynamic msg,
+  ) {
     if (msg is! Map) return ([msg?.toString() ?? ''], const [], const []);
     final content = msg['content'];
     if (content is List) {
@@ -3349,23 +4763,27 @@ class WorkStore {
           final att = b['attachment'];
           final m = att is Map ? att : const {};
           final name = m['name']?.toString();
-          images.add(WorkImage(
-            name: name != null && name.isNotEmpty ? name : '图片',
-            attachmentId: m['attachmentId']?.toString(),
-            mediaType: m['mediaType']?.toString(),
-            size: (m['bytes'] as num?)?.toInt(),
-            width: (m['width'] as num?)?.toInt(),
-            height: (m['height'] as num?)?.toInt(),
-          ));
+          images.add(
+            WorkImage(
+              name: name != null && name.isNotEmpty ? name : '图片',
+              attachmentId: m['attachmentId']?.toString(),
+              mediaType: m['mediaType']?.toString(),
+              size: (m['bytes'] as num?)?.toInt(),
+              width: (m['width'] as num?)?.toInt(),
+              height: (m['height'] as num?)?.toInt(),
+            ),
+          );
         } else if (type == 'file') {
           final att = b['attachment'];
           final m = att is Map ? att : const {};
           final name = m['name']?.toString();
-          files.add(WorkFileAttachment(
-            name: name != null && name.isNotEmpty ? name : '文件',
-            attachmentId: m['attachmentId']?.toString(),
-            size: (m['bytes'] as num?)?.toInt() ?? 0,
-          ));
+          files.add(
+            WorkFileAttachment(
+              name: name != null && name.isNotEmpty ? name : '文件',
+              attachmentId: m['attachmentId']?.toString(),
+              size: (m['bytes'] as num?)?.toInt() ?? 0,
+            ),
+          );
         }
       }
       return (texts, images, files);
@@ -3378,6 +4796,27 @@ class WorkStore {
     if (msg is Map) {
       final src = msg['source'];
       if (src is Map && src['rpcId'] != null) return src['rpcId'].toString();
+    }
+    return null;
+  }
+
+  /// Non-empty string or null — keeps pairing keys consistent (an empty
+  /// commandId/requestId must never look like a valid identity).
+  static String? _nonEmptyId(dynamic v) {
+    final s = v?.toString() ?? '';
+    return s.isEmpty ? null : s;
+  }
+
+  /// requestId a durable event can carry to pair with the optimistic row of
+  /// the same send. Read from the event's flat fields or its `source` block
+  /// (shape varies across hosts).
+  static String? _eventRequestId(Map<String, dynamic>? map) {
+    if (map == null) return null;
+    final flat = _nonEmptyId(map['requestId']) ?? _nonEmptyId(map['rpcId']);
+    if (flat != null) return flat;
+    final src = map['source'];
+    if (src is Map) {
+      return _nonEmptyId(src['requestId']) ?? _nonEmptyId(src['rpcId']);
     }
     return null;
   }
@@ -3418,10 +4857,18 @@ class WorkStore {
           name: row.images[i].name,
           bytes: bytes,
           attachmentId: id,
-          mediaType: durableImages[i]['mediaType']?.toString() ?? row.images[i].mediaType,
-          size: (durableImages[i]['bytes'] as num?)?.toInt() ?? row.images[i].size,
-          width: (durableImages[i]['width'] as num?)?.toInt() ?? row.images[i].width,
-          height: (durableImages[i]['height'] as num?)?.toInt() ?? row.images[i].height,
+          mediaType:
+              durableImages[i]['mediaType']?.toString() ??
+              row.images[i].mediaType,
+          size:
+              (durableImages[i]['bytes'] as num?)?.toInt() ??
+              row.images[i].size,
+          width:
+              (durableImages[i]['width'] as num?)?.toInt() ??
+              row.images[i].width,
+          height:
+              (durableImages[i]['height'] as num?)?.toInt() ??
+              row.images[i].height,
         );
         if (id != null && id.isNotEmpty && bytes != null && bytes.isNotEmpty) {
           assets.add((id, bytes));
@@ -3430,13 +4877,18 @@ class WorkStore {
     }
     // Files never carry bytes on the phone (they go straight to the host), so
     // only the durable ref is bound here.
-    if (durableFiles.isNotEmpty && (row.files.isEmpty || row.files.length == durableFiles.length)) {
+    if (durableFiles.isNotEmpty &&
+        (row.files.isEmpty || row.files.length == durableFiles.length)) {
       row.files = [
         for (var i = 0; i < durableFiles.length; i++)
           WorkFileAttachment(
-            name: durableFiles[i]['name']?.toString() ?? (i < row.files.length ? row.files[i].name : '文件'),
+            name:
+                durableFiles[i]['name']?.toString() ??
+                (i < row.files.length ? row.files[i].name : '文件'),
             attachmentId: durableFiles[i]['attachmentId']?.toString(),
-            size: (durableFiles[i]['bytes'] as num?)?.toInt() ?? (i < row.files.length ? row.files[i].size : 0),
+            size:
+                (durableFiles[i]['bytes'] as num?)?.toInt() ??
+                (i < row.files.length ? row.files[i].size : 0),
           ),
       ];
     }
@@ -3490,13 +4942,19 @@ class WorkStore {
     }
   }
 
-  Future<Uint8List?> _fetchImageBytes(String sid, String id, Map<String, dynamic> ref, WorkCache? cache) async {
+  Future<Uint8List?> _fetchImageBytes(
+    String sid,
+    String id,
+    Map<String, dynamic> ref,
+    WorkCache? cache,
+  ) async {
     if (!(_socket?.isConnected ?? false)) return null;
     try {
-      final data = await _request(
-        {'type': 'attachment_read', 'sessionId': sid, 'attachment': ref},
-        timeout: const Duration(seconds: 30),
-      );
+      final data = await _request({
+        'type': 'attachment_read',
+        'sessionId': sid,
+        'attachment': ref,
+      }, timeout: const Duration(seconds: 30));
       final b64 = data?['dataBase64']?.toString();
       if (b64 == null || b64.isEmpty) return null;
       final bytes = base64Decode(b64);
@@ -3530,7 +4988,9 @@ class WorkStore {
   void _mdImageRemember(String key, Uint8List bytes) {
     _mdImageBytes[key] = bytes;
     // FIFO 上限(不是严格 LRU):文档里同时可见的图片数量远小于 24,够用即可。
-    if (_mdImageBytes.length > 24) _mdImageBytes.remove(_mdImageBytes.keys.first);
+    if (_mdImageBytes.length > 24) {
+      _mdImageBytes.remove(_mdImageBytes.keys.first);
+    }
   }
 
   /// 清掉一次失败/缓存,供占位卡片的"重试"按钮重新回源。
@@ -3566,7 +5026,11 @@ class WorkStore {
     }
   }
 
-  Future<Uint8List?> _fetchMarkdownImageBytes(String sid, String path, String key) async {
+  Future<Uint8List?> _fetchMarkdownImageBytes(
+    String sid,
+    String path,
+    String key,
+  ) async {
     if (!(_socket?.isConnected ?? false)) return null;
     final out = BytesBuilder(copy: false);
     var offset = 0;
@@ -3612,8 +5076,12 @@ class WorkStore {
   String? _usageText(dynamic usage) {
     if (usage is! Map) return null;
     final parts = <String>[];
-    if (usage['inputTokens'] != null) parts.add('入 ${(usage['inputTokens'] as num).toInt()}');
-    if (usage['outputTokens'] != null) parts.add('出 ${(usage['outputTokens'] as num).toInt()}');
+    if (usage['inputTokens'] != null) {
+      parts.add('入 ${(usage['inputTokens'] as num).toInt()}');
+    }
+    if (usage['outputTokens'] != null) {
+      parts.add('出 ${(usage['outputTokens'] as num).toInt()}');
+    }
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
@@ -3637,30 +5105,94 @@ class WorkStore {
   /// A leading-`/` text is folded as a command row; the host decides whether
   /// it dispatches through CommandRuntime (ack carries the execution result)
   /// or fails as unknown. Images ride as base64 image parts of the prompt.
+  ///
+  /// [slashKind] makes the routing explicit: `'command'` forces the command
+  /// path even without a leading slash, `'skill'` forces the prompt path (a
+  /// skill is `/name` text injected host-side, never commands.execute).
+  /// [clientGroupId]/[clientOrdinal] describe a split send: the composer may
+  /// send a bare command and its trailing body as two frames, and the two
+  /// optimistic rows must stay adjacent in ordinal order regardless of which
+  /// ack/echo lands first.
   Future<String?> send(
     String text, {
     String mode = 'queue',
     String? requestId,
     List<WorkSendAttachment> images = const [],
     List<WorkSendFile> files = const [],
+
     /// true = send as a normal prompt even with a leading "/" (skill picked
     /// from the slash menu; the host must not route it to commands.execute).
     bool asPrompt = false,
+
+    /// 'command' | 'skill' — explicit slash surface for this send.
+    String? slashKind,
+
+    /// Split-send grouping key + position (see the class doc).
+    String? clientGroupId,
+    int? clientOrdinal,
   }) async {
+    _lastCommandPlan = null;
+    _lastCommandPlanReason = null;
     final sid = subscribedId.value;
-    if (sid == null || !(_socket?.isConnected ?? false)) return '未连接接收端';
+    if (sid == null) return '未进入会话';
     final rid = requestId ?? const Uuid().v4();
     final trimmed = text.trim();
-    final isCommand = !asPrompt && trimmed.startsWith('/');
+    final explicitKind = (slashKind == 'command' || slashKind == 'skill')
+        ? slashKind
+        : null;
+    final promptLike = asPrompt || explicitKind == 'skill';
+    final isCommand =
+        !promptLike && (explicitKind == 'command' || trimmed.startsWith('/'));
+    // Every LOCAL command (and explicit skill) gets a stable group even when
+    // the caller does not split the send: the group key is the requestId and
+    // the ordinal 0. Without it a bare /command stays an "ungrouped tail row"
+    // and lands BELOW the durable rows of anything sent after it (the split
+    // body's echo) until its own journal event arrives. Plain prompts keep the
+    // legacy ungrouped queue semantics.
+    final explicitGroup = (clientGroupId != null && clientGroupId.isNotEmpty)
+        ? clientGroupId
+        : null;
+    final groupable = isCommand || explicitKind == 'skill';
+    final effectiveGroupId = explicitGroup ?? (groupable ? rid : null);
+    final effectiveOrdinal = clientOrdinal ?? (groupable ? 0 : null);
+    // remember the local send order BEFORE any await: send() is called
+    // sequentially by the composer and the order is what anchors a still-
+    // pending block against durable rows from later sends. A repeated
+    // requestId (idempotent resend) keeps its original slot.
+    _clientSends.putIfAbsent(
+      rid,
+      () => _ClientSendMeta(
+        sessionKey: sid,
+        seq: ++_localSendSeq,
+        groupId: effectiveGroupId,
+        ordinal: effectiveOrdinal,
+        slashKind: explicitKind ?? (isCommand ? 'command' : null),
+      ),
+    );
+    if (_clientSends.length > _clientSendsCap) {
+      // drop the oldest bookkeeping entry (insertion order) — only affects
+      // anchor precision for very old rows, never correctness of pending rows
+      _clientSends.remove(_clientSends.keys.first);
+    }
     final row = WorkItem(
       key: 'pending-$rid',
       kind: isCommand ? 'command' : 'user',
       text: text,
       sendState: 'sending',
       requestId: rid,
-      asPrompt: asPrompt,
+      asPrompt: promptLike,
+      slashKind: explicitKind ?? (isCommand ? 'command' : null),
+      clientGroupId: effectiveGroupId,
+      clientOrdinal: effectiveOrdinal,
       images: [for (final a in images) WorkImage(name: a.name, bytes: a.bytes)],
-      files: [for (final f in files) WorkFileAttachment(name: f.name, bytes: f.bytes, size: f.bytes.length)],
+      files: [
+        for (final f in files)
+          WorkFileAttachment(
+            name: f.name,
+            bytes: f.bytes,
+            size: f.bytes.length,
+          ),
+      ],
     );
     if (isCommand) {
       final token = trimmed.split(RegExp(r'\s+')).first;
@@ -3669,20 +5201,74 @@ class WorkStore {
     _pendingRows[rid] = row;
     row.sessionKey = sid;
     if (row.images.isNotEmpty) _sentImageBytes[rid] = row.images;
+    // Ordinary prompts and skills get a process group immediately, before the
+    // host assigns a turn. This is the stable folded container the first
+    // reasoning step (and the first tool call) folds into — without it the
+    // first thought streamed unprotected and the first text delta put an
+    // unattributed white bubble on screen. Commands never create one: they are
+    // not model turns.
+    if (!isCommand) {
+      _pendingProcessGroups.putIfAbsent(
+        rid,
+        () => WorkTurnGroup(
+          key: 'pending-process-$rid',
+          startSeq: -1,
+          localRequestId: rid,
+          startTime: DateTime.now().millisecondsSinceEpoch,
+          placeholder: true,
+        ),
+      );
+    }
     // 乐观行必须走 _refold 而不是 _publishItems：命令没有 host live 回显，
     // _publishItems 只拷贝 items 列表、从不折 _pendingRows，命令行会永远
     // 等不到第一次 refold 而消失。_refold 尾段把未确认的乐观行并入 items。
     _refold();
-    final frame = <String, dynamic>{'type': 'work_send', 'sessionId': sid, 'requestId': rid, 'text': text, 'mode': mode};
-    if (asPrompt) frame['asPrompt'] = true;
+    // A socket OBJECT surviving a suspended Wi-Fi link used to be treated as
+    // connected: sink.add succeeded locally and the prompt vanished into the
+    // dead peer (or the caller had already cleared the composer). The row now
+    // exists FIRST, so a failed revive leaves a visible failed bubble with
+    // 重发 — the text is never swallowed.
+    final socket = _socket;
+    if (socket == null) {
+      row.sendState = 'failed';
+      _refold();
+      return '未连接接收端';
+    }
+    if (!socket.isConnected || socket.isLinkStale) {
+      final ok = await socket.revive();
+      if (!ok || !(socket.isConnected)) {
+        row.sendState = 'failed';
+        _refold();
+        return '连接已断开，消息已保留，可重发';
+      }
+    }
+    final frame = <String, dynamic>{
+      'type': 'work_send',
+      'sessionId': sid,
+      'requestId': rid,
+      'text': text,
+      'mode': mode,
+    };
+    if (promptLike) frame['asPrompt'] = true;
+    // Split-send identity rides the frame so hosts that echo it back in
+    // command/run (or a commandPlan) can line the two frames up. Unknown
+    // fields are ignored by older hosts.
+    if (row.clientGroupId != null) frame['clientGroupId'] = row.clientGroupId;
+    if (row.clientOrdinal != null) frame['clientOrdinal'] = row.clientOrdinal;
+    if (row.slashKind != null) frame['slashKind'] = row.slashKind;
     if (images.isNotEmpty) {
       frame['images'] = [
-        for (final a in images) {'mediaType': a.mediaType, 'data': base64Encode(a.bytes), 'name': a.name}
+        for (final a in images)
+          {
+            'mediaType': a.mediaType,
+            'data': base64Encode(a.bytes),
+            'name': a.name,
+          },
       ];
     }
     if (files.isNotEmpty) {
       frame['files'] = [
-        for (final f in files) {'data': base64Encode(f.bytes), 'name': f.name}
+        for (final f in files) {'data': base64Encode(f.bytes), 'name': f.name},
       ];
     }
     // commands execute synchronously on the host (compact can take a while);
@@ -3693,17 +5279,74 @@ class WorkStore {
     final data = await _request(
       frame,
       timeout: isCommand
-          ? const Duration(seconds: 300) // compact on long sessions can outlive the old 95s envelope
-          : (heavy ? const Duration(seconds: 120) : const Duration(seconds: 20)),
-      statusFrame: true, // surface the host's rejection reason (e.g. archived session)
+          ? const Duration(
+              seconds: 300,
+            ) // compact on long sessions can outlive the old 95s envelope
+          : (heavy
+                ? const Duration(seconds: 120)
+                : const Duration(seconds: 20)),
+      statusFrame:
+          true, // surface the host's rejection reason (e.g. archived session)
     );
     if (data == null || data['ok'] != true) {
       final r = _pendingRows[rid];
       if (r != null) r.sendState = 'failed';
-      _publishItems();
-      return data?['reason']?.toString() ?? '发送失败';
+      // A timeout is ambiguous: the host may already have persisted the prompt.
+      // Keep the original frame/requestId so work_hello can replay it safely
+      // after reconnect. Commands are only auto-replayed on idempotent hosts.
+      if (data == null &&
+          (!isCommand ||
+              hostCapabilities.value['commandIdempotency'] == true)) {
+        _uncertainPromptSends[rid] = frame;
+      }
+      // Rebuild instead of merely notifying: the row is still rendered from
+      // _pendingRows, and a failed placeholder must disappear from items.
+      _refold();
+      return data?['reason']?.toString() ?? '发送超时，重连后将自动重试';
     }
     return null;
+  }
+
+  /// Replay only ambiguous prompt sends, never commands unless the current host
+  /// advertises command idempotency. Runs AFTER work_hello re-subscribes so the
+  /// durable snapshot has a chance to settle already-persisted rows first.
+  void _replayUncertainPromptSends() {
+    if (_uncertainPromptSends.isEmpty || !(_socket?.isConnected ?? false)) {
+      return;
+    }
+    final pending = List<Map<String, dynamic>>.of(
+      _uncertainPromptSends.values,
+    );
+    for (final frame in pending) {
+      final rid = frame['requestId']?.toString();
+      if (rid == null) continue;
+      final row = _pendingRows[rid];
+      if (row == null) {
+        _uncertainPromptSends.remove(rid);
+        continue;
+      }
+      row.sendState = 'sending';
+      unawaited(_replayPromptFrame(rid, frame));
+    }
+    _refold();
+  }
+
+  Future<void> _replayPromptFrame(
+    String rid,
+    Map<String, dynamic> frame,
+  ) async {
+    final data = await _request(
+      Map<String, dynamic>.from(frame),
+      timeout: const Duration(seconds: 30),
+      statusFrame: true,
+    );
+    final row = _pendingRows[rid];
+    if (data == null) return; // remain queued for the next work_hello
+    if (row != null) row.sendState = data['ok'] == true ? 'sent' : 'failed';
+    if (data['ok'] == true || data['ok'] == false) {
+      _uncertainPromptSends.remove(rid);
+    }
+    _publishItems();
   }
 
   /// Retry a failed send with the ORIGINAL requestId (the host dedupes by it,
@@ -3726,19 +5369,53 @@ class WorkStore {
       return;
     }
     row.sendState = 'sending';
-    _publishItems();
-    final frame = <String, dynamic>{'type': 'work_send', 'sessionId': sid, 'requestId': rid, 'text': row.text, 'mode': 'queue'};
+    if (row.kind != 'command') {
+      _pendingProcessGroups.putIfAbsent(
+        rid,
+        () => WorkTurnGroup(
+          key: 'pending-process-$rid',
+          startSeq: -1,
+          localRequestId: rid,
+          startTime: DateTime.now().millisecondsSinceEpoch,
+          placeholder: true,
+        ),
+      );
+    }
+    _refold();
+    final frame = <String, dynamic>{
+      'type': 'work_send',
+      'sessionId': sid,
+      'requestId': rid,
+      'text': row.text,
+      'mode': 'queue',
+    };
     if (row.asPrompt) frame['asPrompt'] = true;
-    final retryImages = [for (final img in row.images) if (img.bytes != null) WorkSendAttachment(bytes: img.bytes!, name: img.name)];
+    if (row.clientGroupId != null) frame['clientGroupId'] = row.clientGroupId;
+    if (row.clientOrdinal != null) frame['clientOrdinal'] = row.clientOrdinal;
+    if (row.slashKind != null) frame['slashKind'] = row.slashKind;
+    final retryImages = [
+      for (final img in row.images)
+        if (img.bytes != null)
+          WorkSendAttachment(bytes: img.bytes!, name: img.name),
+    ];
     if (retryImages.isNotEmpty) {
       frame['images'] = [
-        for (final a in retryImages) {'mediaType': a.mediaType, 'data': base64Encode(a.bytes), 'name': a.name}
+        for (final a in retryImages)
+          {
+            'mediaType': a.mediaType,
+            'data': base64Encode(a.bytes),
+            'name': a.name,
+          },
       ];
     }
-    final retryFiles = [for (final f in row.files) if (f.bytes != null) WorkSendFile(bytes: f.bytes!, name: f.name)];
+    final retryFiles = [
+      for (final f in row.files)
+        if (f.bytes != null) WorkSendFile(bytes: f.bytes!, name: f.name),
+    ];
     if (retryFiles.isNotEmpty) {
       frame['files'] = [
-        for (final f in retryFiles) {'data': base64Encode(f.bytes), 'name': f.name}
+        for (final f in retryFiles)
+          {'data': base64Encode(f.bytes), 'name': f.name},
       ];
     }
     // Command retries must share send()'s 300s envelope: /compact on a long
@@ -3749,12 +5426,19 @@ class WorkStore {
       frame,
       timeout: row.kind == 'command'
           ? const Duration(seconds: 300)
-          : (heavy ? const Duration(seconds: 120) : const Duration(seconds: 20)),
+          : (heavy
+                ? const Duration(seconds: 120)
+                : const Duration(seconds: 20)),
       statusFrame: true,
     );
     if (data == null || data['ok'] != true) {
       row.sendState = 'failed';
-      _publishItems();
+      if (data == null &&
+          (row.kind != 'command' ||
+              hostCapabilities.value['commandIdempotency'] == true)) {
+        _uncertainPromptSends[rid] = frame;
+      }
+      _refold();
     }
   }
 
@@ -3766,23 +5450,41 @@ class WorkStore {
     final rid = row.requestId;
     if (rid != null) {
       _pendingRows.remove(rid);
+      _uncertainPromptSends.remove(rid);
       _sentImageBytes.remove(rid);
+      _clientSends.remove(rid);
+      _clientCommandFolded.remove(rid);
+      _discardPendingProcessGroup(rid);
     }
-    items.value = [...items.value]..remove(row);
+    // Rebuild rather than dropping only the user row: its process placeholder
+    // is a separate turnGroup row and must leave the timeline with it.
+    _refold();
   }
 
   Future<String?> cancel() async {
     final sid = subscribedId.value;
     if (sid == null) return '未进入会话';
-    final data = await _request({'type': 'work_cancel', 'sessionId': sid}, timeout: const Duration(seconds: 15));
+    final data = await _request({
+      'type': 'work_cancel',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 15));
     if (data == null) return '停止失败';
     return null;
   }
 
-  Future<String?> selectModel(String provider, String model, String? effort) async {
+  Future<String?> selectModel(
+    String provider,
+    String model,
+    String? effort,
+  ) async {
     final sid = subscribedId.value;
     if (sid == null) return '未进入会话';
-    final frame = {'type': 'work_select_model', 'sessionId': sid, 'provider': provider, 'model': model};
+    final frame = {
+      'type': 'work_select_model',
+      'sessionId': sid,
+      'provider': provider,
+      'model': model,
+    };
     if (effort != null) frame['reasoningEffort'] = effort;
     final data = await _request(frame, timeout: const Duration(seconds: 15));
     if (data == null) return '切换失败';
@@ -3791,7 +5493,8 @@ class WorkStore {
       currentModel.value = {
         'provider': selected['provider']?.toString() ?? provider,
         'model': selected['model']?.toString() ?? model,
-        if (selected['reasoningEffort'] != null) 'reasoningEffort': selected['reasoningEffort'].toString(),
+        if (selected['reasoningEffort'] != null)
+          'reasoningEffort': selected['reasoningEffort'].toString(),
       };
     }
     if (data['catalog'] is Map) _ingestCatalog(data['catalog'] as Map);
@@ -3803,12 +5506,17 @@ class WorkStore {
   /// 带 sessionId 时回填,所以请求携带当前会话 id。
   Future<void>? _catalogInflight;
   Future<void> loadCatalog() {
-    return _catalogInflight ??= _loadCatalogNow().whenComplete(() => _catalogInflight = null);
+    return _catalogInflight ??= _loadCatalogNow().whenComplete(
+      () => _catalogInflight = null,
+    );
   }
 
   Future<void> _loadCatalogNow() async {
     final sid = subscribedId.value;
-    final data = await _request({'type': 'model_catalog_req', if (sid != null) 'sessionId': sid}, timeout: const Duration(seconds: 12));
+    final data = await _request({
+      'type': 'model_catalog_req',
+      if (sid != null) 'sessionId': sid,
+    }, timeout: const Duration(seconds: 12));
     if (data != null) _ingestCatalog(data);
   }
 
@@ -3818,13 +5526,18 @@ class WorkStore {
   /// 升级」);未进入会话同样返回 null。
   Future<WorkPermissionState?>? _permissionInflight;
   Future<WorkPermissionState?> loadPermission() {
-    return _permissionInflight ??= _loadPermissionNow().whenComplete(() => _permissionInflight = null);
+    return _permissionInflight ??= _loadPermissionNow().whenComplete(
+      () => _permissionInflight = null,
+    );
   }
 
   Future<WorkPermissionState?> _loadPermissionNow() async {
     final sid = subscribedId.value;
     if (sid == null) return null;
-    final data = await _request({'type': 'permission_catalog_req', 'sessionId': sid}, timeout: const Duration(seconds: 6));
+    final data = await _request({
+      'type': 'permission_catalog_req',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 6));
     if (data == null || data['ok'] == false) return null;
     final parsed = _parsePermissionSnapshot(data);
     if (parsed != null) permissionState.value = parsed;
@@ -3838,13 +5551,44 @@ class WorkStore {
   Future<WorkSessionStats?>? _statsInflight;
   Future<WorkSessionStats?> loadSessionStats({bool force = false}) {
     if (force) _statsInflight = null;
-    return _statsInflight ??= _loadSessionStatsNow().whenComplete(() => _statsInflight = null);
+    return _statsInflight ??= _loadSessionStatsNow().whenComplete(
+      () => _statsInflight = null,
+    );
+  }
+
+  /// 1.2.3: the subscribed session's Agent preset. The subscribe push normally
+  /// already delivered it; this pull is the fallback for a push lost on a
+  /// half-open link (and for hosts that only implement the request). Old hosts
+  /// never ack the unknown frame — the 6s timeout just leaves the title plain.
+  /// Never blocks the settings sheet.
+  Future<void>? _presetInflight;
+  Future<void> loadSessionPreset() {
+    return _presetInflight ??= _loadSessionPresetNow().whenComplete(
+      () => _presetInflight = null,
+    );
+  }
+
+  Future<void> _loadSessionPresetNow() async {
+    final sid = subscribedId.value;
+    if (sid == null) return;
+    final data = await _request({
+      'type': 'session_preset_req',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 6));
+    if (data == null || data['ok'] == false) return;
+    final preset = data['preset']?.toString() ?? '';
+    if (preset.isEmpty || subscribedId.value != sid) return;
+    _presetHints[sid] = preset;
+    sessionPreset.value = preset;
   }
 
   Future<WorkSessionStats?> _loadSessionStatsNow() async {
     final sid = subscribedId.value;
     if (sid == null) return null;
-    final data = await _request({'type': 'session_stats_req', 'sessionId': sid}, timeout: const Duration(seconds: 6));
+    final data = await _request({
+      'type': 'session_stats_req',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 6));
     if (data == null || data['ok'] == false) return null;
     final parsed = WorkSessionStats.fromJson(data);
     // ack ok but no usable figure (old host answered an empty map): keep the
@@ -3864,7 +5608,13 @@ class WorkStore {
       if (o is! Map) continue;
       final value = o['value']?.toString() ?? '';
       if (value.isEmpty) continue;
-      options.add(WorkPermissionOption(value: value, name: o['name']?.toString() ?? value, description: o['description']?.toString()));
+      options.add(
+        WorkPermissionOption(
+          value: value,
+          name: o['name']?.toString() ?? value,
+          description: o['description']?.toString(),
+        ),
+      );
     }
     return WorkPermissionState(
       options: options,
@@ -3881,7 +5631,11 @@ class WorkStore {
   Future<String?> selectPermission(String value) async {
     final sid = subscribedId.value;
     if (sid == null) return '未进入会话';
-    final data = await _request({'type': 'work_select_permission', 'sessionId': sid, 'permission': value}, timeout: const Duration(seconds: 30), statusFrame: true);
+    final data = await _request(
+      {'type': 'work_select_permission', 'sessionId': sid, 'permission': value},
+      timeout: const Duration(seconds: 30),
+      statusFrame: true,
+    );
     if (data == null) return '切换失败';
     if (data['ok'] != true) {
       final reason = data['reason'];
@@ -3892,10 +5646,14 @@ class WorkStore {
     // selected 是权威当前值，快照 current 理论上一致，仍以 ack 字段修正一次。
     final parsed = _parsePermissionSnapshot(data);
     if (parsed != null) {
-      permissionState.value = selected.isEmpty ? parsed : parsed.copyWith(current: selected);
+      permissionState.value = selected.isEmpty
+          ? parsed
+          : parsed.copyWith(current: selected);
     } else {
       final cur = permissionState.value;
-      if (selected.isNotEmpty && cur != null) permissionState.value = cur.copyWith(current: selected);
+      if (selected.isNotEmpty && cur != null) {
+        permissionState.value = cur.copyWith(current: selected);
+      }
     }
     return null;
   }
@@ -3904,10 +5662,53 @@ class WorkStore {
 
   List<WorkCommandInfo>? _commandsCache;
   DateTime _commandsFetchedAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   /// A `skillsError` means "could not tell right now" (blank/unprojected
   /// session, transient host error) — it must NOT be cached as an
   /// authoritative empty skill list, so the next `/` open refetches.
   bool _skillsTransient = false;
+
+  /// Skill names currently known from the fetched slash catalog. Empty before
+  /// the first load — callers must treat "unknown" as "leave the row alone".
+  Set<String> _skillCatalogNames() {
+    final cache = _commandsCache;
+    if (cache == null) return const <String>{};
+    return {
+      for (final c in cache)
+        if (c.isSkill) c.name,
+    };
+  }
+
+  /// `'skill'` when [text] starts with an EXACT `/name` token whose name is a
+  /// known skill; null otherwise. Deliberately exact (no prefix guessing): a
+  /// hand-typed `/code-rev` is not `/code-review`, and a normal user message
+  /// must never be re-typed as a skill bubble.
+  static String? _skillSlashKindForText(String text, Set<String> skillNames) {
+    if (skillNames.isEmpty) return null;
+    final t = text.trimLeft();
+    if (!t.startsWith('/')) return null;
+    final token = t.substring(1).split(RegExp(r'\s+')).first;
+    if (token.isEmpty) return null;
+    return skillNames.contains(token) ? 'skill' : null;
+  }
+
+  /// Re-type already-loaded user rows once the slash catalog arrives: durable
+  /// history (restart / cache hydration) has no local send metadata, so a
+  /// skill message would otherwise render as a plain bubble. Only rows whose
+  /// slashKind is still null are touched — an explicit `command`/`skill` from
+  /// the send path always wins.
+  void _backfillSkillSlashKinds() {
+    final names = _skillCatalogNames();
+    if (names.isEmpty) return;
+    var changed = false;
+    for (final row in items.value) {
+      if (row.kind != 'user' || row.slashKind != null) continue;
+      if (_skillSlashKindForText(row.text, names) == null) continue;
+      row.slashKind = 'skill';
+      changed = true;
+    }
+    if (changed) items.value = [...items.value];
+  }
 
   /// Host slash catalog for the popup: commands + user-invocable skills, merged
   /// into one list (commands first, then skills, each by name). 60s cache; the
@@ -3917,35 +5718,47 @@ class WorkStore {
     if (!force &&
         _commandsCache != null &&
         !_skillsTransient &&
-        DateTime.now().difference(_commandsFetchedAt) < const Duration(seconds: 60)) {
+        DateTime.now().difference(_commandsFetchedAt) <
+            const Duration(seconds: 60)) {
       return _commandsCache;
     }
     final sid = subscribedId.value ?? '';
-    final data = await _request({'type': 'commands_list', 'sessionId': sid}, timeout: const Duration(seconds: 8));
+    final data = await _request({
+      'type': 'commands_list',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 8));
     if (data == null) return _commandsCache;
     final list = data['commands'];
     if (list is List) {
       final commands = list
           .whereType<Map>()
-          .map((c) => WorkCommandInfo(
-                name: c['name']?.toString() ?? '',
-                description: c['description']?.toString(),
-                aliases: (c['aliases'] as List?)?.map((a) => a.toString()).toList() ?? const [],
-                attachments: c['attachments'] == true,
-                hint: c['hint']?.toString(),
-              ))
+          .map(
+            (c) => WorkCommandInfo(
+              name: c['name']?.toString() ?? '',
+              description: c['description']?.toString(),
+              aliases:
+                  (c['aliases'] as List?)?.map((a) => a.toString()).toList() ??
+                  const [],
+              attachments: c['attachments'] == true,
+              hint: c['hint']?.toString(),
+              inputMode: c['inputMode']?.toString(),
+            ),
+          )
           .where((c) => c.name.isNotEmpty)
           .toList();
       final rawSkills = data['skills'];
       final skills = (rawSkills is List ? rawSkills : const [])
           .whereType<Map>()
-          .map((s) => WorkCommandInfo(
-                name: s['name']?.toString() ?? '',
-                description: s['description']?.toString(),
-                kind: WorkSlashKind.skill,
-                modelInvocable: s['modelInvocable'] != false,
-                whenToUse: s['whenToUse']?.toString(),
-              ))
+          .map(
+            (s) => WorkCommandInfo(
+              name: s['name']?.toString() ?? '',
+              description: s['description']?.toString(),
+              kind: WorkSlashKind.skill,
+              modelInvocable: s['modelInvocable'] != false,
+              whenToUse: s['whenToUse']?.toString(),
+              inputMode: s['inputMode']?.toString(),
+            ),
+          )
           .where((s) => s.name.isNotEmpty)
           .toList();
       // Old hosts omit `skills` entirely (never supported); a present
@@ -3954,6 +5767,11 @@ class WorkStore {
       _skillsTransient = rawSkills == null && skillsError.isNotEmpty;
       _commandsCache = [...commands, ...skills];
       _commandsFetchedAt = DateTime.now();
+      // The catalog just became authoritative about skill names — re-type any
+      // durable skill message already in the list (App restart case) and
+      // rebuild so the fold picks the same rule up for future rows.
+      _backfillSkillSlashKinds();
+      if (items.value.isNotEmpty) _refold();
     }
     return _commandsCache;
   }
@@ -3963,17 +5781,32 @@ class WorkStore {
   Future<WorkMentionResult?> mentionQuery(String query) async {
     final sid = subscribedId.value;
     if (sid == null) return null;
-    final data = await _request({'type': 'mention_query', 'sessionId': sid, 'query': query}, timeout: const Duration(seconds: 9));
+    final data = await _request({
+      'type': 'mention_query',
+      'sessionId': sid,
+      'query': query,
+    }, timeout: const Duration(seconds: 9));
     if (data == null) return null;
     return WorkMentionResult(
       files: (data['files'] as List? ?? [])
           .whereType<Map>()
-          .map((f) => WorkMentionFile(path: f['path']?.toString() ?? '', kind: f['kind'] == 'directory' ? 'directory' : 'file'))
+          .map(
+            (f) => WorkMentionFile(
+              path: f['path']?.toString() ?? '',
+              kind: f['kind'] == 'directory' ? 'directory' : 'file',
+            ),
+          )
           .where((f) => f.path.isNotEmpty)
           .toList(),
       sessions: (data['sessions'] as List? ?? [])
           .whereType<Map>()
-          .map((s) => WorkMentionSession(label: s['label']?.toString() ?? '', title: s['title']?.toString(), mention: s['mention']?.toString() ?? ''))
+          .map(
+            (s) => WorkMentionSession(
+              label: s['label']?.toString() ?? '',
+              title: s['title']?.toString(),
+              mention: s['mention']?.toString() ?? '',
+            ),
+          )
           .where((s) => s.mention.isNotEmpty)
           .toList(),
       degraded: data['degraded']?.toString(),
@@ -3991,21 +5824,49 @@ class WorkStore {
         final r = m['reasoning'];
         if (r is Map) {
           for (final e in (r['efforts'] as List? ?? [])) {
-            if (e is Map) efforts.add(WorkEffortInfo(id: e['id']?.toString() ?? '', name: e['name']?.toString(), description: e['description']?.toString()));
+            if (e is Map) {
+              efforts.add(
+                WorkEffortInfo(
+                  id: e['id']?.toString() ?? '',
+                  name: e['name']?.toString(),
+                  description: e['description']?.toString(),
+                ),
+              );
+            }
           }
         }
-        models.add(WorkModelInfo(
-          id: m['id']?.toString() ?? '',
-          name: m['name']?.toString() ?? m['id']?.toString() ?? '',
-          description: m['description']?.toString(),
-          efforts: efforts,
-          defaultEffort: r is Map ? r['defaultEffort']?.toString() : null,
-        ));
+        models.add(
+          WorkModelInfo(
+            id: m['id']?.toString() ?? '',
+            name: m['name']?.toString() ?? m['id']?.toString() ?? '',
+            description: m['description']?.toString(),
+            efforts: efforts,
+            defaultEffort: r is Map ? r['defaultEffort']?.toString() : null,
+          ),
+        );
       }
-      groups.add(WorkModelGroup(id: g['id']?.toString() ?? '', name: g['name']?.toString() ?? '', models: models));
+      groups.add(
+        WorkModelGroup(
+          id: g['id']?.toString() ?? '',
+          name: g['name']?.toString() ?? '',
+          models: models,
+        ),
+      );
     }
-    final failures = ((data['failures'] as List? ?? [])).map((f) => f is Map ? '${f['name'] ?? f['id']}: ${f['message'] ?? ''}' : f.toString()).toList();
-    catalog.value = WorkModelCatalog(groups: groups, defaultSelection: data['default'] is Map ? (data['default'] as Map).cast<String, String>() : null, failures: failures);
+    final failures = ((data['failures'] as List? ?? []))
+        .map(
+          (f) => f is Map
+              ? '${f['name'] ?? f['id']}: ${f['message'] ?? ''}'
+              : f.toString(),
+        )
+        .toList();
+    catalog.value = WorkModelCatalog(
+      groups: groups,
+      defaultSelection: data['default'] is Map
+          ? (data['default'] as Map).cast<String, String>()
+          : null,
+      failures: failures,
+    );
     // 需求2:host ack 新增可选 current(本会话实际生效模型)——回填覆盖兜底;
     // 无该字段(旧 host)保持 currentModel 现状,弹层 initState 走
     // defaultSelection 兜底。provider/model 缺一不可。
@@ -4017,7 +5878,8 @@ class WorkStore {
         currentModel.value = {
           'provider': provider,
           'model': model,
-          if (cur['reasoningEffort'] != null) 'reasoningEffort': cur['reasoningEffort'].toString(),
+          if (cur['reasoningEffort'] != null)
+            'reasoningEffort': cur['reasoningEffort'].toString(),
         };
       }
     }
@@ -4026,16 +5888,22 @@ class WorkStore {
   Future<List<WorkFileEntry>?> listFiles(String path) async {
     final sid = subscribedId.value;
     if (sid == null) return null;
-    final data = await _request({'type': 'file_list', 'sessionId': sid, 'path': path});
+    final data = await _request({
+      'type': 'file_list',
+      'sessionId': sid,
+      'path': path,
+    });
     if (data == null) return null;
     return ((data['entries'] as List? ?? []))
         .whereType<Map>()
-        .map((e) => WorkFileEntry(
-              name: e['name']?.toString() ?? '',
-              type: e['type']?.toString() ?? 'file',
-              size: (e['size'] as num?)?.toInt(),
-              mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
-            ))
+        .map(
+          (e) => WorkFileEntry(
+            name: e['name']?.toString() ?? '',
+            type: e['type']?.toString() ?? 'file',
+            size: (e['size'] as num?)?.toInt(),
+            mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
+          ),
+        )
         .toList();
   }
 
@@ -4053,23 +5921,31 @@ class WorkStore {
   }) async {
     final sid = subscribedId.value;
     if (sid == null) return null;
-    final data = await _request(
-      {'type': 'file_search', 'sessionId': sid, 'query': query, 'path': path, 'limit': limit},
-      timeout: timeout,
-    );
+    final data = await _request({
+      'type': 'file_search',
+      'sessionId': sid,
+      'query': query,
+      'path': path,
+      'limit': limit,
+    }, timeout: timeout);
     if (data == null) return null;
     final entries = ((data['entries'] as List? ?? []))
         .whereType<Map>()
-        .map((e) => WorkFileSearchEntry(
-              path: e['path']?.toString() ?? e['name']?.toString() ?? '',
-              name: e['name']?.toString() ?? '',
-              type: e['type']?.toString() ?? 'file',
-              size: (e['size'] as num?)?.toInt(),
-              mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
-            ))
+        .map(
+          (e) => WorkFileSearchEntry(
+            path: e['path']?.toString() ?? e['name']?.toString() ?? '',
+            name: e['name']?.toString() ?? '',
+            type: e['type']?.toString() ?? 'file',
+            size: (e['size'] as num?)?.toInt(),
+            mtimeMs: (e['mtimeMs'] as num?)?.toInt(),
+          ),
+        )
         .where((e) => e.path.isNotEmpty)
         .toList();
-    return WorkFileSearchResult(entries: entries, truncated: data['truncated'] == true);
+    return WorkFileSearchResult(
+      entries: entries,
+      truncated: data['truncated'] == true,
+    );
   }
 
   String currentWorkspaceName() {
@@ -4088,7 +5964,11 @@ class WorkStore {
   /// [normPath] (contract A1), which matches the desktop's
   /// resolveWorkspaceId byte-for-byte.
   static String? cwdBaseName(String cwd) {
-    final parts = cwd.replaceAll('\\', '/').split('/').where((p) => p.isNotEmpty).toList();
+    final parts = cwd
+        .replaceAll('\\', '/')
+        .split('/')
+        .where((p) => p.isNotEmpty)
+        .toList();
     return parts.isNotEmpty ? parts.last : null;
   }
 
@@ -4110,7 +5990,10 @@ class WorkStore {
   /// 会话在电脑端落 ungrouped。
   static String normPath(String p) {
     if (p.isEmpty) return p; // 空串返回空串（host resolveWorkspaceId 的 !target 同款防空）
-    return p.replaceAll(RegExp(r'[\\/]+'), '/').replaceAll(RegExp(r'/+$'), '').toLowerCase();
+    return p
+        .replaceAll(RegExp(r'[\\/]+'), '/')
+        .replaceAll(RegExp(r'/+$'), '')
+        .toLowerCase();
   }
 
   /// The trailing pseudo-group that catches every session whose cwd has no
@@ -4140,14 +6023,23 @@ class WorkStore {
   ///   registry buckets by title/path — an empty group only shows while it
   ///   matches the search, member buckets always show (their members
   ///   matched).
-  static List<WorkSessionGroup> buildSessionGroups(List<WorkSessionRow> rows, List<WorkWorkspaceRow> workspaces, {String query = ''}) {
+  static List<WorkSessionGroup> buildSessionGroups(
+    List<WorkSessionRow> rows,
+    List<WorkWorkspaceRow> workspaces, {
+    String query = '',
+  }) {
     final q = query.toLowerCase();
     final drafts = <String, _SessionGroupDraft>{};
     for (final ws in workspaces) {
       final key = normPath(ws.path);
       if (key.isEmpty) continue;
       final title = workspaceDisplayTitle(ws);
-      drafts[key] = _SessionGroupDraft(key: key, title: title, repPath: ws.path, registry: true);
+      drafts[key] = _SessionGroupDraft(
+        key: key,
+        title: title,
+        repPath: ws.path,
+        registry: true,
+      );
     }
     for (final r in rows) {
       // 桌面 tree.ts sessionVisible() parity:blank 会话(create 后从未
@@ -4166,15 +6058,29 @@ class WorkStore {
       } else {
         // bare-cwd session (no registry bucket) → the single trailing
         // ungrouped pseudo-group (created on demand)
-        (drafts[ungroupedGroupKey] ??= _SessionGroupDraft(key: ungroupedGroupKey, title: '未分组')).members.add(r);
+        (drafts[ungroupedGroupKey] ??= _SessionGroupDraft(
+          key: ungroupedGroupKey,
+          title: '未分组',
+        )).members.add(r);
       }
     }
     final out = <WorkSessionGroup>[];
     for (final d in drafts.values) {
-      if (d.members.isEmpty && (!d.registry || (q.isNotEmpty && !(d.title.toLowerCase().contains(q) || (d.repPath ?? '').toLowerCase().contains(q))))) {
+      if (d.members.isEmpty &&
+          (!d.registry ||
+              (q.isNotEmpty &&
+                  !(d.title.toLowerCase().contains(q) ||
+                      (d.repPath ?? '').toLowerCase().contains(q))))) {
         continue;
       }
-      out.add(WorkSessionGroup(key: d.key, title: d.title, repPath: d.repPath, members: List<WorkSessionRow>.of(d.members)));
+      out.add(
+        WorkSessionGroup(
+          key: d.key,
+          title: d.title,
+          repPath: d.repPath,
+          members: List<WorkSessionRow>.of(d.members),
+        ),
+      );
     }
     out.sort((a, b) {
       if (a.key == ungroupedGroupKey) return 1;
@@ -4258,12 +6164,28 @@ class WorkStore {
     File? targetFile;
     File? partFile;
     try {
-      final docsDir = await (documentsDirForTest?.call() ?? getApplicationDocumentsDirectory());
-      final safeWorkspace = workspaceName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-      final segments = remotePath.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty && s != '.' && s != '..').toList();
-      final safeFileName = _sanitizeDownloadSegment(segments.isEmpty ? 'file' : segments.last);
-      Directory dir = Directory('${docsDir.path}/work_downloads/$safeWorkspace');
-      for (final seg in (segments.length > 1 ? segments.sublist(0, segments.length - 1) : const <String>[])) {
+      final docsDir =
+          await (documentsDirForTest?.call() ??
+              getApplicationDocumentsDirectory());
+      final safeWorkspace = workspaceName.replaceAll(
+        RegExp(r'[\\/:*?"<>|]'),
+        '_',
+      );
+      final segments = remotePath
+          .replaceAll('\\', '/')
+          .split('/')
+          .where((s) => s.isNotEmpty && s != '.' && s != '..')
+          .toList();
+      final safeFileName = _sanitizeDownloadSegment(
+        segments.isEmpty ? 'file' : segments.last,
+      );
+      Directory dir = Directory(
+        '${docsDir.path}/work_downloads/$safeWorkspace',
+      );
+      for (final seg
+          in (segments.length > 1
+              ? segments.sublist(0, segments.length - 1)
+              : const <String>[])) {
         dir = Directory('${dir.path}/${_sanitizeDownloadSegment(seg)}');
       }
       if (!dir.existsSync()) {

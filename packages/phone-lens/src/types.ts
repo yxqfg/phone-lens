@@ -145,6 +145,11 @@ export type ViewServerMessage =
   // Optional field: old clients ignore it (they just show the old text), and
   // old hosts never send it (client keeps legacy behavior).
   | { type: "preview_state"; on: boolean; reason?: "offline" }
+  // host→view: the host→view binary frame fan-out is paused (the web UI is
+  // pairing a SECOND phone and must keep the QR visible). ONLY the preview
+  // stops — the phone's uplink, capture injection and the devices list stay
+  // live. Broadcast to every view: a second window renders "取景已暂停".
+  | { type: "stream_paused"; on: boolean }
   | { type: "capture_pending"; captureId: string; note?: string }
   | { type: "pending_image"; attachmentId: string; name?: string }
   // folder-only save: the photo bypassed the composer; surface a local hint.
@@ -159,13 +164,24 @@ export type ViewServerMessage =
   // burned with it — views rotate the QR immediately instead of waiting for
   // the phone's uplink, so a second scan never hits a dead code.
   | { type: "paired"; name?: string }
+  // 需求3: the host's LAN address set changed (Wi-Fi switch / DHCP lease) while
+  // the pairing QR was cached in the panel. Views must re-fetch /qr.json (a
+  // read-only GET) — this is NOT a pairing-code rotation. All fields optional
+  // and advisory; older clients ignore the unknown type entirely.
+  | { type: "network_changed"; host?: string; port?: number; urls?: string[] }
   | { type: "error"; code: string; message?: string };
 
 export type ViewClientMessage =
   | { type: "capture"; note?: string }
   | { type: "select_device"; deviceId: string }
   | { type: "rename_device"; deviceId: string; name: string }
-  | { type: "refresh_pairing" };
+  | { type: "refresh_pairing" }
+  // add-device flow: pause/resume ONLY the host→view frame fan-out. The
+  // connected phone keeps streaming to the host, so captures still work.
+  | { type: "set_view_paused"; on: boolean }
+  // add-device flow: the next camera uplink that is NOT the active device
+  // becomes active (the freshly paired phone takes the hot seat).
+  | { type: "set_add_device_mode"; on: boolean };
 
 /** Wire error body. */
 export interface ErrorBody {
@@ -224,8 +240,19 @@ export interface WorkSessionSummary {
   preset?: string;
 }
 
-/** One workspace row riding session_list.workspaces (contract A1): the desktop
- *  workspace-registry entity projected for phone-side grouping. `title` is
+/** One dialogue-content hit of `session_search` (1.2.5): the host's own
+ *  sessionController.search returns {sessionId, snippet} only — title/cwd are
+ *  joined from the session list so a phone row can render without a local
+ *  session entry. */
+export interface WorkSessionSearchHit {
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  /** Best-match excerpt around the query (host truncates to 240 code points). */
+  snippet: string;
+}
+
+/** One workspace row riding session_list.workspaces (contract A1): the desktop *  workspace-registry entity projected for phone-side grouping. `title` is
  *  optional purely as defense — the dsh side guarantees a non-empty
  *  defaultWorkspaceTitle, so real rows always carry it. */
 export interface WorkWorkspaceRow {
@@ -365,6 +392,67 @@ export interface WorkHelloCapabilities {
   coldCommandResume?: boolean;
   /** The host dedupes command retries by sessionId + requestId + line. */
   commandIdempotency?: boolean;
+  /** 1.2.5: `session_search` is served — the phone may search dialogue
+   *  content (user/assistant messages) across sessions without activating
+   *  them. Absent on legacy hosts: the phone keeps its local title/cwd-only
+   *  filter and never sends the request. */
+  sessionSearch?: boolean;
+  /** 需求5: `subagents_req` is served and `subagents` pushes are emitted. The
+   *  phone only shows the subagent directory when this flag is present. */
+  subagents?: boolean;
+  /** 1.2.6: the host-side pending queue protocol is served (`queue_req` +
+   *  `queue_state` pushes + queue_* mutations). Legacy hosts omit the flag and
+   *  the phone keeps sending everything straight to the transcript. */
+  queue?: boolean;
+  /** 1.2.6: a paused queue can be resumed through the agent's wake hook
+   *  (`queue_resume`). */
+  queueResume?: boolean;
+  /** 1.2.6: `queue_edit` preserves image/file attachment blocks (only the text
+   *  block changes). */
+  queueEditAttachments?: boolean;
+}
+
+/** One image referenced by a pending queue item. Metadata only — the bytes stay
+ *  in the host attachment store and the phone re-reads them through
+ *  `attachment_read` exactly like a durable history image. */
+export interface WorkQueueImage {
+  attachmentId: string;
+  mediaType?: string;
+  bytes?: number;
+  width?: number;
+  height?: number;
+  name?: string;
+}
+
+/** One file referenced by a pending queue item (no bytes, no path). */
+export interface WorkQueueFile {
+  attachmentId: string;
+  name: string;
+  bytes?: number;
+}
+
+/**
+ * One pending message of the subscribed session's host-side queue (dsh Agent
+ * inbox mirror):
+ * - `queued`   → `inbox.nextTurn`, runs after the current turn;
+ * - `steering` → `inbox.nextStep` with a user source, injected at the next
+ *   step boundary of the running turn.
+ * Synthetic context entries (non-user source) never reach the phone.
+ */
+export interface WorkQueueItem {
+  /** dsh message identity (`inbox.replace/remove` key). */
+  id: string;
+  placement: "queued" | "steering";
+  /** Concatenated text blocks (the editable part). */
+  text: string;
+  /** Single-line summary for the dock/rows: text + `[图片]`/`[文件]` tags. */
+  preview: string;
+  images: WorkQueueImage[];
+  files: WorkQueueFile[];
+  /** `source.rpcId` — lets the App retire its optimistic row for this send. */
+  requestId?: string;
+  /** Host-declared editability (false would mean already handed to the model). */
+  editable: boolean;
 }
 
 /** Host→phone: work channel handshake (first frame after the upgrade). */
@@ -384,6 +472,37 @@ export type WorkServerMessage =
     }
   // the host command registry changed — drop any phone-side command cache
   | { type: "commands_changed" }
+  // 1.2.5: answer to `session_search` — dialogue-content hits across sessions.
+  // One item per session (best match), capped by the host's own search limit
+  // (dsh SESSION_SEARCH_RESULT_LIMIT = 20). title/cwd are host-joined from the
+  // session list so the phone can render rows for sessions it never opened
+  // (archived/subagent rows may be absent from the phone's own list).
+  // unavailable=true = the deployment does not mount dsh's sessionQuery
+  // provider (or the host is older): the phone falls back to local filtering.
+  | {
+      type: "session_search_result";
+      reqId: string;
+      query: string;
+      items: WorkSessionSearchHit[];
+      hasMore: boolean;
+      unavailable?: true;
+      error?: string;
+    }
+  // 1.2.6: host-side pending queue snapshot for the subscribed session. Pushed
+  // on subscribe (an empty queue is a deliberate clear, so it is pushed too),
+  // after every queue mutation, and whenever the agent's inbox changes
+  // (debounced). `revision` is host-monotonic per session — the phone drops a
+  // frame whose revision is older than the one it already holds. `paused` =
+  // queued turns exist while the agent is NOT running (an interrupted turn
+  // kept its inbox; an explicit `queue_resume` continues them).
+  | {
+      type: "queue_state";
+      sessionId: string;
+      items: WorkQueueItem[];
+      paused: boolean;
+      running: boolean;
+      revision?: number;
+    }
   // 1.2.3 tail handoff: the turn's `turn/end` record is now durable. The App
   // uses this as a SECOND, late tail-refresh trigger (the stream `end` one
   // fires before turn/end lands, so a single fetch could miss it and leave
@@ -400,8 +519,7 @@ export type WorkServerMessage =
   // 读取会话」instead of sitting on a generic spinner. reqId echoes the
   // subscribe's reqId. Exactly one per subscription, followed by one or more
   // session_snapshot frames.
-  | { type: "session_snapshot_begin"; sessionId: string; reqId?: string }
-  // full or incremental baseline for the subscribed session (events in order).
+  | { type: "session_snapshot_begin"; sessionId: string; reqId?: string }  // full or incremental baseline for the subscribed session (events in order).
   // A >8MB baseline splits across several of these frames on EVENT boundaries
   // (same type, merge-by-seq is idempotent) — never a byte-cut frame.
   // 需求6 cache-reconciliation metadata (ALL optional — older Apps ignore):
@@ -466,6 +584,11 @@ export type WorkServerMessage =
   // device presence list (contract 1): broadcast on attach/close/subscribe
   // flips + a 10s presence timer; `online` is host-computed (25s window)
   | { type: "work_devices"; devices: WorkDeviceRow[] }
+  // 需求5: subagent directory snapshot for a session. Pushed (debounced) after
+  // subagent/start|end and child agent/status flips, and returned as the ack
+  // data of `subagents_req`. All row fields optional so an older host/app pair
+  // still renders something; unknown to older Apps, which ignore the type.
+  | { type: "subagents"; sessionId: string; subagents: WorkSubagentRow[]; parentAvailable?: boolean }
   // the session became writable again (desktop tap or phone unarchive) — the
   // phone clears its archived banner (contract 2)
   | { type: "session_unarchived"; sessionId: string }
@@ -551,10 +674,30 @@ export interface WorkSessionStats {
   decodeTokens?: number;
 }
 
+/**
+ * 需求5: one direct child of the subscribed session, as served by the host's
+ * `subagents` service (`listChildren`). Only the fields the phone renders are
+ * carried; `running` is host-refined through `agents.get(id).status` because
+ * `activity: "running"` alone only means the child session is alive.
+ */
+export interface WorkSubagentRow {
+  id: string;
+  label?: string;
+  mode?: "one-shot" | "continuable";
+  running?: boolean;
+  activity?: "running" | "inactive";
+  hasChildren?: boolean;
+}
+
 /** Phone→host work requests. Everything is client-triggered (AGENTS.md #22). */
 export type WorkClientMessage =
   | { type: "ping" }
   | { type: "session_list_req"; reqId: string }
+  // 1.2.5: dialogue-content search across sessions (user/assistant messages,
+  // surface=current). Delegated to the host's sessionController.search —
+  // read-only, never activates a matching cold session. The host cancels a
+  // client's previous in-flight search when a newer one arrives.
+  | { type: "session_search"; reqId: string; query: string }
   // subscribe / unsubscribe (empty sessionId = unsubscribe, normalized to null
   // on the host). sinceSeq (contract 3, optional): the snapshot baseline is
   // filtered to seq > sinceSeq — a phone that already holds durable rows
@@ -598,6 +741,27 @@ export type WorkClientMessage =
       clientOrdinal?: number;
       slashKind?: "command" | "skill" }
   | { type: "work_cancel"; reqId: string; sessionId: string }
+  // ---- 1.2.6: host-side pending queue -------------------------------------
+  // Pull the current pending queue (the subscribe-time push is best-effort, a
+  // lost frame would otherwise leave the dock stale until the next mutation).
+  // Requires an active subscription to sessionId on THIS connection. The ack
+  // follows a unicast queue_state frame.
+  | { type: "queue_req"; reqId: string; sessionId: string }
+  // Edit one still-pending message's TEXT. Attachment blocks (images/files)
+  // are preserved; the host replaces the first text block in place (or adds
+  // one when the message had none). Whitespace-only text is rejected.
+  | { type: "queue_edit"; reqId: string; sessionId: string; itemId: string; text: string }
+  // Cancel one still-pending message (both queued and steering placements).
+  | { type: "queue_remove"; reqId: string; sessionId: string; itemId: string }
+  // Send one queued message NOW: a steering item is already on its way
+  // (ok with data.alreadySending), a running agent gets it steered into the
+  // current turn, an idle/paused agent gets it prepended to next-turn and the
+  // driver woken.
+  | { type: "queue_send_now"; reqId: string; sessionId: string; itemId: string }
+  // Continue a paused queue (turns interrupted on purpose keep their inbox and
+  // the driver no longer drains it). Empty next-turn answers ok with
+  // data.empty=true.
+  | { type: "queue_resume"; reqId: string; sessionId: string }
   // sessionId (optional): when present the ack's data.current carries the
   // session's effective model selection ({provider, model, reasoningEffort?},
   // modelSelection projection's next ?? lastUsed) merged into the catalog
@@ -613,6 +777,11 @@ export type WorkClientMessage =
   // acks, so the App must prefetch in the background and let the sheet open
   // regardless (same doctrine as permission_catalog_req).
   | { type: "session_stats_req"; reqId: string; sessionId: string }
+  // 需求5: direct-child subagent directory for the subscribed session. The
+  // ack's data is `{ subagents: WorkSubagentRow[], parentAvailable?: boolean }`.
+  // Read-only; requires the client to be subscribed to the same sessionId.
+  // Older hosts have no handler and never ack — the phone degrades silently.
+  | { type: "subagents_req"; reqId: string; sessionId: string }
   // Agent-preset read (1.2.3): the session's current preset id, used by the
   // settings sheet title「会话设置（PTC 模式）」. Read-only projection read;
   // an older host has no handler and never acks, so the App falls back to the

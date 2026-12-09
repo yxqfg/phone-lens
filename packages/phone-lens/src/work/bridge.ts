@@ -4,7 +4,7 @@ import { readdir, realpath, stat as fsStat, open } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import type { WebSocket } from "ws";
 import type { AppSettingsStore } from "../store/settings.js";
-import type { WorkClientMessage, WorkServerMessage, WorkCommandInfo, WorkSkillInfo, WorkDeviceRow, WorkMentionFile, WorkMentionSession, WorkSessionStats, WorkSessionSummary, WorkQuestionItem, WorkStreamFrame, WorkWorkspaceRow, PermissionSnapshot, WorkPermissionOption } from "../types.js";
+import type { WorkClientMessage, WorkServerMessage, WorkCommandInfo, WorkSkillInfo, WorkDeviceRow, WorkMentionFile, WorkMentionSession, WorkSessionSearchHit, WorkSessionStats, WorkSessionSummary, WorkQuestionItem, WorkStreamFrame, WorkWorkspaceRow, WorkSubagentRow, PermissionSnapshot, WorkPermissionOption, WorkQueueItem, WorkQueueImage, WorkQueueFile } from "../types.js";
 import { BUILTIN_COMMAND_TOKENS, commandAliases, commandInputMode, resolveCommandToken, standaloneSplitPlan } from "./command-mode.js";
 import { CommandAttemptCache, type CommandAttemptOutcome } from "./command-attempts.js";
 
@@ -38,6 +38,10 @@ interface WorkClient {
   /** Attach-time snapshot of the paired name — a web-side rename shows up on
    *  the next reconnect (lane-08 P6: accepted). */
   deviceName: string;
+  /** 1.2.5: in-flight `session_search` cancellation. A newer search from the
+   *  same client aborts the previous one (the provider walks cold logs; two
+   *  overlapping walks would burn the host's work budget for nothing). */
+  searchAbort?: AbortController;
 }
 
 /** Settled ack payload of one command attempt (the unit the 1.2.3 dedupe
@@ -119,6 +123,12 @@ const TAPPED_EVENTS = [
   "agent/disposed",
   "agent/status",
   "agent/inbox/inserted",
+  // 1.2.6: inbox lifecycle events that drive the phone's pending-queue view.
+  // `claimed` is the moment a queued turn actually enters the timeline (its
+  // `inserted` echo was suppressed while the agent was running); `discarded`
+  // marks an explicit cancel of pending input.
+  "agent/inbox/claimed",
+  "agent/inbox/discarded",
   "agent/assistant-stream",
   "agent/error",
 ] as const;
@@ -154,6 +164,96 @@ function agentSessionId(agent: any): string | null {
 function clientGroupIdOf(msg: { clientGroupId?: unknown }): string | undefined {
   const id = msg?.clientGroupId;
   return typeof id === "string" && id.trim() ? id.trim().slice(0, 128) : undefined;
+}
+
+/**
+ * 1.2.6: project one inbox message's content blocks into the wire shape the
+ * phone renders. Text blocks are concatenated verbatim; attachments carry only
+ * their durable ref (the App re-reads pixels through `attachment_read`).
+ */
+function queueContentParts(content: unknown): { text: string; images: WorkQueueImage[]; files: WorkQueueFile[] } {
+  const texts: string[] = [];
+  const images: WorkQueueImage[] = [];
+  const files: WorkQueueFile[] = [];
+  if (Array.isArray(content)) {
+    for (const raw of content) {
+      if (!raw || typeof raw !== "object") continue;
+      const block = raw as Record<string, any>;
+      if (block.type === "text" && typeof block.text === "string") {
+        texts.push(block.text);
+        continue;
+      }
+      const attachment = block.attachment;
+      if (!attachment || typeof attachment !== "object") continue;
+      const attachmentId = typeof attachment.attachmentId === "string" ? attachment.attachmentId : "";
+      if (!attachmentId) continue;
+      if (block.type === "image") {
+        const image: WorkQueueImage = { attachmentId };
+        if (typeof attachment.mediaType === "string" && attachment.mediaType) image.mediaType = attachment.mediaType;
+        if (typeof attachment.bytes === "number" && Number.isFinite(attachment.bytes)) image.bytes = attachment.bytes;
+        if (typeof attachment.width === "number" && Number.isFinite(attachment.width)) image.width = attachment.width;
+        if (typeof attachment.height === "number" && Number.isFinite(attachment.height)) image.height = attachment.height;
+        if (typeof attachment.name === "string" && attachment.name) image.name = attachment.name;
+        images.push(image);
+      } else if (block.type === "file") {
+        const name = typeof attachment.name === "string" && attachment.name ? attachment.name : "文件";
+        const file: WorkQueueFile = { attachmentId, name };
+        if (typeof attachment.bytes === "number" && Number.isFinite(attachment.bytes)) file.bytes = attachment.bytes;
+        files.push(file);
+      }
+    }
+  }
+  return { text: texts.join(""), images, files };
+}
+
+/** Single-line preview for the queue dock: text plus `[图片]`/`[文件]` tags. */
+function queuePreview(text: string, imageCount: number, fileCount: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const tags = [
+    ...Array.from({ length: imageCount }, () => "[图片]"),
+    ...Array.from({ length: fileCount }, () => "[文件]"),
+  ];
+  const joined = [flat, ...tags].filter(Boolean).join(" ");
+  if (!joined) return "";
+  return joined.length > 80 ? `${joined.slice(0, 79)}…` : joined;
+}
+
+/**
+ * 1.2.6: replace the first text block of a pending message (or append one when
+ * the message carried none), keeping every image/file block untouched.
+ */
+function mergeQueueText(content: unknown, text: string): Array<Record<string, unknown>> {
+  const blocks = Array.isArray(content)
+    ? content.filter((b): b is Record<string, unknown> => !!b && typeof b === "object")
+    : [];
+  const next = blocks.map((b) => ({ ...b }));
+  const index = next.findIndex((b) => b.type === "text");
+  if (index >= 0) next[index] = { ...next[index], type: "text", text };
+  else next.push({ type: "text", text });
+  return next;
+}
+
+/**
+ * Map one dsh inbox message to a phone queue row. Only `source.kind === "user"`
+ * entries are user prompts — runtime-context/notice injections are dropped.
+ */
+function queueItemFromMessage(message: any, placement: "queued" | "steering"): WorkQueueItem | null {
+  const id = typeof message?.id === "string" ? message.id : "";
+  if (!id) return null;
+  const source = message?.source;
+  if (!source || typeof source !== "object" || source.kind !== "user") return null;
+  const { text, images, files } = queueContentParts(message?.content);
+  const item: WorkQueueItem = {
+    id,
+    placement,
+    text,
+    preview: queuePreview(text, images.length, files.length),
+    images,
+    files,
+    editable: true,
+  };
+  if (typeof source.rpcId === "string" && source.rpcId) item.requestId = source.rpcId;
+  return item;
 }
 
 /**
@@ -199,6 +299,12 @@ const SESSION_LIST_DEBOUNCE_MS = 300;
  *  — one re-read after the burst settles, never three. */
 const PERMISSION_BROADCAST_DEBOUNCE_MS = 120;
 
+/** 1.2.6: pending-queue push debounce. A turn boundary mutates the inbox in
+ *  bursts (steering splice + claim + insert), so one re-read per burst keeps
+ *  the phone's dock fresh without frame spam. 60ms sits in the app's 40-80ms
+ *  perceptual window and stays shorter than one stream chunk batch. */
+const QUEUE_PUSH_DEBOUNCE_MS = 60;
+
 /**
  * UI-presence freshness for the work_devices list (contract frame 1): 25s =
  * 2.5× the app's 10s ping, same doctrine as hub.ts OFFLINE_SILENCE_MS — ONE
@@ -217,6 +323,19 @@ export class WorkBridge {
   private disposers: Array<() => void> = [];
   /** 需求2: per-session permission_changed debounce timers (teardown-cleared). */
   private permissionBroadcastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 需求5: per-parent debounce timers for `subagents` pushes (teardown-cleared). */
+  private subagentPushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 1.2.6: per-session debounce timers for `queue_state` pushes (teardown-cleared). */
+  private queuePushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 1.2.6: host-monotonic queue revision per session (bumped only on a real
+   *  change, so every mutation does not force a rebase in the App). */
+  private queueRevisions = new Map<string, number>();
+  /** 1.2.6: last serialized queue payload per session (change detection for
+   *  the revision counter). */
+  private queueSnapshots = new Map<string, string>();
+  /** 需求5: child session id → parent session id (from subagent/start) so an
+   *  `agent/status` flip on a child can be routed to the parent's directory. */
+  private subagentParents = new Map<string, string>();
   /** sessionController service (lazily probed; null = not available yet). */
   private sc: any = null;
   /** Which service name the probe resolved the controller under. */
@@ -314,6 +433,7 @@ export class WorkBridge {
     // standalone dev receiver used to leak their intervals
     for (const t of this.mockStreams.values()) clearInterval(t);
     this.mockStreams.clear();
+    this.mockQueues.clear();
     for (const c of this.clients) {
       try {
         c.ws.close(1000, "server-dispose");
@@ -380,6 +500,7 @@ export class WorkBridge {
     this.clients.add(client);
     this.ensureWiring();
     ws.on("close", () => {
+      client.searchAbort?.abort();
       this.clients.delete(client);
       this.pushDeviceList();
     });
@@ -605,6 +726,29 @@ export class WorkBridge {
     } catch (error) {
       this.log("warn", `work tap ${TOOL_RESULT_EVENT} unavailable: ${String(error)}`);
     }
+    // 需求5: subagent lifecycle taps. Current dsh emits `subagent/start|end`
+    // with one `SubagentRunInfo` payload ({ parentSessionId, id, … }); older
+    // builds used (parentAgent, childAgent). Registered separately from
+    // TAPPED_EVENTS because the payload shape differs; they only drive a
+    // debounced directory push, never answer anything.
+    for (const eventName of ["subagent/start", "subagent/end"]) {
+      try {
+        const dSub = ctx.on?.(eventName, (info: any, second?: any) => {
+          if (!this.enabled()) return;
+          try {
+            const { parent, child } = this.subagentPairFromEvent(info, second);
+            if (parent && child) this.subagentParents.set(child, parent);
+            const target = parent ?? (child ? this.subagentParents.get(child) : undefined);
+            if (target) this.scheduleSubagentsPush(target);
+          } catch (error) {
+            this.log("warn", `work tap ${eventName} handler failed: ${String(error)}`);
+          }
+        });
+        if (typeof dSub === "function") this.disposers.push(dSub);
+      } catch (error) {
+        this.log("warn", `work tap ${eventName} unavailable: ${String(error)}`);
+      }
+    }
     // slash-command registry changed (plugin registered/removed one): tell the
     // phones to drop their cached command directory (same signal the desktop
     // web UI subscribes to for its CommandDirectory invalidation)
@@ -652,7 +796,15 @@ export class WorkBridge {
             } satisfies WorkServerMessage);
             return;
           }
-          if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") return;
+          if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") {
+            // 1.2.6: the inbox projection records EVERY pending-queue mutation
+            // as a durable `agent/inbox/spliced` (desktop, other phone, the
+            // agent loop itself). Re-derive the queue view for the phone.
+            if (type === "agent/inbox/spliced" && typeof sid === "string" && sid && this.hasSubscriber(sid)) {
+              this.scheduleQueuePush(sid);
+            }
+            return;
+          }
           if (typeof sid !== "string" || !sid) return;
           if (!this.hasSubscriber(sid)) return;
           this.schedulePermissionBroadcast(sid);
@@ -1259,6 +1411,17 @@ export class WorkBridge {
     // sessionController probe)
     for (const timer of this.permissionBroadcastTimers.values()) clearTimeout(timer);
     this.permissionBroadcastTimers.clear();
+    // 需求5: pending subagent-directory pushes and the child→parent routing map
+    // die with the taps too (a re-enable starts from a clean slate)
+    for (const timer of this.subagentPushTimers.values()) clearTimeout(timer);
+    this.subagentPushTimers.clear();
+    this.subagentParents.clear();
+    // 1.2.6: pending queue pushes die with the taps; revisions restart with a
+    // clean slate on re-enable (a new execution epoch).
+    for (const timer of this.queuePushTimers.values()) clearTimeout(timer);
+    this.queuePushTimers.clear();
+    this.queueRevisions.clear();
+    this.queueSnapshots.clear();
   }
 
   private probeSessionController(): void {
@@ -1385,6 +1548,14 @@ export class WorkBridge {
         // phone never sees「已结束」before the final stream chunk.
         this.flushStreamBatch(sessionId);
         this.forward(sessionId, { type: "session_state", sessionId, running: status === "running", status });
+        // 1.2.6: a status flip changes `running`/`paused` in the queue view
+        // (an interrupted turn keeps its inbox → the phone shows 继续).
+        this.scheduleQueuePush(sessionId);
+        // 需求5: a child's run/inactive flip changes the parent's directory
+        // `running` badge. Forward to the child (above) as usual, and debounce
+        // a directory push to the PARENT's subscribers.
+        const parentSid = this.subagentParents.get(sessionId);
+        if (parentSid) this.scheduleSubagentsPush(parentSid);
         this.scheduleSessionListRefresh();
         break;
       }
@@ -1402,11 +1573,41 @@ export class WorkBridge {
         // phone folds it into the timeline like any snapshot row.
         // Prompt injections and synthetic context events are dropped.
         if (isContextInjectionEvent({ type: "user/message", data: { message: p.message } })) return;
+        // 1.2.6: a message queued while the agent RUNS must NOT appear in the
+        // timeline yet — the app keeps it in its queue dock until the turn
+        // boundary claims it. The `claimed` echo below delivers it at that
+        // moment; echoing now made a queued send look already sent.
+        const placement = this.inboxPlacement(p.agent, p.message?.id);
+        const running = p.agent?.status === "running";
+        this.scheduleQueuePush(sessionId);
+        if (placement === "queued" && running) return;
         this.forward(sessionId, {
           type: "session_event",
           sessionId,
-          event: { type: "user/message", seq: -1, time: Date.now(), data: { message: p.message, inbox: "inserted" } },
+          event: { type: "user/message", seq: -1, time: Date.now(), data: { message: p.message, inbox: "inserted", ...(placement ? { placement } : {}) } },
         });
+        break;
+      }
+      case "agent/inbox/claimed": {
+        if (!sessionId || !p.message) return;
+        if (isContextInjectionEvent({ type: "user/message", data: { message: p.message } })) {
+          this.scheduleQueuePush(sessionId);
+          return;
+        }
+        // 1.2.6: the queued message is being handed to the model NOW. This is
+        // the timeline entry point for a send that was suppressed above.
+        this.forward(sessionId, {
+          type: "session_event",
+          sessionId,
+          event: { type: "user/message", seq: -1, time: Date.now(), data: { message: p.message, inbox: "claimed", placement: "queued" } },
+        });
+        this.scheduleQueuePush(sessionId);
+        break;
+      }
+      case "agent/inbox/discarded": {
+        // 1.2.6: pending input was cancelled (desktop or phone remove) — the
+        // queue view must drop it; nothing enters the timeline.
+        if (sessionId) this.scheduleQueuePush(sessionId);
         break;
       }
       case "agent/error": {
@@ -1569,6 +1770,325 @@ export class WorkBridge {
     this.forward(sessionId, { type: "stream_frame", sessionId, frame: batch.frame });
   }
 
+  // ── pending queue (1.2.6: dsh Agent inbox mirror) ───────────────────────────
+
+  /**
+   * Read the session's pending queue.
+   * - LIVE agent: `agent.inbox.nextTurn/nextStep` + `agent.status`.
+   * - COLD session: the durable `inbox` projection (`values.inbox`), which the
+   *   driver keeps folded from `agent/inbox/spliced` — no activation.
+   * Returns null only when a cold read genuinely failed (timeout/error): the
+   * caller must then keep the phone's last view instead of fabricating an
+   * empty queue.
+   */
+  private async readQueueInbox(sessionId: string): Promise<{ items: WorkQueueItem[]; paused: boolean; running: boolean } | null> {
+    const live = this.resolveAgent(sessionId);
+    if (live) {
+      const running = live.status === "running";
+      const items = this.queueItemsFromLiveAgent(live);
+      return { items, running, paused: items.some((i) => i.placement === "queued") && !running };
+    }
+    try {
+      const sc = await this.awaitController(4_000);
+      if (!sc || typeof sc.projections !== "function") return null;
+      const projection = (await sc.projections({ sessionId }, AbortSignal.timeout(4_000))) as Record<string, any>;
+      // Both shapes exist across controller layers: {values:{...}} and
+      // {projection:{values:{...}}} (readSessionPreset already defends both).
+      const values = projection?.values ?? projection?.projection?.values ?? {};
+      const inbox = values?.inbox ?? projection?.projection?.inbox;
+      const items: WorkQueueItem[] = [];
+      const nextTurn = Array.isArray(inbox?.["next-turn"]) ? inbox["next-turn"] : [];
+      for (const message of nextTurn) {
+        const item = queueItemFromMessage(message, "queued");
+        if (item) items.push(item);
+      }
+      const nextStep = Array.isArray(inbox?.["next-step"]) ? inbox["next-step"] : [];
+      for (const message of nextStep) {
+        const item = queueItemFromMessage(message, "steering");
+        if (item) items.push(item);
+      }
+      // No live agent in THIS host: nothing can be running, so queued turns
+      // wait for an explicit resume (or the next send, which wakes a driver).
+      return { items, running: false, paused: items.some((i) => i.placement === "queued") };
+    } catch (error) {
+      this.logOnce(`queue projection read failed: ${String(error).slice(0, 160)}`);
+      return null;
+    }
+  }
+
+  private queueItemsFromLiveAgent(agent: any): WorkQueueItem[] {
+    const items: WorkQueueItem[] = [];
+    try {
+      const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+      for (const message of nextTurn) {
+        const item = queueItemFromMessage(message, "queued");
+        if (item) items.push(item);
+      }
+      const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+      for (const message of nextStep) {
+        const item = queueItemFromMessage(message, "steering");
+        if (item) items.push(item);
+      }
+    } catch {
+      // a half-mounted inbox degrades to an empty view, never a throw
+    }
+    return items;
+  }
+
+  /** Which inbox list currently holds this message id (null = not pending). */
+  private inboxPlacement(agent: any, messageId: unknown): "queued" | "steering" | null {
+    if (typeof messageId !== "string" || !messageId) return null;
+    try {
+      const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+      if (nextTurn.some((m: any) => m?.id === messageId)) return "queued";
+      const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+      if (nextStep.some((m: any) => m?.id === messageId)) return "steering";
+    } catch {}
+    return null;
+  }
+
+  /** Resolve the agent behind a queue mutation (resumes a cold session). */
+  private async resolveQueueAgent(sessionId: string): Promise<{ agent: any | null; reason?: string }> {
+    const resolved = await this.resolveCommandAgent(sessionId);
+    if (!resolved.agent) return resolved;
+    const inbox = resolved.agent.inbox;
+    if (!inbox || typeof inbox !== "object" || typeof inbox.replace !== "function" || typeof inbox.remove !== "function" || typeof inbox.prepend !== "function") {
+      return { agent: null, reason: "宿主暂不支持发送队列(请升级 dsh)" };
+    }
+    return resolved;
+  }
+
+  private locateQueueMessage(agent: any, itemId: string): { target: "next-turn" | "next-step"; message: any } | null {
+    try {
+      const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+      const inTurn = nextTurn.find((m: any) => m?.id === itemId);
+      if (inTurn) return { target: "next-turn", message: inTurn };
+      const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+      const inStep = nextStep.find((m: any) => m?.id === itemId);
+      if (inStep) return { target: "next-step", message: inStep };
+    } catch {}
+    return null;
+  }
+
+  /** Best-effort put-back after a failed queue move (never duplicates). */
+  private restoreQueueMessage(agent: any, message: any): void {
+    try {
+      if (!message?.id || this.locateQueueMessage(agent, message.id)) return;
+      agent?.inbox?.prepend?.("next-turn", message);
+    } catch {}
+  }
+
+  /**
+   * Push one `queue_state` frame. The revision only advances when the payload
+   * actually changed (a deliberate duplicate push for an explicit pull keeps
+   * the same revision, and the App accepts equal revisions).
+   */
+  private async pushQueueState(sessionId: string, client?: WorkClient): Promise<void> {
+    const state = await this.readQueueInbox(sessionId);
+    if (!state) return;
+    const snapshot = JSON.stringify(state);
+    let revision = this.queueRevisions.get(sessionId) ?? 0;
+    if (this.queueSnapshots.get(sessionId) !== snapshot) {
+      revision += 1;
+      this.queueRevisions.set(sessionId, revision);
+      this.queueSnapshots.set(sessionId, snapshot);
+    }
+    const frame: WorkServerMessage = {
+      type: "queue_state",
+      sessionId,
+      items: state.items,
+      paused: state.paused,
+      running: state.running,
+      revision,
+    };
+    if (client) this.sendTo(client, frame);
+    else this.forward(sessionId, frame);
+  }
+
+  /** Debounced queue push (bursts of inbox splices collapse into one read). */
+  private scheduleQueuePush(sessionId: string): void {
+    if (!sessionId || !this.enabled() || !this.hasSubscriber(sessionId)) return;
+    const existing = this.queuePushTimers.get(sessionId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.queuePushTimers.delete(sessionId);
+      void this.pushQueueState(sessionId);
+    }, QUEUE_PUSH_DEBOUNCE_MS);
+    if (typeof timer.unref === "function") timer.unref();
+    this.queuePushTimers.set(sessionId, timer);
+  }
+
+  /** queue_req: unicast the authoritative queue (an empty queue is answered). */
+  private async handleQueueReq(client: WorkClient, msg: Extract<WorkClientMessage, { type: "queue_req" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+    await this.pushQueueState(msg.sessionId, client);
+    return this.ack(client, msg.reqId, true);
+  }
+
+  /** queue_edit: replace the pending message's text, keep its attachments. */
+  private async handleQueueEdit(client: WorkClient, msg: Extract<WorkClientMessage, { type: "queue_edit" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+    const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+    if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+    // dsh's own queue edit refuses blank content (desktop updateQueue does the
+    // same), so the phone cannot empty a message — it removes it instead.
+    const text = typeof msg.text === "string" ? msg.text.trim() : "";
+    if (!text) return this.ack(client, msg.reqId, false, "消息内容不能为空");
+    const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+    if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+    const located = this.locateQueueMessage(agent, itemId);
+    if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+    try {
+      const content = mergeQueueText(located.message?.content, text);
+      const replaced = agent.inbox.replace(itemId, { ...located.message, content });
+      if (replaced === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+      await this.pushQueueState(msg.sessionId);
+      return this.ack(client, msg.reqId, true);
+    } catch (error) {
+      this.log("warn", `work queue edit failed: ${String(error).slice(0, 200)}`);
+      // Even a failed mutation re-pushes the authoritative state so a phone
+      // button whose optimistic row already moved re-syncs on the same ack.
+      try {
+        await this.pushQueueState(msg.sessionId);
+      } catch {}
+      return this.ack(client, msg.reqId, false, `编辑失败: ${String(error).slice(0, 120)}`);
+    }
+  }
+
+  /** queue_remove: cancel one still-pending message of either placement. */
+  private async handleQueueRemove(client: WorkClient, msg: Extract<WorkClientMessage, { type: "queue_remove" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+    const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+    if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+    const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+    if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+    const located = this.locateQueueMessage(agent, itemId);
+    if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+    try {
+      const removed = agent.inbox.remove(itemId);
+      if (removed === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+      // Staged file receipts are authority for ONE prompt; a removed prompt
+      // never consumes them, so retire them like the desktop's updateQueue.
+      const source = located.message?.source;
+      const rpcId = source && typeof source === "object" && source.kind === "user" && typeof source.rpcId === "string" ? source.rpcId : "";
+      if (rpcId) {
+        try {
+          (this.ctx as Record<string, any>).get?.("fileUploads")?.retirePrompt?.(agent, rpcId);
+        } catch {
+          // retirePrompt is best-effort cleanup (a leak, never a behavior bug)
+        }
+      }
+      await this.pushQueueState(msg.sessionId);
+      return this.ack(client, msg.reqId, true);
+    } catch (error) {
+      this.log("warn", `work queue remove failed: ${String(error).slice(0, 200)}`);
+      try {
+        await this.pushQueueState(msg.sessionId);
+      } catch {}
+      return this.ack(client, msg.reqId, false, `删除失败: ${String(error).slice(0, 120)}`);
+    }
+  }
+
+  /**
+   * queue_send_now: a steering item is already going to be injected (answer
+   * `alreadySending`); otherwise remove it and either steer it into the running
+   * turn or prepend it to next-turn and wake the driver.
+   */
+  private async handleQueueSendNow(client: WorkClient, msg: Extract<WorkClientMessage, { type: "queue_send_now" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+    const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+    if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+    const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+    if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+    const located = this.locateQueueMessage(agent, itemId);
+    if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+    if (located.target === "next-step") {
+      // Steering input is consumed at the next step boundary already.
+      return this.ack(client, msg.reqId, true, undefined, { alreadySending: true });
+    }
+    const running = agent.status === "running";
+    let removed = false;
+    let placed = false;
+    try {
+      const result = agent.inbox.remove(itemId);
+      if (result === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+      removed = true;
+      if (running) {
+        if (typeof agent.steer !== "function") throw new Error("宿主不支持插话");
+        agent.steer(located.message);
+        placed = true;
+      } else if (typeof agent.wakeDriver === "function") {
+        // Paused/aborted turn: put the message at the head of next-turn and
+        // wake the driver past the abort (the desktop has no such API — this
+        // is the host extension the phone's 继续 button leans on).
+        agent.inbox.prepend("next-turn", located.message);
+        placed = true;
+        agent.wakeDriver(true);
+      } else if (typeof agent.steer === "function") {
+        // Fallback for hosts without the wake hook: steer re-sends + wakes.
+        agent.steer(located.message);
+        placed = true;
+      } else {
+        throw new Error("宿主不支持唤醒会话");
+      }
+      await this.pushQueueState(msg.sessionId);
+      return this.ack(client, msg.reqId, true);
+    } catch (error) {
+      this.log("warn", `work queue send-now failed: ${String(error).slice(0, 200)}`);
+      if (removed && !placed) this.restoreQueueMessage(agent, located.message);
+      try {
+        await this.pushQueueState(msg.sessionId);
+      } catch {}
+      return this.ack(client, msg.reqId, false, `立即发送失败: ${String(error).slice(0, 120)}`);
+    }
+  }
+
+  /** queue_resume: continue the queued turns of a paused (interrupted) queue. */
+  private async handleQueueResume(client: WorkClient, msg: Extract<WorkClientMessage, { type: "queue_resume" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+    const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+    if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+    const nextTurn = Array.isArray(agent.inbox.nextTurn) ? agent.inbox.nextTurn : [];
+    const first = nextTurn.find((m: any) => m && typeof m === "object");
+    if (!first) {
+      await this.pushQueueState(msg.sessionId);
+      return this.ack(client, msg.reqId, true, undefined, { empty: true });
+    }
+    try {
+      if (typeof agent.wakeDriver === "function") {
+        agent.wakeDriver(true);
+      } else {
+        // Fallback: move the head message to next-step via steer (which wakes
+        // the driver) — older runtimes without wakeDriver.
+        if (typeof agent.steer !== "function") throw new Error("宿主不支持唤醒会话");
+        const removed = agent.inbox.remove(first.id);
+        if (removed === false) {
+          await this.pushQueueState(msg.sessionId);
+          return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+        }
+        try {
+          agent.steer(first);
+        } catch (error) {
+          this.restoreQueueMessage(agent, first);
+          throw error;
+        }
+      }
+      await this.pushQueueState(msg.sessionId);
+      return this.ack(client, msg.reqId, true);
+    } catch (error) {
+      this.log("warn", `work queue resume failed: ${String(error).slice(0, 200)}`);
+      try {
+        await this.pushQueueState(msg.sessionId);
+      } catch {}
+      return this.ack(client, msg.reqId, false, `继续失败: ${String(error).slice(0, 120)}`);
+    }
+  }
+
   private sendHello(client: WorkClient): void {
     let version = "0.0.0";
     try {
@@ -1586,6 +2106,23 @@ export class WorkBridge {
         commandInputModes: true,
         coldCommandResume: true,
         commandIdempotency: true,
+        // 1.2.5: 对话内容搜索已实现但【暂不启用】——dsh 当前版本的
+        // sessionQuery 索引默认 `openAt: never`,搜索会被
+        // SESSION_QUERY_SEARCH_DISABLED 拒绝(手机端看到一坨英文报错)。
+        // 等官方把索引作为正式功能默认开启(或用户主动配置)后,把这一行改回
+        // `sessionSearch: true` 即可——App 侧的能力位门禁/静默降级路径已就位,
+        // 不需要改 App / 重装 APK。设为 false 而非删除:能力位仍在协议里,
+        // 便于灰度/测试时单点打开。
+        sessionSearch: false,
+        // 需求5: direct-child subagent directory (`subagents_req` + pushes).
+        // Legacy hosts omit the flag and the phone hides the section.
+        subagents: true,
+        // 1.2.6: host-side pending queue (dsh Agent inbox mirror). The three
+        // flags let the App gate the dock, the 继续 action, and attachment-
+        // preserving edits independently of any version string.
+        queue: true,
+        queueResume: true,
+        queueEditAttachments: true,
       },
     });
     // reconnect handshake: cards that were live when the phone dropped come
@@ -1627,6 +2164,9 @@ export class WorkBridge {
       case "session_list_req":
         void this.pushSessionList().then(() => this.ack(client, msg.reqId, true));
         return;
+      case "session_search":
+        void this.handleSessionSearch(client, msg);
+        return;
       case "session_subscribe":
         void this.handleSubscribe(client, msg);
         return;
@@ -1654,6 +2194,22 @@ export class WorkBridge {
       case "work_cancel":
         void this.handleCancel(client, msg);
         return;
+      // 1.2.6: pending queue pull + mutations (dsh Agent inbox)
+      case "queue_req":
+        void this.handleQueueReq(client, msg);
+        return;
+      case "queue_edit":
+        void this.handleQueueEdit(client, msg);
+        return;
+      case "queue_remove":
+        void this.handleQueueRemove(client, msg);
+        return;
+      case "queue_send_now":
+        void this.handleQueueSendNow(client, msg);
+        return;
+      case "queue_resume":
+        void this.handleQueueResume(client, msg);
+        return;
       case "model_catalog_req":
         void this.handleModelCatalog(client, msg);
         return;
@@ -1669,6 +2225,10 @@ export class WorkBridge {
       // 1.2.1: context-card statistics pull (read-only projection read)
       case "session_stats_req":
         void this.handleSessionStats(client, msg);
+        return;
+      // 需求5: direct-child subagent directory pull (read-only)
+      case "subagents_req":
+        void this.handleSubagents(client, msg);
         return;
       // 1.2.3: Agent-preset read for the entry-sheet title (read-only)
       case "session_preset_req":
@@ -1750,6 +2310,11 @@ export class WorkBridge {
       return this.ack(client, msg.reqId, false, "会话不存在（可能已被删除）");
     }
     this.ack(client, msg.reqId, true);
+    // 1.2.6: hand over the pending queue right after the ack — an EMPTY queue
+    // is a deliberate clear too (the dock must not keep stale rows from a
+    // previous subscription). Cold reads can take a few hundred ms, so this
+    // never delays the snapshot below.
+    void this.pushQueueState(requested);
     // 1.2.3: tell the App which Agent preset this session runs, so the entry
     // sheet title can read「会话设置（PTC 模式）」. Projection read (no agent
     // activation); a failure just leaves the App's own hint in place.
@@ -1856,6 +2421,110 @@ export class WorkBridge {
     { workspaceId: "mock-ws-empty", path: "C:\\demo\\empty-ws", title: "empty-ws" },
   ];
   private mockStreams = new Map<string, NodeJS.Timeout>();
+  /** 1.2.6 mock parity: per-session pending sends (`inbox.nextTurn` stand-in). */
+  private mockQueues = new Map<string, WorkQueueItem[]>();
+  private mockQueueSeq = 0;
+
+  // ── mock pending queue (LENS_MOCK_WORK=1 only) ─────────────────────────────
+
+  private pushMockQueueState(sessionId: string, client?: WorkClient): void {
+    const items = this.mockQueues.get(sessionId) ?? [];
+    const running = this.mockStreams.has(sessionId);
+    const revision = (this.queueRevisions.get(sessionId) ?? 0) + 1;
+    this.queueRevisions.set(sessionId, revision);
+    const frame: WorkServerMessage = {
+      type: "queue_state",
+      sessionId,
+      items: items.map((item) => ({ ...item, images: [...item.images], files: [...item.files] })),
+      paused: items.some((i) => i.placement === "queued") && !running,
+      running,
+      revision,
+    };
+    if (client) this.sendTo(client, frame);
+    else this.forward(sessionId, frame);
+  }
+
+  /** Build the mock queue row (and its durable-ref echo) from one work_send. */
+  private mockQueueItemFromSend(msg: Extract<WorkClientMessage, { type: "work_send" }>): WorkQueueItem {
+    const text = typeof msg.text === "string" ? msg.text : "";
+    const images: WorkQueueImage[] = [];
+    for (const img of Array.isArray((msg as any).images) ? (msg as any).images : []) {
+      if (!img || typeof img.data !== "string") continue;
+      const id = "mock-img-" + Buffer.from(img.data.slice(0, 24)).toString("hex").slice(0, 16);
+      images.push({ attachmentId: id, mediaType: img.mediaType ?? "image/jpeg", bytes: 0, width: 0, height: 0, ...(img.name ? { name: img.name } : {}) });
+    }
+    const files: WorkQueueFile[] = [];
+    for (const f of Array.isArray((msg as any).files) ? (msg as any).files : []) {
+      if (!f || typeof f.name !== "string") continue;
+      const id = "mock-file-" + Buffer.from(String(f.data ?? "").slice(0, 24)).toString("hex").slice(0, 16);
+      files.push({ attachmentId: id, name: f.name, bytes: 0 });
+    }
+    this.mockQueueSeq += 1;
+    return {
+      id: `mock-q-${this.mockQueueSeq}`,
+      placement: "queued",
+      text,
+      preview: queuePreview(text, images.length, files.length),
+      images,
+      files,
+      ...(msg.requestId ? { requestId: String(msg.requestId) } : {}),
+      editable: true,
+    };
+  }
+
+  /**
+   * Echo one queued mock message and stream its fabricated reply. On stream
+   * end the next queued item starts automatically (the real driver's next turn
+   * boundary), so the dev receiver exercises the whole queue lifecycle.
+   */
+  private startMockSend(sessionId: string, item: WorkQueueItem): void {
+    const content: Array<Record<string, unknown>> = [];
+    if (item.text) content.push({ type: "text", text: item.text });
+    for (const img of item.images) {
+      content.push({ type: "image", attachment: { attachmentId: img.attachmentId, mediaType: img.mediaType ?? "image/jpeg", bytes: img.bytes ?? 0, width: img.width ?? 0, height: img.height ?? 0, ...(img.name ? { name: img.name } : {}) } });
+    }
+    for (const f of item.files) {
+      content.push({ type: "file", attachment: { attachmentId: f.attachmentId, name: f.name, bytes: f.bytes ?? 0 } });
+    }
+    this.forward(sessionId, {
+      type: "session_event",
+      sessionId,
+      event: { type: "user/message", seq: -1, time: Date.now(), data: { message: { role: "user", content, source: { kind: "user", ...(item.requestId ? { rpcId: item.requestId } : {}) } } } },
+    });
+    this.forward(sessionId, { type: "session_state", sessionId, running: true });
+    this.forward(sessionId, { type: "stream_frame", sessionId, frame: { type: "start", attemptId: "mock", revision: 1, turn: 2, step: 1 } });
+    const reply = `收到「${item.text.slice(0, 40)}」。这是 mock 模式的流式回复,用来验证手机端的流式渲染、光标动画与折叠交互。包含 \`code span\` 与多行文本。`;
+    // L12: a previous stream must never keep running behind this one.
+    const prevStream = this.mockStreams.get(sessionId);
+    if (prevStream) clearInterval(prevStream);
+    let i = 0;
+    const timer = setInterval(() => {
+      if (i >= reply.length) {
+        clearInterval(timer);
+        this.mockStreams.delete(sessionId);
+        this.forward(sessionId, { type: "stream_frame", sessionId, frame: { type: "end", attemptId: "mock", revision: 1, index: reply.length, outcome: { kind: "committed", eventType: "assistant/message", seq: 99 } } });
+        this.forward(sessionId, {
+          type: "session_event",
+          sessionId,
+          event: { type: "assistant/message", seq: 99, time: Date.now(), data: { turn: 2, step: 1, message: { role: "assistant", content: [{ type: "text", text: reply }] }, usage: { inputTokens: 2100, outputTokens: reply.length } } },
+        });
+        this.forward(sessionId, { type: "session_state", sessionId, running: false, status: "completed" });
+        // 1.2.6: drain the queue like the real driver's next turn boundary.
+        const queue = this.mockQueues.get(sessionId) ?? [];
+        const next = queue.shift();
+        this.mockQueues.set(sessionId, queue);
+        if (next) this.startMockSend(sessionId, next);
+        else this.pushMockQueueState(sessionId);
+        return;
+      }
+      const step = Math.min(3 + Math.floor(Math.random() * 6), reply.length - i);
+      const piece = reply.slice(i, i + step);
+      i += step;
+      this.forward(sessionId, { type: "stream_frame", sessionId, frame: { type: "chunk", attemptId: "mock", revision: 1, index: i, time: Date.now(), chunk: { type: "text-delta", text: piece } } });
+    }, 90);
+    this.mockStreams.set(sessionId, timer);
+    this.pushMockQueueState(sessionId);
+  }
 
   private onMockMessage(client: WorkClient, msg: WorkClientMessage): void {
     switch (msg.type) {
@@ -1866,6 +2535,29 @@ export class WorkBridge {
         this.broadcast({ type: "session_list", sessions: this.mockSessions, workspaces: this.mockWorkspaces, archivedSessionIds: [] });
         this.ack(client, msg.reqId, true);
         return;
+      case "session_search": {
+        // mock parity: a deterministic content hit so the App's 内容匹配
+        // section, snippet highlight and empty/unavailable states are all
+        // exercisable without a real dsh host.
+        const q = String(msg.query ?? "").trim().toLowerCase();
+        const hits: WorkSessionSearchHit[] = [];
+        if (q) {
+          for (const s of this.mockSessions) {
+            const snippet = `…这里是 ${s.title ?? s.sessionId} 的对话内容,命中「${msg.query}」的上下文片段…`;
+            if ((s.title ?? "").toLowerCase().includes(q) || q.length >= 2) {
+              hits.push({ sessionId: s.sessionId, title: s.title, cwd: s.cwd, snippet });
+            }
+          }
+        }
+        this.sendTo(client, {
+          type: "session_search_result",
+          reqId: msg.reqId,
+          query: msg.query,
+          items: hits.slice(0, 20),
+          hasMore: hits.length > 20,
+        });
+        return;
+      }
       case "session_create": {
         if (msg.cwd && msg.workspaceId) {
           this.ack(client, msg.reqId, false, "cwd 与 workspaceId 只能传其一");
@@ -1953,6 +2645,9 @@ export class WorkBridge {
         this.ack(client, msg.reqId, true);
         const sid = msg.sessionId;
         if (!sid) return;
+        // 1.2.6 mock parity: subscribe hands over the pending queue (empty is
+        // deliberate) exactly like the live handleSubscribe push.
+        this.pushMockQueueState(sid);
         // 1.2.3 mock parity: preset rides the subscribe, like the live
         // projection read in handleSubscribe.
         const mockPreset = this.mockSessions.find((r) => r.sessionId === sid)?.preset;
@@ -2018,59 +2713,18 @@ export class WorkBridge {
           return;
         }
         this.ack(client, msg.reqId, true, undefined, { requestId: msg.requestId });
-        // echo the user message, then stream a fabricated reply.
-        // Attachments echo back in their DURABLE shape (image/file blocks
-        // carrying only an attachment ref, never bytes) so the App exercises
-        // the real history path in mock mode too — that is the path that used
-        // to degrade into a grey placeholder once the optimistic row retired.
-        const mockContent: Array<Record<string, unknown>> = [];
-        if (typeof msg.text === "string" && msg.text) mockContent.push({ type: "text", text: msg.text });
-        for (const img of (Array.isArray((msg as any).images) ? (msg as any).images : [])) {
-          if (!img || typeof img.data !== "string") continue;
-          const id = "mock-img-" + Buffer.from(img.data.slice(0, 24)).toString("hex").slice(0, 16);
-          mockContent.push({ type: "image", attachment: { attachmentId: id, mediaType: img.mediaType ?? "image/jpeg", bytes: 0, width: 0, height: 0, ...(img.name ? { name: img.name } : {}) } });
+        // 1.2.6 mock parity: a send while a mock stream is running lands in the
+        // pending queue (the real host's inbox.nextTurn) instead of hijacking
+        // the stream; `startMockSend` drains it when the reply finishes.
+        const item = this.mockQueueItemFromSend(msg);
+        if (this.mockStreams.has(sid)) {
+          const queue = this.mockQueues.get(sid) ?? [];
+          queue.push(item);
+          this.mockQueues.set(sid, queue);
+          this.pushMockQueueState(sid);
+          return;
         }
-        for (const f of (Array.isArray((msg as any).files) ? (msg as any).files : [])) {
-          if (!f || typeof f.name !== "string") continue;
-          const id = "mock-file-" + Buffer.from(String(f.data ?? "").slice(0, 24)).toString("hex").slice(0, 16);
-          mockContent.push({ type: "file", attachment: { attachmentId: id, name: f.name, bytes: 0 } });
-        }
-        this.forward(sid, {
-          type: "session_event",
-          sessionId: sid,
-          event: { type: "user/message", seq: -1, time: Date.now(), data: { message: { role: "user", content: mockContent, source: { kind: "user", rpcId: msg.requestId } } } },
-        });
-        this.forward(sid, { type: "session_state", sessionId: sid, running: true });
-        this.forward(sid, { type: "stream_frame", sessionId: sid, frame: { type: "start", attemptId: "mock", revision: 1, turn: 2, step: 1 } });
-        const reply = `收到「${msg.text.slice(0, 40)}」。这是 mock 模式的流式回复,用来验证手机端的流式渲染、光标动画与折叠交互。包含 \`code span\` 与多行文本。`;
-        // L12: a second work_send to the same session used to overwrite the
-        // map entry and leak the previous interval (it kept streaming and its
-        // completion callback deleted the NEW timer's entry)
-        const prevStream = this.mockStreams.get(sid);
-        if (prevStream) {
-          clearInterval(prevStream);
-          this.mockStreams.delete(sid);
-        }
-        let i = 0;
-        const timer = setInterval(() => {
-          if (i >= reply.length) {
-            clearInterval(timer);
-            this.mockStreams.delete(sid);
-            this.forward(sid, { type: "stream_frame", sessionId: sid, frame: { type: "end", attemptId: "mock", revision: 1, index: reply.length, outcome: { kind: "committed", eventType: "assistant/message", seq: 99 } } });
-            this.forward(sid, {
-              type: "session_event",
-              sessionId: sid,
-              event: { type: "assistant/message", seq: 99, time: Date.now(), data: { turn: 2, step: 1, message: { role: "assistant", content: [{ type: "text", text: reply }] }, usage: { inputTokens: 2100, outputTokens: reply.length } } },
-            });
-            this.forward(sid, { type: "session_state", sessionId: sid, running: false, status: "completed" });
-            return;
-          }
-          const step = Math.min(3 + Math.floor(Math.random() * 6), reply.length - i);
-          const piece = reply.slice(i, i + step);
-          i += step;
-          this.forward(sid, { type: "stream_frame", sessionId: sid, frame: { type: "chunk", attemptId: "mock", revision: 1, index: i, time: Date.now(), chunk: { type: "text-delta", text: piece } } });
-        }, 90);
-        this.mockStreams.set(sid, timer);
+        this.startMockSend(sid, item);
         return;
       }
       case "work_cancel": {
@@ -2082,6 +2736,89 @@ export class WorkBridge {
           this.forward(msg.sessionId, { type: "stream_frame", sessionId: msg.sessionId, frame: { type: "end", attemptId: "mock", revision: 1, index: 0, outcome: { kind: "abandoned" } } });
           this.forward(msg.sessionId, { type: "session_state", sessionId: msg.sessionId, running: false, status: "interrupted" });
         }
+        // 1.2.6 mock parity: cancel keeps the queue (paused) exactly like
+        // sc.cancel({keepInbox:true}) on the real host.
+        this.pushMockQueueState(msg.sessionId);
+        return;
+      }
+      case "queue_req": {
+        if (client.sessionId !== msg.sessionId) {
+          this.ack(client, msg.reqId, false, "未订阅该会话");
+          return;
+        }
+        this.pushMockQueueState(msg.sessionId, client);
+        this.ack(client, msg.reqId, true);
+        return;
+      }
+      case "queue_edit": {
+        const text = typeof msg.text === "string" ? msg.text.trim() : "";
+        const queue = this.mockQueues.get(msg.sessionId) ?? [];
+        const item = queue.find((i) => i.id === msg.itemId);
+        if (!item) {
+          this.ack(client, msg.reqId, false, "该消息已不在队列中");
+          return;
+        }
+        if (!text) {
+          this.ack(client, msg.reqId, false, "消息内容不能为空");
+          return;
+        }
+        item.text = text;
+        item.preview = queuePreview(text, item.images.length, item.files.length);
+        this.pushMockQueueState(msg.sessionId);
+        this.ack(client, msg.reqId, true);
+        return;
+      }
+      case "queue_remove": {
+        const queue = this.mockQueues.get(msg.sessionId) ?? [];
+        const next = queue.filter((i) => i.id !== msg.itemId);
+        if (next.length === queue.length) {
+          this.ack(client, msg.reqId, false, "该消息已不在队列中");
+          return;
+        }
+        this.mockQueues.set(msg.sessionId, next);
+        this.pushMockQueueState(msg.sessionId);
+        this.ack(client, msg.reqId, true);
+        return;
+      }
+      case "queue_send_now": {
+        const queue = this.mockQueues.get(msg.sessionId) ?? [];
+        const index = queue.findIndex((i) => i.id === msg.itemId);
+        if (index < 0) {
+          this.ack(client, msg.reqId, false, "该消息已不在队列中");
+          return;
+        }
+        const item = queue[index] as WorkQueueItem;
+        if (this.mockStreams.has(msg.sessionId)) {
+          // running: raise it to the head (mock has no real steering)
+          queue.splice(index, 1);
+          queue.unshift(item);
+          this.mockQueues.set(msg.sessionId, queue);
+          this.pushMockQueueState(msg.sessionId);
+          this.ack(client, msg.reqId, true);
+          return;
+        }
+        queue.splice(index, 1);
+        this.mockQueues.set(msg.sessionId, queue);
+        this.startMockSend(msg.sessionId, item);
+        this.ack(client, msg.reqId, true);
+        return;
+      }
+      case "queue_resume": {
+        const queue = this.mockQueues.get(msg.sessionId) ?? [];
+        if (queue.length === 0) {
+          this.pushMockQueueState(msg.sessionId);
+          this.ack(client, msg.reqId, true, undefined, { empty: true });
+          return;
+        }
+        if (this.mockStreams.has(msg.sessionId)) {
+          this.pushMockQueueState(msg.sessionId);
+          this.ack(client, msg.reqId, true);
+          return;
+        }
+        const next = queue.shift() as WorkQueueItem;
+        this.mockQueues.set(msg.sessionId, queue);
+        this.startMockSend(msg.sessionId, next);
+        this.ack(client, msg.reqId, true);
         return;
       }
       case "commands_list":
@@ -2185,6 +2922,18 @@ export class WorkBridge {
           ttftSteps: 11,
           decodeMs: 17500,
           decodeTokens: 3535,
+        });
+        return;
+      // 需求5 mock parity: one running + one finished child so the directory
+      // card renders both states in the standalone smoke receiver.
+      case "subagents_req":
+        this.ack(client, msg.reqId, true, undefined, {
+          subagents: [
+            { id: "mock-sub-1", label: "调研登录页崩溃", mode: "continuable", running: true, activity: "running", hasChildren: false },
+            { id: "mock-sub-2", label: "修复依赖版本", mode: "one-shot", running: false, activity: "inactive", hasChildren: false },
+            { id: "mock-sub-3", label: "汇总改动", mode: "continuable", running: false, activity: "inactive", hasChildren: true },
+          ],
+          parentAvailable: true,
         });
         return;
       // 1.2.3 mock parity: session_create echoed a preset; the settings sheet
@@ -2317,6 +3066,107 @@ export class WorkBridge {
       }
     }
     return [];
+  }
+
+  /**
+   * 1.2.5: dialogue-content search delegated to the host's own
+   * sessionController.search — read-only, never activates a matching cold
+   * session (the provider walks persisted logs). Results carry sessionId +
+   * snippet only; title/cwd are joined from the session list so the phone can
+   * render sessions it never opened. A newer search from the same client
+   * aborts the previous one (two overlapping cold-log walks would burn the
+   * host's provider-call budget for nothing).
+   */
+  private async handleSessionSearch(client: WorkClient, msg: Extract<WorkClientMessage, { type: "session_search" }>): Promise<void> {
+    const query = String(msg.query ?? "").trim();
+    if (!query) {
+      this.ack(client, msg.reqId, false, "搜索关键词不能为空");
+      return;
+    }
+    const sendResult = (
+      items: WorkSessionSearchHit[],
+      hasMore: boolean,
+      extra?: { unavailable?: true; error?: string },
+    ) => {
+      this.sendTo(client, {
+        type: "session_search_result",
+        reqId: msg.reqId,
+        query,
+        items,
+        hasMore,
+        ...(extra?.unavailable ? { unavailable: true as const } : {}),
+        ...(extra?.error ? { error: extra.error } : {}),
+      });
+    };
+    const sc = await this.awaitController();
+    if (!sc || typeof sc.search !== "function") {
+      sendResult([], false, { unavailable: true });
+      return;
+    }
+    // a newer search supersedes this one (cancel the in-flight walk)
+    client.searchAbort?.abort();
+    const ac = new AbortController();
+    client.searchAbort = ac;
+    const timer = setTimeout(() => ac.abort(), 10_000);
+    const unref = (timer as unknown as { unref?: () => void }).unref;
+    if (typeof unref === "function") unref.call(timer);
+    try {
+      // 2026-12-07 实测修正:暴露给插件的 sessionController.search 是 Remote
+      // 包装层(asar dsh-api-session-controller/lib/index.js `async search(request,
+      // signal)` → `this.listState.search(request.query, signal)`),query 装在
+      // request 对象里。直接传字符串会让 request.query===undefined → dsh 内部
+      // normalizeSearchQuery(undefined).trim() 抛 TypeError(手机端看到「Type
+      // error: cannot read properties of undefined reading trim」)。dsh caps the
+      // query at 500 UTF-16 units and the result at 20 sessions.
+      const res = (await sc.search({ query: query.slice(0, 500) }, ac.signal)) as any;
+      const rawItems = Array.isArray(res?.items) ? res.items : [];
+      // title/cwd join: sc.list() is cold-cheap (headers + projection cache)
+      const rows = new Map<string, { title?: string; cwd?: string }>();
+      try {
+        const listed = await sc.list();
+        for (const it of this.extractItems(listed)) {
+          const sid = String(it?.sessionId ?? it?.id ?? "");
+          if (!sid) continue;
+          const pTitle = it?.projections?.values?.title;
+          const title = typeof pTitle === "string" && pTitle.trim() ? pTitle.trim() : undefined;
+          const cwd = typeof it?.cwd === "string" && it.cwd ? it.cwd : undefined;
+          rows.set(sid, { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) });
+        }
+      } catch {
+        // a list failure only costs the title/cwd hints, never the hits
+      }
+      const items: WorkSessionSearchHit[] = [];
+      for (const hit of rawItems) {
+        const sid = String(hit?.sessionId ?? "");
+        if (!sid) continue;
+        const row = rows.get(sid);
+        items.push({
+          sessionId: sid,
+          ...(row?.title ? { title: row.title } : {}),
+          ...(row?.cwd ? { cwd: row.cwd } : {}),
+          snippet: String(hit?.snippet ?? ""),
+        });
+      }
+      if (client.searchAbort !== ac) return; // superseded while joining
+      sendResult(items, res?.hasMore === true);
+    } catch (error) {
+      if (client.searchAbort !== ac) return; // superseded: stay silent
+      const text = String(error);
+      if (/session search is unavailable/i.test(text)) {
+        // deployment does not mount dsh's sessionQuery provider
+        sendResult([], false, { unavailable: true });
+        return;
+      }
+      if (ac.signal.aborted) {
+        sendResult([], false, { error: "搜索超时" });
+        return;
+      }
+      this.log("warn", `work session search failed: ${text.slice(0, 200)}`);
+      sendResult([], false, { error: text.slice(0, 160) });
+    } finally {
+      clearTimeout(timer);
+      if (client.searchAbort === ac) client.searchAbort = undefined;
+    }
   }
 
   private async pushSessionList(): Promise<void> {
@@ -3327,6 +4177,10 @@ export class WorkBridge {
       // observed through turn/end reason:interrupted downstream
       await sc.cancel({ sessionId: msg.sessionId }, AbortSignal.timeout(15_000));
       this.log("info", `work cancel → session ${msg.sessionId.slice(0, 8)}`);
+      // 1.2.6: cancel keeps the inbox (keepInbox:true) — the queued turns are
+      // now paused until an explicit resume. The status flip also pushes, but
+      // this covers a runtime that retires the agent without an event.
+      this.scheduleQueuePush(msg.sessionId);
       return this.ack(client, msg.reqId, true);
     } catch (error) {
       const lastError = String(error);
@@ -3874,6 +4728,175 @@ export class WorkBridge {
       const lastError = String(error);
       this.log("warn", `work session stats failed: ${lastError.slice(0, 200)}`);
       return this.ack(client, msg.reqId, false, `统计读取失败: ${lastError.slice(0, 160)}`);
+    }
+  }
+
+  // ── 需求5: subagent directory ───────────────────────────────────────────────
+
+  /** The host's subagent service (lazily read; undefined on legacy hosts). */
+  private subagentsService(): any {
+    try {
+      return (this.ctx as Record<string, any>).get?.("subagents");
+    } catch {
+      return undefined;
+    }
+  }
+
+  private agentsService(): any {
+    try {
+      return (this.ctx as Record<string, any>).get?.("agents");
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Map catalog/descendant rows to the wire shape. `running` is refined through
+   * `agents.get(id).status` because `activity:"running"` only means the child
+   * session is alive, not that its agent is executing; when the agents service
+   * is unavailable we degrade to the activity flag.
+   *
+   * `kind` is enforced only when present: `listDescendants` rows carry
+   * `kind:"child"|"diagnostic"`, while a service-provided `listChildren` (some
+   * dsh builds) returns bare catalog rows with no `kind` field.
+   */
+  private mapSubagentRows(listed: unknown): WorkSubagentRow[] {
+    if (!Array.isArray(listed)) return [];
+    const agents = this.agentsService();
+    const rows: WorkSubagentRow[] = [];
+    for (const entry of listed) {
+      const child = entry as Record<string, any> | null | undefined;
+      if (!child || typeof child !== "object") continue;
+      if (child.kind !== undefined && child.kind !== "child") continue;
+      const id = typeof child.id === "string" ? child.id : "";
+      if (!id) continue;
+      const activity = child.activity === "running" || child.activity === "inactive" ? child.activity : undefined;
+      const mode = child.mode === "one-shot" || child.mode === "continuable" ? child.mode : undefined;
+      let running: boolean | undefined;
+      try {
+        const live = agents?.get?.(id);
+        if (live && typeof live.status === "string") running = live.status === "running";
+      } catch {
+        // fall through to the activity-derived value
+      }
+      if (running === undefined && activity) running = activity === "running";
+      rows.push({
+        id,
+        ...(typeof child.label === "string" && child.label ? { label: child.label } : {}),
+        ...(mode ? { mode } : {}),
+        ...(running !== undefined ? { running } : {}),
+        ...(activity ? { activity } : {}),
+        ...(typeof child.hasChildren === "boolean" ? { hasChildren: child.hasChildren } : {}),
+      });
+    }
+    return rows;
+  }
+
+  /**
+   * Does this host expose a listing method we understand? Current dsh has
+   * `SubagentRuntime.listDescendants`; some builds expose `listChildren`.
+   */
+  private subagentListingAvailable(svc: any): boolean {
+    return !!svc && (typeof svc.listChildren === "function" || typeof svc.listDescendants === "function");
+  }
+
+  private async listSubagentRows(parentSessionId: string): Promise<WorkSubagentRow[] | null> {
+    const svc = this.subagentsService();
+    if (!this.subagentListingAvailable(svc)) return null;
+    const signal = AbortSignal.timeout(3_000);
+    if (typeof svc.listChildren === "function") {
+      const listed = await svc.listChildren(parentSessionId, signal);
+      return this.mapSubagentRows(listed);
+    }
+    // listDescendants walks the whole tree in pre-order: keep direct children
+    // only (depth 1 / matching parentId); diagnostics are dropped by the mapper.
+    const listed = await svc.listDescendants(parentSessionId, signal);
+    const direct = Array.isArray(listed)
+      ? listed.filter((entry: any) => entry && (entry.depth === 1 || entry.parentId === parentSessionId))
+      : [];
+    return this.mapSubagentRows(direct);
+  }
+
+  /** Derive (parent, child) from either lifecycle payload shape. */
+  private subagentPairFromEvent(info: any, second?: any): { parent?: string; child?: string } {
+    // current dsh: one SubagentRunInfo { parentSessionId, id }
+    const infoParent = typeof info?.parentSessionId === "string" ? info.parentSessionId : undefined;
+    const infoChild = typeof info?.id === "string" ? info.id : typeof info?.childSessionId === "string" ? info.childSessionId : undefined;
+    if (infoParent && infoChild) return { parent: infoParent, child: infoChild };
+    // older shape: (parentAgent, childAgent) — prefer the subscribed one as parent
+    const a = agentSessionId(info);
+    const b = agentSessionId(second);
+    if (a && b) {
+      const parent = this.hasSubscriber(a) ? a : this.hasSubscriber(b) ? b : a;
+      return { parent, child: parent === a ? b : a };
+    }
+    const parent = infoParent ?? a;
+    const child = infoChild ?? b;
+    return { ...(parent ? { parent } : {}), ...(child ? { child } : {}) };
+  }
+
+  /**
+   * `subagents_req`: read-only directory pull. Refuses to serve a session this
+   * connection is not subscribed to (a paired phone must not enumerate another
+   * session's children). Every host failure answers ok:false — never throws.
+   */
+  private async handleSubagents(client: WorkClient, msg: Extract<WorkClientMessage, { type: "subagents_req" }>): Promise<void> {
+    if (!msg.sessionId || client.sessionId !== msg.sessionId) {
+      return this.ack(client, msg.reqId, false, "只能查询当前已订阅会话的子代理");
+    }
+    const svc = this.subagentsService();
+    if (!this.subagentListingAvailable(svc)) {
+      return this.ack(client, msg.reqId, false, "旧版电脑端插件不支持子代理目录");
+    }
+    try {
+      const rows = (await this.listSubagentRows(msg.sessionId)) ?? [];
+      return this.ack(client, msg.reqId, true, undefined, {
+        subagents: rows,
+        parentAvailable: !!this.resolveAgent(msg.sessionId),
+      });
+    } catch (error) {
+      const reason = String((error as Record<string, any>)?.message ?? error ?? "");
+      this.log("warn", `work subagents list failed: ${reason.slice(0, 200)}`);
+      return this.ack(client, msg.reqId, false, `子代理目录读取失败: ${reason.slice(0, 160)}`);
+    }
+  }
+
+  /** Debounced directory push for one parent session (only if subscribed). */
+  private scheduleSubagentsPush(parentSessionId: string): void {
+    if (!parentSessionId) return;
+    const existing = this.subagentPushTimers.get(parentSessionId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.subagentPushTimers.delete(parentSessionId);
+      void this.pushSubagents(parentSessionId);
+    }, 200);
+    const unref = (timer as unknown as { unref?: () => void }).unref;
+    if (typeof unref === "function") unref.call(timer);
+    this.subagentPushTimers.set(parentSessionId, timer);
+  }
+
+  /** Recompute + forward the directory to subscribers of the parent session. */
+  private async pushSubagents(parentSessionId: string): Promise<void> {
+    let hasSubscriber = false;
+    for (const c of this.clients) {
+      if (c.sessionId === parentSessionId && c.ws.readyState === c.ws.OPEN) {
+        hasSubscriber = true;
+        break;
+      }
+    }
+    if (!hasSubscriber || !this.enabled()) return;
+    try {
+      const rows = await this.listSubagentRows(parentSessionId);
+      if (rows === null) return; // host lacks the service — nothing to say
+      if (!this.enabled()) return;
+      this.forward(parentSessionId, {
+        type: "subagents",
+        sessionId: parentSessionId,
+        subagents: rows,
+        parentAvailable: !!this.resolveAgent(parentSessionId),
+      });
+    } catch (error) {
+      this.log("warn", `work subagents push failed: ${String(error).slice(0, 160)}`);
     }
   }
 

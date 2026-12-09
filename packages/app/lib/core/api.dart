@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -657,22 +658,24 @@ class LensStore {
 
   // ── 工作标签页定位条左右位置 ──────────────────────────────────────────────
   // String 枚举（'left'/'right'）保持 prefs 可读，与 themeMode/uploadQuality
-  // 同款约定；未知存储值（未来档位、脏数据）一律退化 left。
+  // 同款约定；未知存储值（未来档位、脏数据）一律退化 right。
   static const _kWorkRailSide = 'lens.workRailSide';
   static const workRailSideLeft = 'left';
   static const workRailSideRight = 'right';
 
-  /// 定位条吸附边：默认左侧；显式选择永久生效，非法值退化 left。
+  /// 定位条吸附边：默认右侧；显式选择永久生效，非法值退化 right。
+  /// 设置键名与枚举值不变——老用户已显式存 'left' 的仍是 left，只有从未
+  /// 显式选过的才落到新的默认右，无需迁移。
   String get workRailSide {
     final v = _prefs.getString(_kWorkRailSide);
-    if (v == workRailSideRight) return workRailSideRight;
-    return workRailSideLeft;
+    if (v == workRailSideLeft) return workRailSideLeft;
+    return workRailSideRight;
   }
 
-  /// 白名单写入：非法值按 left 落盘（调用方不必先校验）。
+  /// 白名单写入：非法值按 right 落盘（调用方不必先校验）。
   Future<void> setWorkRailSide(String v) => _prefs.setString(
     _kWorkRailSide,
-    v == workRailSideRight ? workRailSideRight : workRailSideLeft,
+    v == workRailSideLeft ? workRailSideLeft : workRailSideRight,
   );
 
   // ── 工作页定位条总开关 & 压缩段裁剪 ────────────────────────────────────────
@@ -692,6 +695,76 @@ class LensStore {
       _prefs.getBool(_kWorkRailSkipCompacted) ?? true;
   Future<void> setWorkRailSkipCompacted(bool v) =>
       _prefs.setBool(_kWorkRailSkipCompacted, v);
+
+  // ── 提醒与后台 (Settings → 提醒与后台; A6) ─────────────────────────────────
+  // 四个偏好各管一件事：
+  //   backgroundActivityEnabled — 离开 App 是否保持连接（Android 前台服务）；
+  //   notifySessionDone          — 会话完成时是否发通知栏提醒；
+  //   notifySilentInForeground   — 前台时不提醒（默认开，见契约 #5）；
+  //   notifySoundUri             — null=系统默认，''=静音，其它=铃声 Uri。
+  // bool 项未落盘一律按默认值；通知铃声串不校验内容（Uri 形态由系统解析）。
+  static const _kBackgroundActivity = 'lens.backgroundActivity';
+  static const _kNotifySessionDone = 'lens.notifySessionDone';
+  static const _kNotifySilentInForeground = 'lens.notifySilentInForeground';
+  static const _kNotifySoundUri = 'lens.notifySoundUri';
+  /// 旧键（2026-12-06 的「前台也提醒」）：语义与新键相反，只用于读迁移。
+  static const _kLegacyNotifyInForeground = 'lens.notifyInForeground';
+
+  /// 后台活动总开关：默认关（老行为——离开 App 即断连）。开启后由
+  /// BackgroundService 拉起前台服务，退后台仍维持工作页连接与处理。
+  /// 读取用 `_prefs.get` + 类型判断：脏数据（历史遗留/外部写入的类型错误）
+  /// 退化为默认值，而不是让 SharedPreferences 的强转抛异常。
+  bool get backgroundActivityEnabled {
+    final v = _prefs.get(_kBackgroundActivity);
+    return v is bool ? v : false;
+  }
+  Future<void> setBackgroundActivityEnabled(bool v) =>
+      _prefs.setBool(_kBackgroundActivity, v);
+
+  /// 消息提醒总开关：默认开（用户要求任何会话完成都提醒，只是默认仅
+  /// 后台发；前台是否也发由 notifySilentInForeground 控制）。
+  bool get notifySessionDone {
+    final v = _prefs.get(_kNotifySessionDone);
+    return v is bool ? v : true;
+  }
+  Future<void> setNotifySessionDone(bool v) =>
+      _prefs.setBool(_kNotifySessionDone, v);
+
+  /// 前台时不提醒：默认开（true）——App 正在前台时默认不弹通知，避免打断。
+  ///
+  /// 2026-12-06 起的旧键 `lens.notifyInForeground`（「前台也提醒」，默认关）
+  /// 语义与本键正好相反。为不改变老用户的实际行为，只做**读取迁移**：
+  /// 新键已落盘 → 用新键；否则旧键存在 → 取反（老用户没动过 = 前台不提醒
+  /// = true，与新默认值一致；老用户显式开了「前台也提醒」→ false）；
+  /// 两个都没有 → 默认 true。旧键在读取后即删除，避免下次再取反回来。
+  bool get notifySilentInForeground {
+    final v = _prefs.get(_kNotifySilentInForeground);
+    if (v is bool) return v;
+    final legacy = _prefs.get(_kLegacyNotifyInForeground);
+    if (legacy is bool) {
+      // 迁移即定稿：删旧键、写新键，之后读写只有一套语义。
+      unawaited(_prefs.setBool(_kNotifySilentInForeground, !legacy));
+      unawaited(_prefs.remove(_kLegacyNotifyInForeground));
+      return !legacy;
+    }
+    return true;
+  }
+
+  Future<void> setNotifySilentInForeground(bool v) async {
+    // 旧键必须清掉：否则它会在下次读取时把新值取反覆盖回去。
+    if (_prefs.containsKey(_kLegacyNotifyInForeground)) {
+      await _prefs.remove(_kLegacyNotifyInForeground);
+    }
+    await _prefs.setBool(_kNotifySilentInForeground, v);
+  }
+
+  /// 提醒铃声：null=系统默认；''=静音；其它为系统铃声选择器返回的 Uri。
+  String? get notifySoundUri {
+    final v = _prefs.get(_kNotifySoundUri);
+    return v is String ? v : null;
+  }
+  Future<void> setNotifySoundUri(String? v) =>
+      v == null ? _prefs.remove(_kNotifySoundUri) : _prefs.setString(_kNotifySoundUri, v);
 
   // ── theme mode (Settings → 显示; R6 浅色模式三档) ──────────────────────────
   // String enum ('system'/'light'/'dark') so prefs stay human-readable, same

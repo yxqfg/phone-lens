@@ -171,6 +171,20 @@ export class ViewHub {
    */
   private previewState: "on" | "off" | "offline" = "off";
   private stallTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Host→view binary fan-out is paused (the web UI is pairing a SECOND phone
+   * and must keep the QR card visible). ONLY the preview stops: ingestFrame
+   * still refreshes lastFrame/lastFrameAt/fps, so the active phone's socket,
+   * capture injection and the devices list stay untouched. The flag is
+   * hub-wide, not per-view (every window sees the same stream_paused).
+   */
+  private viewPaused = false;
+  /**
+   * The view is in its add-device flow. The next camera uplink that is NOT
+   * the active device becomes the active one (the freshly paired phone takes
+   * the hot seat); a reconnect of the SAME active phone must not clear it.
+   */
+  private addDeviceMode = false;
 
   constructor(
     private readonly config: LensConfig,
@@ -212,6 +226,10 @@ export class ViewHub {
   // ── camera side ───────────────────────────────────────────────────────────
 
   attachCamera(deviceId: string, ws: WebSocket, name: string): void {
+    // remember the hot seat BEFORE kicking a previous ws for this deviceId:
+    // detachCamera clears activeDeviceId, and a reconnect of the SAME active
+    // phone must not look like "a different device appeared" (add-device mode)
+    const wasActive = this.activeDeviceId === deviceId;
     const prev = this.cameras.get(deviceId);
     if (prev) {
       this.log("warn", `camera re-attach: kicking previous ws for ${deviceId.slice(0, 8)}`);
@@ -222,6 +240,15 @@ export class ViewHub {
     }
     const cam: CamState = { ws, name, meta: {}, helloSeen: false, lastFrame: null, lastFrameAt: 0, lastSeenAt: Date.now(), frameCount: 0, windowStart: Date.now(), measuredFps: 0 };
     this.cameras.set(deviceId, cam);
+    if (this.addDeviceMode && !wasActive && deviceId !== this.activeDeviceId) {
+      // add-device flow: the phone that just completed pairing takes over as
+      // the active device and the paused preview resumes on IT. A reconnect
+      // of the SAME active phone must NOT clear the mode — the user may still
+      // be waiting for the new phone to scan.
+      this.selectDevice(deviceId);
+      this.addDeviceMode = false;
+      this.setViewPaused(false);
+    }
     if (this.activeDeviceId === null) {
       this.activeDeviceId = deviceId;
       this.preferredDeviceId = deviceId;
@@ -494,8 +521,13 @@ export class ViewHub {
     // only the ACTIVE device drives the view; others just keep their own state
     if (this.activeDeviceId === deviceId) {
       this.markPreviewActive();
-      for (const view of this.views) {
-        if (view.readyState === view.OPEN) view.send(frame, { binary: true });
+      // paused (add-device flow): keep lastFrame/lastFrameAt/fps fresh so the
+      // resume replay is current and captures still work — only the fan-out
+      // to views stops
+      if (!this.viewPaused) {
+        for (const view of this.views) {
+          if (view.readyState === view.OPEN) view.send(frame, { binary: true });
+        }
       }
     }
   }
@@ -584,6 +616,12 @@ export class ViewHub {
     ws.on("close", (code, reason) => {
       this.log("warn", `view ws closed: code=${code} reason=${reason.toString("utf8") || "-"} (views left: ${this.views.size - 1})`);
       this.views.delete(ws);
+      if (this.views.size === 0) {
+        // no window is left to own the add-device flow: never leave the phone
+        // paused or the next view stuck in a phantom add-device mode
+        this.viewPaused = false;
+        this.addDeviceMode = false;
+      }
     });
     // ws contract: an unhandled "error" emission THROWS (EventEmitter rule) and
     // can take the whole host down — a malformed/oversized frame is enough.
@@ -606,6 +644,10 @@ export class ViewHub {
         hooks.onRenameDevice?.(msg.deviceId, msg.name);
       } else if (msg.type === "refresh_pairing") {
         hooks.onRefreshPairing?.();
+      } else if (msg.type === "set_view_paused") {
+        this.setViewPaused(Boolean(msg.on));
+      } else if (msg.type === "set_add_device_mode") {
+        this.setAddDeviceMode(Boolean(msg.on));
       }
     });
     const active = this.activeCam();
@@ -622,9 +664,13 @@ export class ViewHub {
     // canvas/placeholder instead of guessing (reason carries the offline
     // verdict so a mid-incident reload still says "connection lost")
     ws.send(JSON.stringify({ type: "preview_state", on: this.previewState === "on", ...(this.previewState === "offline" ? { reason: "offline" } : {}) } satisfies ViewServerMessage));
-    // only replay a cached frame while the stream is confirmed fresh; a stale
-    // frame would flash an old picture before the "preview off" state lands
-    if (this.previewState === "on" && active?.lastFrame && ws.readyState === ws.OPEN) ws.send(active.lastFrame, { binary: true });
+    // paused fan-out is hub-wide, not per-view: a second window must render
+    // "取景已暂停" immediately instead of waiting for the next broadcast
+    ws.send(JSON.stringify({ type: "stream_paused", on: this.viewPaused } satisfies ViewServerMessage));
+    // only replay a cached frame while the stream is confirmed fresh AND not
+    // paused; a stale frame would flash an old picture before the "preview
+    // off"/"paused" state lands
+    if (!this.viewPaused && this.previewState === "on" && active?.lastFrame && ws.readyState === ws.OPEN) ws.send(active.lastFrame, { binary: true });
   }
 
   viewCount(): number {
@@ -651,6 +697,25 @@ export class ViewHub {
     this.pushActiveFrameToViews();
   }
 
+  /**
+   * Pause/resume ONLY the host→view binary fan-out (add-device flow). The
+   * phone's uplink is untouched: frames keep landing in lastFrame, so capture
+   * injection and the devices list stay live. Resume replays the current frame
+   * right away instead of waiting for the next phone frame.
+   */
+  setViewPaused(on: boolean): void {
+    this.viewPaused = on;
+    this.broadcastToViews({ type: "stream_paused", on });
+    if (!on) this.pushActiveFrameToViews();
+    this.log("info", on ? "view stream paused (add-device)" : "view stream resumed");
+  }
+
+  /** Enter/leave the view's add-device flow (auto-switch on the next uplink). */
+  setAddDeviceMode(on: boolean): void {
+    this.addDeviceMode = on;
+    this.log("info", `add-device mode ${on ? "on" : "off"}`);
+  }
+
   /** Send one control message to a specific phone uplink. */
   private sendControl(deviceId: string, msg: CameraControl): void {
     const cam = this.cameras.get(deviceId);
@@ -659,10 +724,10 @@ export class ViewHub {
 
   private pushActiveFrameToViews(): void {
     const active = this.activeCam();
-    // replay the cached frame only when the preview is confirmed streaming;
-    // otherwise views would briefly show an old picture before the stall
-    // watchdog reports "preview off"
-    if (this.previewState === "on" && active?.lastFrame) {
+    // replay the cached frame only when the preview is confirmed streaming and
+    // the fan-out is not paused; otherwise views would briefly show an old
+    // picture before the stall watchdog reports "preview off"
+    if (!this.viewPaused && this.previewState === "on" && active?.lastFrame) {
       for (const view of this.views) {
         if (view.readyState === view.OPEN) view.send(active.lastFrame, { binary: true });
       }

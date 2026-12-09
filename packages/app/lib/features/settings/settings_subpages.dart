@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/api.dart';
+import '../../core/background_service.dart';
 import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
+import '../../core/notification_service.dart';
 import '../pair/pair_screen.dart';
 import '../work/work_presets.dart';
 import '../work/work_screen.dart' show showNewSessionModeSheet;
@@ -13,6 +17,29 @@ import 'settings_screen.dart' show SectionHeader;
 
 /// The settings screen collapsed into a few entry points; each page here
 /// keeps the original tiles and behaviour verbatim, just regrouped.
+
+/// 版本归一化（App 侧本地实现，与 host 的 normalizeVersion 同规则，契约 #8）：
+/// 去首尾空白 → 去前导 v/V → 截断 +build → 取前三段 → 非数字按 0 → 补足三段。
+/// 这样 "v1.2.3"、"1.2.3+39"、"V1.2" 都归一到 "1.2.3"/"1.2.0"，两端比较不再
+/// 因为前缀/构建号误报不一致。
+String normalizeVersionLabel(String raw) {
+  var s = raw.trim();
+  if (s.startsWith('v') || s.startsWith('V')) s = s.substring(1);
+  final plus = s.indexOf('+');
+  if (plus >= 0) s = s.substring(0, plus);
+  final parts = s.split('.');
+  final out = <int>[];
+  for (var i = 0; i < 3; i++) {
+    out.add(i < parts.length ? (int.tryParse(parts[i].trim()) ?? 0) : 0);
+  }
+  return out.join('.');
+}
+
+/// 版本显示：统一 "v"+归一化版本；空值显示 "—"。
+String formatVersionLabel(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return '—';
+  return 'v${normalizeVersionLabel(raw)}';
+}
 
 /// 连接与配对 — device list, add-pairing, auto-select fallback.
 class ConnectionSettingsPage extends StatefulWidget {
@@ -204,10 +231,13 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
                 if (activeId != null)
                   Builder(
                     builder: (ctx) {
+                      // 归一化后再比较：host 版本可能带 v 前缀/构建号，
+                      // App 版本不带，直接字符串比较会误报两端不一致。
                       final mismatch =
                           _hostVersion != null &&
                           _appVersion != null &&
-                          _hostVersion != _appVersion;
+                          normalizeVersionLabel(_hostVersion!) !=
+                              normalizeVersionLabel(_appVersion!);
                       return ListTile(
                         dense: true,
                         leading: Icon(
@@ -235,7 +265,7 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
                               )
                             : null,
                         trailing: Text(
-                          _hostVersion ?? '—',
+                          formatVersionLabel(_hostVersion),
                           style: TextStyle(
                             color: PLColors.of(ctx).textSecondary,
                           ),
@@ -890,10 +920,10 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
   /// 省得为"关没关"再进一层。
   String _railSummary() {
     if (!widget.store.workRailEnabled) return '已关闭';
-    final side = widget.store.workRailSide == LensStore.workRailSideRight
-        ? '右侧'
-        : '左侧';
-    final compact = widget.store.workRailSkipCompacted ? '压缩前不占刻度' : '全部历史占刻度';
+    final side = widget.store.workRailSide == LensStore.workRailSideLeft
+        ? '左侧'
+        : '右侧';
+    final compact = widget.store.workRailSkipCompacted ? '压缩前不进轮次列表' : '全部历史进轮次列表';
     return '$side · $compact';
   }
 
@@ -1006,6 +1036,22 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
             onTap: () => Navigator.of(context).push(
               MaterialPageRoute(
                 builder: (_) => RailSettingsPage(
+                  store: widget.store,
+                  onChanged: widget.onChanged,
+                ),
+              ),
+            ),
+          ),
+          // 提醒与后台收进工作子设置(2026-12 用户要求):后台保活与
+          // 会话完成提醒都只服务于工作页,不该占主设置一级入口。
+          ListTile(
+            leading: const Icon(Icons.notifications_active_outlined),
+            title: const Text('提醒与后台'),
+            subtitle: Text(reminderSummary(widget.store)),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => ReminderBackgroundSettingsPage(
                   store: widget.store,
                   onChanged: widget.onChanged,
                 ),
@@ -1132,18 +1178,18 @@ class RailSettingsPage extends StatefulWidget {
 }
 
 class _RailSettingsPageState extends State<RailSettingsPage> {
-  /// 贴边侧(默认左;右侧为不习惯左侧用户的兼容选项)。值走
-  /// LensStore.workRailSide 白名单(非法值在 store 侧已退化为 left)。
+  /// 贴边侧(默认右;左侧为不习惯右侧用户的兼容选项)。值走
+  /// LensStore.workRailSide 白名单(非法值在 store 侧已退化为 right)。
   static const _railSideOptions = <(String, String)>[
-    (LensStore.workRailSideLeft, '左侧(默认)'),
-    (LensStore.workRailSideRight, '右侧'),
+    (LensStore.workRailSideRight, '右侧(默认)'),
+    (LensStore.workRailSideLeft, '左侧'),
   ];
 
   String _railSideLabel(String side) {
     for (final opt in _railSideOptions) {
       if (opt.$1 == side) return opt.$2;
     }
-    return '左侧(默认)';
+    return '右侧(默认)';
   }
 
   Future<void> _pickRailSide() async {
@@ -1211,7 +1257,7 @@ class _RailSettingsPageState extends State<RailSettingsPage> {
           SwitchListTile(
             secondary: const Icon(Icons.swap_vert),
             title: const Text('显示定位条'),
-            subtitle: const Text('关闭后对话页不再出现贴边快速定位条,纵向拖动全部交还列表滚动'),
+            subtitle: const Text('关闭后对话页不再出现轮次定位按钮,上下滑动也不会浮出上一轮/下一轮/轮次列表'),
             value: enabled,
             onChanged: _setRailEnabled,
           ),
@@ -1219,7 +1265,7 @@ class _RailSettingsPageState extends State<RailSettingsPage> {
             enabled: enabled,
             leading: const Icon(Icons.border_left),
             title: const Text('定位条位置'),
-            subtitle: const Text('对话页快速定位条贴哪一侧;习惯左侧滑动时选左,否则可选右'),
+            subtitle: const Text('三个定位按钮贴屏幕哪一侧(默认右侧);习惯单手哪边就选哪边'),
             trailing: Text(
               _railSideLabel(widget.store.workRailSide),
               style: TextStyle(color: PLColors.of(context).textSecondary),
@@ -1232,12 +1278,367 @@ class _RailSettingsPageState extends State<RailSettingsPage> {
             title: const Text('压缩前历史不进定位条'),
             subtitle: Text(
               enabled
-                  ? '会话被 /compact 压缩后,压缩之前的回合不再生成刻度,避免定位条随反复压缩无限增长'
+                  ? '会话被 /compact 压缩后,压缩之前的回合不再出现在轮次列表与上一轮/下一轮中'
                   : '需先开启「显示定位条」',
             ),
             value: widget.store.workRailSkipCompacted,
             // 总开关关闭时本条不可用(子设置没有意义)
             onChanged: enabled ? _setRailSkipCompacted : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 提醒与后台(A6)：后台活动总开关 + 电池/自启动引导 + 会话完成提醒与铃声。
+///
+/// 设计取舍：
+/// - 后台活动关闭时，离开 App 会断开所有连接（工作 socket / 取景 socket），
+///   对应契约 #4 的 shouldDropLinksOnPause；
+/// - 后台活动开启后，前台服务只负责保活，取景页仍在退后台时释放相机（不
+///   在后台偷偷取景）；
+/// - 消息提醒默认只在后台发；「前台也提醒」默认关，打开后仅当用户没停留在
+///   该会话时才弹（避免正在看的会话重复提醒）。
+class ReminderBackgroundSettingsPage extends StatefulWidget {
+  final LensStore store;
+  final VoidCallback onChanged;
+  const ReminderBackgroundSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
+
+  @override
+  State<ReminderBackgroundSettingsPage> createState() =>
+      _ReminderBackgroundSettingsPageState();
+}
+
+class _ReminderBackgroundSettingsPageState
+    extends State<ReminderBackgroundSettingsPage> with WidgetsBindingObserver {
+  /// 原生查询结果：null = 尚未查到（显示"查询中"式文案，不阻塞操作）。
+  bool? _ignoringBattery;
+  bool? _notificationsEnabled;
+  /// 铃声副标题：先用本地退化文案，原生返回系统铃声名后替换。
+  String _ringtoneTitle = '系统默认';
+
+  /// 原生状态查询去抖：连续触发（initState + 开关回调 + resumed）只跑一次，
+  /// 且并发时复用同一个 Future——原来的实现是三发原生查询串行 await，
+  /// 每次开关回调都排在后面，开关一拨就要等整串跑完。
+  Future<void>? _refreshInFlight;
+  /// 查询完成后只提交一次 setState（三个字段一起写，避免三次整页 rebuild）。
+  Timer? _refreshDebounce;
+
+  /// 乐观值：开关回调先把新值记在这里并立刻 rebuild，落盘完成后再清掉
+  /// 交回 store。SharedPreferences 的 setBool 是异步的（apply 走磁盘 IO），
+  /// 直接读 store 会拿到旧值——那正是"点了开关视觉上没动"的另一半原因。
+  bool? _optimisticBackground;
+  bool? _optimisticNotify;
+  bool? _optimisticSilent;
+
+  bool get _background =>
+      _optimisticBackground ?? widget.store.backgroundActivityEnabled;
+  bool get _notify => _optimisticNotify ?? widget.store.notifySessionDone;
+  bool get _silent =>
+      _optimisticSilent ?? widget.store.notifySilentInForeground;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ringtoneTitle =
+        NotificationBridge.fallbackRingtoneTitle(widget.store.notifySoundUri);
+    _scheduleRefresh();
+  }
+
+  @override
+  void dispose() {
+    _refreshDebounce?.cancel();
+    _refreshDebounce = null;
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 用户从系统设置（电池优化/通知权限/自启动）返回：重新查询真实状态。
+    if (state == AppLifecycleState.resumed) _scheduleRefresh();
+  }
+
+  /// 去抖后触发原生查询：resumed 与开关回调可能紧挨着到达（跳系统设置再
+  /// 回来、手指连拨开关），合并成一次查询，避免每次都付三次 MethodChannel
+  /// 往返的代价。
+  void _scheduleRefresh() {
+    _refreshDebounce?.cancel();
+    _refreshDebounce = Timer(const Duration(milliseconds: 120), () {
+      _refreshDebounce = null;
+      unawaited(_refreshNativeState());
+    });
+  }
+
+  Future<void> _refreshNativeState() {
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final future = _refreshNativeStateOnce();
+    _refreshInFlight = future;
+    return future;
+  }
+
+  /// 铃声标题的权威来源是用户刚在系统选择器里选中的那一个：picker 返回的
+  /// title 已经由原生按新 Uri 解析过。之后的去抖刷新若再查一次原生并覆盖，
+  /// 会出现"标题闪回旧值"（甚至在原生查询慢于落盘时永久停在旧标题）。
+  /// 记下这个 Uri，刷新时同 Uri 一律不覆盖。
+  String? _pickedTitleUri;
+
+  Future<void> _refreshNativeStateOnce() async {
+    // 查询开始时记下铃声 Uri：返回时若用户已经换了铃声，这份结果就是过期的。
+    final uriAtStart = widget.store.notifySoundUri;
+    try {
+      // 三个查询彼此独立，并行发出（原来是串行 await，一次查询的耗时会
+      // 累加三次）。
+      final results = await Future.wait([
+        BackgroundService.instance.isIgnoringBatteryOptimizations(),
+        NotificationBridge.instance.areNotificationsEnabled(),
+        NotificationBridge.instance.ringtoneTitle(uriAtStart),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _ignoringBattery = results[0] as bool;
+        _notificationsEnabled = results[1] as bool;
+        // picker 选中的标题优先；Uri 已变（换了铃声）时这份结果作废。
+        if (widget.store.notifySoundUri == uriAtStart &&
+            uriAtStart != _pickedTitleUri) {
+          _ringtoneTitle = results[2] as String;
+        }
+      });
+    } finally {
+      _refreshInFlight = null;
+    }
+  }
+
+  /// 拨动「后台活动」：只做「乐观 rebuild + 落盘」两件事，其余全部甩到后台。
+  ///
+  /// 卡顿根因（2026-12-06 用户反馈"卡两秒"）：旧实现在这个回调里串行
+  /// await 了 ①SharedPreferences 写入 ②申请通知权限 ③BackgroundService.sync
+  /// （内含 isRunning + start 两次 MethodChannel）④_refreshNativeState（三次
+  /// MethodChannel），而且在整串跑完之前一次 setState 都没有——开关的视觉
+  /// 状态要等这一整串原生往返全部结束才翻转，用户看到的就是"点了没反应，
+  /// 然后突然一起动"。现在：先记乐观值并立刻 rebuild（开关这一帧就动），
+  /// 写盘与原生调用全部 unawaited 化，原生状态查询走上面的去抖。
+  void _setBackgroundActivity(bool v) {
+    if (mounted) setState(() => _optimisticBackground = v);
+    widget.onChanged();
+    unawaited(_persist(
+      () => widget.store.setBackgroundActivityEnabled(v),
+      () => widget.store.backgroundActivityEnabled,
+      () => _optimisticBackground = null,
+      v,
+    ));
+    if (v && _notify) {
+      // Android 13+ 通知需要运行时权限：用户刚表达"我要后台提醒"，此刻
+      // 申请最自然；低版本/已授予直接返回 true。系统弹窗本来就异步，
+      // 不 await。
+      unawaited(NotificationBridge.instance.requestNotificationPermission());
+    }
+    // 前台服务同步挪出回调（main._refresh 也会再同步一次，幂等）。
+    unawaited(BackgroundService.instance.sync(widget.store));
+    // 原生状态（电池优化/通知权限/铃声名）去抖后再查，不占住开关这一帧。
+    _scheduleRefresh();
+  }
+
+  void _setNotifySessionDone(bool v) {
+    if (mounted) setState(() => _optimisticNotify = v);
+    widget.onChanged();
+    unawaited(_persist(
+      () => widget.store.setNotifySessionDone(v),
+      () => widget.store.notifySessionDone,
+      () => _optimisticNotify = null,
+      v,
+    ));
+    if (v) {
+      unawaited(NotificationBridge.instance.requestNotificationPermission());
+    }
+    _scheduleRefresh();
+  }
+
+  void _setNotifySilentInForeground(bool v) {
+    if (mounted) setState(() => _optimisticSilent = v);
+    widget.onChanged();
+    unawaited(_persist(
+      () => widget.store.setNotifySilentInForeground(v),
+      () => widget.store.notifySilentInForeground,
+      () => _optimisticSilent = null,
+      v,
+    ));
+  }
+
+  /// 落盘后交回 store 的权威值：乐观字段清掉，若与预期不同再补一次 rebuild。
+  /// 用户连拨开关时，清掉的是"最后一次拨动"的那个值——用捕获的 v 比对，
+  /// 中途被新拨动覆盖的情况不会把旧值当权威刷回去。
+  Future<void> _persist(
+    Future<void> Function() write,
+    bool Function() read,
+    void Function() clearOptimistic,
+    bool expected,
+  ) async {
+    try {
+      await write();
+    } catch (_) {
+      // 写盘失败（磁盘满 / 平台异常）：乐观值直接作废，UI 退回真实值。
+    }
+    if (!mounted) {
+      clearOptimistic();
+      return;
+    }
+    if (read() == expected) {
+      clearOptimistic();
+      return;
+    }
+    setState(clearOptimistic);
+  }
+
+  Future<void> _pickRingtone() async {
+    final pick =
+        await NotificationBridge.instance.pickRingtone(widget.store.notifySoundUri);
+    if (pick == null) return; // 用户取消
+    // uri == '' 是"静音"，必须原样落盘（null 才表示系统默认）。
+    await widget.store.setNotifySoundUri(pick.uri);
+    _pickedTitleUri = pick.uri;
+    if (mounted) setState(() => _ringtoneTitle = pick.title);
+    widget.onChanged();
+  }
+
+  Future<void> _previewRingtone() async {
+    await NotificationBridge.instance
+        .previewRingtone(widget.store.notifySoundUri);
+  }
+
+  Future<void> _requestIgnoreBattery() async {
+    final ok = await BackgroundService.instance.requestIgnoreBatteryOptimizations();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(ok ? '已打开电池优化设置' : '无法打开电池优化设置,请在系统设置中手动允许'),
+      ),
+    );
+    await _refreshNativeState();
+  }
+
+  Future<void> _openAutoStart() async {
+    await BackgroundService.instance.openAutoStartSettings();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('请在系统设置中允许 PhoneLens 自启动/后台运行')),
+    );
+  }
+
+  Future<void> _sendTest() async {
+    await NotificationBridge.instance.showSessionDone(
+      sessionId: '',
+      title: '会话已完成',
+      body: '测试提醒 · 工作区 · 示例会话',
+      soundUri: widget.store.notifySoundUri,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已发送测试提醒')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = PLColors.of(context);
+    final background = _background;
+    final notify = _notify;
+    final silent = _silent;
+    final batteryText = _ignoringBattery == null
+        ? '查询中…'
+        : (_ignoringBattery! ? '已允许' : '未允许，后台可能被系统限制');
+    final permissionText = _notificationsEnabled == null
+        ? '查询中…'
+        : (_notificationsEnabled! ? '已开启' : '未开启，通知不会显示');
+    return Scaffold(
+      appBar: AppBar(title: const Text('提醒与后台')),
+      body: ListView(
+        children: [
+          const SectionHeader('后台活动'),
+          SwitchListTile(
+            secondary: const Icon(Icons.play_circle_outline),
+            title: const Text('后台活动'),
+            subtitle: const Text('关闭：离开 App 即断开连接；开启：后台保持连接'),
+            value: background,
+            onChanged: _setBackgroundActivity,
+          ),
+          ListTile(
+            enabled: background,
+            leading: const Icon(Icons.battery_saver_outlined),
+            title: const Text('电池优化'),
+            subtitle: Text(batteryText),
+            trailing: Icon(
+              _ignoringBattery == true ? Icons.check_circle : Icons.chevron_right,
+              color: _ignoringBattery == true ? colors.success : null,
+            ),
+            onTap: background ? _requestIgnoreBattery : null,
+          ),
+          ListTile(
+            enabled: background,
+            leading: const Icon(Icons.rocket_launch_outlined),
+            title: const Text('厂商自启动'),
+            subtitle: const Text('允许 PhoneLens 后台常驻'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: background ? _openAutoStart : null,
+          ),
+          ListTile(
+            leading: const Icon(Icons.notifications_active_outlined),
+            title: const Text('通知权限'),
+            subtitle: Text(permissionText),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => NotificationBridge.instance.openNotificationSettings(),
+          ),
+          const SectionHeader('消息提醒'),
+          SwitchListTile(
+            secondary: const Icon(Icons.notifications_outlined),
+            title: const Text('消息提醒'),
+            subtitle: Text(
+              notify
+                  ? (background
+                      ? '会话完成时通知，只显示工作区与会话名'
+                      : '后台提醒需开启后台活动')
+                  : '不发送提醒',
+            ),
+            value: notify,
+            onChanged: _setNotifySessionDone,
+          ),
+          ListTile(
+            enabled: notify,
+            leading: const Icon(Icons.music_note_outlined),
+            title: const Text('提醒铃声'),
+            subtitle: Text(_ringtoneTitle),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: '试听',
+                  icon: const Icon(Icons.play_arrow),
+                  onPressed: notify ? _previewRingtone : null,
+                ),
+                const Icon(Icons.chevron_right),
+              ],
+            ),
+            onTap: notify ? _pickRingtone : null,
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.phone_iphone),
+            title: const Text('前台时不提醒'),
+            subtitle: Text(silent ? '仅在后台提醒' : '前台也提醒'),
+            value: silent,
+            onChanged: notify ? _setNotifySilentInForeground : null,
+          ),
+          ListTile(
+            leading: const Icon(Icons.send_outlined),
+            title: const Text('发送测试提醒'),
+            subtitle: const Text('发一条示例通知，检查权限与铃声'),
+            onTap: _sendTest,
           ),
         ],
       ),

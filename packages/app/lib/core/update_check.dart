@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -165,56 +166,194 @@ Future<bool> openDownloadUrl(String url) {
   return launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
 }
 
+/// Task-list/radio marker for the update dialog's markdown.
+///
+/// gpt_markdown 1.4.1 defaults to material_ui's Checkbox/Radio inside a
+/// Text.rich WidgetSpan; Text's LookupBoundary cuts the path to the ambient
+/// Material, so the build throws "No Material widget found" (same landmine
+/// documented in work_screen.dart). Pure-drawn icons sidestep it entirely.
+Widget _updateTaskMarker(
+  BuildContext context,
+  bool active,
+  Widget content, {
+  required bool radio,
+}) {
+  final colors = PLColors.of(context);
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Padding(
+        padding: const EdgeInsets.only(top: 1, right: 6),
+        child: Icon(
+          radio
+              ? (active
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked)
+              : (active ? Icons.check_box : Icons.check_box_outline_blank),
+          size: 14,
+          color: active ? colors.accent : colors.textTertiary,
+        ),
+      ),
+      Flexible(child: content),
+    ],
+  );
+}
+
 /// Shared "new version available" dialog (startup prompt + Settings entry).
 /// 需要外部 context 之外不持有任何状态，弹完即走。
 /// [onSnoozeToday] wires the 今日忽略 button: record today's date so the
 /// STARTUP check stays silent for the rest of the day (manual checks from
 /// Settings always show the dialog again).
 Future<void> showUpdateDialog(BuildContext context, UpdateInfo info, {Future<void> Function()? onSnoozeToday}) {
+  // 布局纪律(2026-12):三按钮横排时 360dp 屏可用宽 280px 装不下(约 292px),
+  // OverflowBar 会竖排成三行右对齐——"稍后再说"收进右上角 X(只做关闭,
+  // 语义等同),actions 只留两个,横排稳定放得下。
   return showDialog<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text('发现新版本 v${info.latestVersion}'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('当前版本 v${info.currentVersion}，建议更新到最新版。',
-              style: const TextStyle(fontSize: 13)),
-          if (info.changelog.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Flexible(
-              child: SingleChildScrollView(
-                child: Text(
-                  info.changelog,
-                  // R6(D8):原硬编码 white70 在浅色弹窗上不可见——换 token 按
-                  // 档取色(弹窗底色本身跟随 DialogTheme 双档)。
-                  style: TextStyle(fontSize: 13, color: PLColors.of(ctx).textSecondary, height: 1.5),
+    builder: (ctx) {
+      final colors = PLColors.of(ctx);
+      final bodyStyle = TextStyle(
+        fontSize: 12,
+        height: 1.55,
+        color: colors.textSecondary,
+      );
+      return AlertDialog(
+        backgroundColor: colors.containerBg,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        constraints: const BoxConstraints(maxWidth: 400),
+        titlePadding: const EdgeInsets.fromLTRB(20, 16, 8, 0),
+        contentPadding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+        title: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Text(
+                '发现新版本 v${info.latestVersion}',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  height: 1.3,
+                  color: colors.textPrimary,
                 ),
               ),
             ),
+            IconButton(
+              icon: const Icon(Icons.close),
+              iconSize: 20,
+              tooltip: '稍后再说',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+              color: colors.textSecondary,
+              onPressed: () => Navigator.pop(ctx),
+            ),
           ],
-        ],
-      ),
-      actions: [
-        if (onSnoozeToday != null)
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              onSnoozeToday();
-            },
-            child: const Text('今日忽略'),
-          ),
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('稍后再说')),
-        FilledButton.icon(
-          icon: const Icon(Icons.download, size: 18),
-          label: const Text('去下载'),
-          onPressed: () async {
-            Navigator.pop(ctx);
-            await openDownloadUrl(info.downloadUrl);
-          },
         ),
-      ],
-    ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '当前版本 v${info.currentVersion}，建议更新到最新版。',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: colors.textSecondary,
+              ),
+            ),
+            if (info.changelog.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(ctx).height * 0.38,
+                  ),
+                  child: SingleChildScrollView(
+                    // release body 是 markdown(Gitee/GitHub 原样抄进 changelog),
+                    // 用与工作区同一渲染器;样式刻意压小一号(heading 13sp),
+                    // 弹窗里不出现 24sp 的默认 ### 标题。
+                    child: GptMarkdown(
+                      info.changelog,
+                      style: bodyStyle,
+                      styleSheet: GptMarkdownStyleSheet(
+                        blockSpacing: 8,
+                        heading: HeadingStyle(
+                          textStyle: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            height: 1.35,
+                            color: colors.textPrimary,
+                          ),
+                        ),
+                        list: ListStyle(
+                          bulletColor: colors.textSecondary,
+                          bulletSize: 4,
+                          gapAfterMarker: 6,
+                        ),
+                        link: LinkStyle(color: colors.accent),
+                        inlineCode: InlineCodeStyle(
+                          color: colors.codeText,
+                          backgroundColor: colors.codeBg,
+                          borderColor: colors.codeBorder,
+                        ),
+                        blockQuote: BlockQuoteStyle(
+                          barColor: colors.accent,
+                          backgroundColor: colors.accent.withValues(alpha: 0.08),
+                        ),
+                        hr: HrStyle(color: colors.divider),
+                      ),
+                      // 只放行 http(s):更新说明里的外链走系统浏览器;其他
+                      // scheme(如自定义 intent)一律忽略。
+                      onLinkTap: (url, title) {
+                        final uri = Uri.tryParse(url);
+                        if (uri != null &&
+                            (uri.scheme == 'http' || uri.scheme == 'https')) {
+                          unawaited(
+                            launchUrl(uri, mode: LaunchMode.externalApplication),
+                          );
+                        }
+                      },
+                      // 不渲染外链图片:弹窗里只该有文字,破图/远程加载都避免。
+                      imageBuilder: (_, __, ___, ____) =>
+                          const SizedBox.shrink(),
+                      checkboxBuilder: (bctx, checked, content, _) =>
+                          _updateTaskMarker(bctx, checked, content, radio: false),
+                      radioOptionBuilder: (bctx, selected, content, _) =>
+                          _updateTaskMarker(bctx, selected, content, radio: true),
+                      useDollarSignsForLatex: false,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          if (onSnoozeToday != null)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                onSnoozeToday();
+              },
+              child: const Text('今日忽略', style: TextStyle(fontSize: 13)),
+            ),
+          FilledButton.icon(
+            icon: const Icon(Icons.download, size: 16),
+            label: const Text('去下载', style: TextStyle(fontSize: 13)),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              await openDownloadUrl(info.downloadUrl);
+            },
+          ),
+        ],
+        actionsAlignment: onSnoozeToday != null
+            ? MainAxisAlignment.spaceBetween
+            : MainAxisAlignment.end,
+        actionsOverflowAlignment: OverflowBarAlignment.end,
+        actionsOverflowButtonSpacing: 4,
+      );
+    },
   );
 }

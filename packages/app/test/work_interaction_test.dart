@@ -2,8 +2,8 @@
 // + B5-1 思维链链路(G1 chunk 分道 / G3 start 语义拆开 / G4 start 清空帧守卫,
 // 见文件末尾三组;store 侧行为走 feedFrameForTest 正常分发路径)。
 // 配套 work_screen.dart 内的 public 纯函数区(workShouldExitBottomMode /
-// workShouldRestoreBottomMode / layoutRailTicks / railTickIndexAtY /
-// workRailTurnGroups / estimateJumpPixels / workRailSummaryFor)。
+// workShouldRestoreBottomMode / workRounds / estimateJumpPixels /
+// workRailSummaryFor)。
 // 纯逻辑用例不依赖 golden;widget 用例不起真实 socket(WorkStore.sendSinkForTest
 // 驱动,同 work_fold_test 配置),LensStore 用 SharedPreferences mock(beta 开关
 // 默认关 → WorkScreen.initState 的 attach 走 detach 快路径,不建 socket)。
@@ -109,10 +109,6 @@ void main() {
     ingest(104, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
   }
 
-  /// 定位条命中带取样 x(距贴边侧 42):左侧 inset 32 + 宽 36 → [32,68],
-  /// 右侧 inset 20 + 宽 44 → [20,64],42 在两档侧别下都落在带内。
-  double railHitX(Rect listRect, {bool onLeft = true}) => onLeft ? listRect.left + 42 : listRect.right - 42;
-
   group('R2/D2 底部模式退出判定(workShouldExitBottomMode)', () {
     testWidgets('① dragDetails!=null 即退出;无 dragDetails 的通知不退出', (tester) async {
       final (_, ctx) = await pumpApp(tester);
@@ -168,79 +164,33 @@ void main() {
     });
   });
 
-  group('R3 均匀刻度布局(layoutRailTicks)', () {
-    test('③ 均匀分布:每回合等高,总高恰为可用高', () {
-      final ticks = layoutRailTicks([300, 150, 50], 600);
-      expect(ticks, [200.0, 200.0, 200.0], reason: '均匀分布不按内容高度加权');
+  group('A1 轮次归组(workRounds)', () {
+    test('⑬ 每条 user 行一轮:key/seq/itemIndex/text', () {
+      final items = [
+        WorkItem(key: 'u1', kind: 'user', text: '第一问', seq: 1),
+        WorkItem(key: 'w1', kind: 'turnGroup', seq: 2),
+        WorkItem(key: 'u2', kind: 'user', text: '第二问', seq: 3),
+      ];
+      final rounds = workRounds(items);
+      expect(rounds.map((r) => r.key), ['u1', 'u2'], reason: '只有 user 行算轮次头');
+      expect(rounds.first.seq, 1);
+      expect(rounds.first.itemIndex, 0);
+      expect(rounds.first.text, '第一问');
+      expect(rounds.last.itemIndex, 2);
     });
 
-    test('⑤ 物理极限:每颗低于 4px 时从最旧端截断,保最新端可达', () {
-      // 100 回合 × 600px → 每颗 6px ≥ 4,不截断
-      final ticks = layoutRailTicks(List<double>.filled(100, 10), 600);
-      expect(ticks.length, 100, reason: '每颗 6px ≥ 4px 下限,不截断');
-      for (final t in ticks) {
-        expect(t, 6.0);
-      }
-      // 200 回合 → 每颗 3px < 4px → 截断到 floor(600/4)=150 颗,每颗 4px
-      final ticks2 = layoutRailTicks(List<double>.filled(200, 10), 600);
-      expect(ticks2.length, 150, reason: '每颗 4px 物理极限,保最新端可达');
-      for (final t in ticks2) {
-        expect(t, 4.0);
-      }
-    });
-  });
-
-  group('F3/B2a 刻度回合归组(workRailTurnGroups)', () {
-    WorkItem it(String key, String kind, {String text = ''}) => WorkItem(key: key, kind: kind, text: text);
-    double h(String key) => 100; // 均一高度,断言按行数求和
-
-    test('⑬ 一来一回成一颗(含 turnwrap/answer/loose 归属);连发用户消息合并;两个回合两颗', () {
-      // user + wrapper + answer 裸行 + loose tool = 1 颗,锚 user 行
-      // (F7:返回三元组 (高度, key, 锚行 seq);helper 不带 seq → 分量 -1)
-      final one = workRailTurnGroups([it('u1', 'user'), it('w1', 'turnGroup'), it('a1', 'assistant'), it('tl1', 'tool')], '', h);
-      expect(one, [(400.0, 'u1', -1)], reason: '回合内所有行(turnwrap/answer 裸行/loose 工具行)归起点回合');
-      // 连发多条用户消息合并为同一回合(回合尚无回复内容 → 新起点并入)
-      final burst = workRailTurnGroups([it('u1', 'user'), it('u2', 'user'), it('u3', 'user')], '', h);
-      expect(burst, [(300.0, 'u1', -1)], reason: '连发合并,不再每行一颗(修刻度过多)');
-      // 两个完整回合 = 2 颗
-      final two = workRailTurnGroups([
-        it('u1', 'user'),
-        it('w1', 'turnGroup'),
-        it('a1', 'assistant'),
-        it('u2', 'user'),
-        it('w2', 'turnGroup'),
-      ], '', h);
-      expect(two, [(300.0, 'u1', -1), (200.0, 'u2', -1)], reason: '有内容的回合遇新起点才开新回合');
-    });
-
-    test('⑭ 无回复纯用户自成一颗;loose 平铺段归属其前 user 起点;头部无起点遗留段自成首颗', () {
-      // 无回复纯用户:只含 user 行的一颗
-      expect(workRailTurnGroups([it('u1', 'user')], '', h), [(100.0, 'u1', -1)]);
-      // turn/start 出窗的 loose 平铺段 → 天然归其前面的 user 起点(方案 A 鲁棒性)
-      final loose = workRailTurnGroups([it('u1', 'user'), it('tool-a', 'tool'), it('tool-b', 'tool'), it('a1', 'assistant')], '', h);
-      expect(loose, [(400.0, 'u1', -1)]);
-      // 分页窗口最旧端(起点行已出窗)→ 遗留段自成首颗,锚取段首行(锚行必在
-      // items 内,跳转寻址天然命中)
-      final headless = workRailTurnGroups([it('w0', 'turnGroup'), it('tool-0', 'tool'), it('u1', 'user')], '', h);
-      expect(headless, [(200.0, 'w0', -1), (100.0, 'u1', -1)]);
-    });
-
-    test('⑮ command 行算回合起点;流式行高度归最后一回合;空会话纯流式单独成颗', () {
-      // /命令是用户动作回合起点;回合有内容后,紧随的 user 行开新回合
-      final cmd = workRailTurnGroups([it('cmd-1', 'command'), it('w1', 'turnGroup'), it('u2', 'user')], '', h);
-      expect(cmd, [(200.0, 'cmd-1', -1), (100.0, 'u2', -1)], reason: 'command 是起点(任务书拍板)');
-      // 流式行(__streaming__)高度并入最后一个回合,不新增刻度
-      final streaming = workRailTurnGroups([it('u1', 'user'), it('a1', 'assistant')], '流式输出中…', h);
-      expect(streaming, [(300.0, 'u1', -1)], reason: '流式行高度归最后一个回合');
-      // items 为空的纯流式首帧:单独成颗,锚保留 '__streaming__'
-      // (跳转/气泡特判路径与旧行为一致;F7:seq 分量 -1)
-      expect(workRailTurnGroups(const [], '流式输出中…', h), [(100.0, '__streaming__', -1)]);
-      // 空会话无流式:零颗
-      expect(workRailTurnGroups(const [], '', h), isEmpty);
+    test('⑭ 压缩前历史不进轮次列表(与设置项同源)', () {
+      final items = [
+        WorkItem(key: 'u1', kind: 'user', text: '旧问', seq: 1),
+        WorkItem(key: 'c1', kind: 'command', text: '/compact', seq: 2, commandName: 'compact'),
+        WorkItem(key: 'u2', kind: 'user', text: '新问', seq: 3),
+      ];
+      expect(workRounds(items, skipCompacted: true).map((r) => r.key), ['u2']);
+      expect(workRounds(items).length, 2, reason: '关闭子设置时全量照旧');
     });
   });
 
-  group('R3/D5 跳转映射(estimateJumpPixels + railTickIndexAtY)', () {
+  group('R3/D5 跳转映射(estimateJumpPixels)', () {
     test('⑥ 顶对齐 16px:目标行 offset 上端落在视口顶缘下方 16px;最新端收敛到 0', () {
       // builder 序(0=最新端):三行各 100,视口 300
       final mid = estimateJumpPixels(
@@ -249,8 +199,9 @@ void main() {
         viewportExtent: 300,
         maxScrollExtent: 400,
       );
-      // 行上端 offset = 8(底 pad)+300+8(顶 pad,F6(b) 双侧计入) → pixels = 316-300+16 = 32
-      expect(mid, 32.0, reason: 'F6(b):ListView vertical:8 双侧 padding 计入(原单侧算偏小 8)');
+      // 行上端 offset = 8(起始端 pad)+300(最旧端 8px padding 在所有行之外,
+      // 不计入行顶缘) → pixels = 308-300+16 = 24 = 行顶缘正好落在视口顶下方 16
+      expect(mid, 24.0, reason: '8px 修正:只有 offset 0 端 padding 计入行起始偏移');
       final newest = estimateJumpPixels(
         builderHeights: [100, 100, 100],
         targetBuilderIndex: 0,
@@ -259,19 +210,9 @@ void main() {
       );
       expect(newest, 0.0, reason: '目标最新端(流式行)→ 贴底');
     });
-
-    test('⑦ 拖动 y → 刻度 index:0=最旧端,累计区间命中', () {
-      final ticks = [30.0, 60.0, 30.0];
-      expect(railTickIndexAtY(ticks, 10), 0);
-      expect(railTickIndexAtY(ticks, 40), 1);
-      expect(railTickIndexAtY(ticks, 100), 2, reason: '累计区间 [90,120) 属 tick2');
-      expect(railTickIndexAtY(ticks, 118), 2);
-      expect(railTickIndexAtY(ticks, 1000), 2, reason: '超出下界收敛到最后一颗');
-      expect(railTickIndexAtY(const [], 0), -1);
-    });
   });
 
-  group('R3/D4 摘要(workRailSummaryFor / workRailStreamingSummary)', () {
+  group('R3/D4 摘要(workRailSummaryFor)', () {
     test('⑧ turnGroup=组内首条消息摘要;tool 行=工具调用前缀;长文本截 80 字', () {
       final g = WorkTurnGroup(key: 't1', startSeq: 1)
         ..notes.add(WorkItem(key: 'k1', kind: 'assistant', text: '第一段叙述'))
@@ -282,7 +223,6 @@ void main() {
       final clamped = workRailSummaryFor(WorkItem(key: 'k3', kind: 'user', text: long));
       expect(clamped.length, 81, reason: '80 字 + 省略号');
       expect(clamped.endsWith('…'), isTrue);
-      expect(workRailStreamingSummary('流式首行\n第二行'), '流式首行');
     });
   });
 
@@ -367,80 +307,46 @@ void main() {
       final after = tester.getRect(wrap);
       expect((after.top - before.top).abs(), lessThan(2.5),
           reason: 'R4 视口内分支:展开后头部保持点击前像素位(reverse 轴 P+=Δ)');
-      // 展开明细可见(toolRows 透出)
-      expect(find.text('grep'), findsWidgets);
+      // A4:展开后块头透出(toolRows 在「思考与工具」块内,块默认收起)
+      expect(find.text('思考与工具'), findsOneWidget);
     });
 
-    testWidgets('⑰ F2/B2c:定位条纯手势显隐——默认隐藏、轻点穿透不激活、拖动认领浮出、松手延迟隐藏', (tester) async {
+    testWidgets('⑰ A1:定位条平时隐藏、用户滑动浮出、停止 2 秒后隐藏', (tester) async {
       await pumpApp(tester);
       work.subscribe('S');
       await tester.pump();
       injectScrollableContent();
       await tester.pumpAndSettle();
 
-      bool railPainted() => tester
-          .widgetList<CustomPaint>(
-            find.byWidgetPredicate((w) => w is CustomPaint && w.painter.runtimeType.toString() == '_RailPainter'),
+      bool railShown() => tester
+          .widgetList(
+            find.byWidgetPredicate((w) => w.runtimeType.toString() == '_WorkRailColumn'),
           )
           .isNotEmpty;
-      expect(railPainted(), isFalse, reason: 'B2c:可滚会话条默认不可见(纯手势驱动),命中层常驻');
+      expect(railShown(), isFalse, reason: 'A1:平时隐藏');
 
-      final listRect = tester.getRect(find.byType(ListView));
-      // 定位条默认贴左(设置页可切右):命中带 = 左缘内缩 32 + 36 宽 → [32,68],
-      // 取样点距左缘 42 恒在带内。
-      final hitPoint = Offset(railHitX(listRect), listRect.center.dy);
-
-      // 轻点贴边侧命中区(无位移,不过 slop):tap 穿透给底下控件,条不得浮出,
-      // 也不得触发跳转(修复"点贴边侧展开按钮被隐形条截走")
-      final tap = await tester.startGesture(hitPoint);
+      // 滑动列表(用户滚动信号)→ 浮出;松手 ScrollEnd 后 2s 续计时
+      await tester.drag(find.byType(ListView), const Offset(0, 120));
       await tester.pump();
-      await tap.up();
-      await tester.pump();
-      expect(railPainted(), isFalse, reason: '轻点不激活定位条(tap 穿透)');
-
-      // 在贴边侧拖动(位移超 slop):命中层认领 → 条浮出(开始滑动才出现)
-      final drag = await tester.startGesture(hitPoint);
-      await tester.pump();
-      await drag.moveBy(const Offset(0, 30));
-      await tester.pump();
-      expect(railPainted(), isTrue, reason: '滑动超过 slop 被命中层认领,条立即浮出');
-
-      // 松手 → 跳转 + 独立隐藏 Timer(440ms)到期隐藏
-      await drag.up();
-      await tester.pumpAndSettle();
-      expect(railPainted(), isFalse, reason: 'F2:松手后经 440ms 隐藏 Timer 撤下(覆盖两跳 animateTo 指示期 420ms)');
+      expect(railShown(), isTrue, reason: 'A1:用户滑动 → 定位条出现');
+      await tester.pump(const Duration(milliseconds: 2100));
+      expect(railShown(), isFalse, reason: 'A1:停止滑动超过 2 秒后隐藏');
     });
 
-    testWidgets('⑰-b 右侧偏好:命中带改到右缘(左缘不再有隐形条,旧右缘几何复用)', (tester) async {
-      // initialPrefs 驱动 LensStore.workRailSide=right → build 里
-      // workRailOnLeft=false → Positioned 右缘 20 + 宽 44(旧几何)。
+    testWidgets('⑰-b 右侧偏好:三钮按钮列贴列表区右缘', (tester) async {
       await pumpApp(tester, initialPrefs: {'lens.workRailSide': LensStore.workRailSideRight});
       work.subscribe('S');
       await tester.pump();
       injectScrollableContent();
       await tester.pumpAndSettle();
 
-      bool railPainted() => tester
-          .widgetList<CustomPaint>(
-            find.byWidgetPredicate((w) => w is CustomPaint && w.painter.runtimeType.toString() == '_RailPainter'),
-          )
-          .isNotEmpty;
-
+      await tester.drag(find.byType(ListView), const Offset(0, 120));
+      await tester.pump();
+      final col = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_WorkRailColumn');
+      expect(col, findsOneWidget);
       final listRect = tester.getRect(find.byType(ListView));
-      Future<bool> dragPaints(double x) async {
-        final g = await tester.startGesture(Offset(x, listRect.top + 8 + 120));
-        await tester.pump();
-        await g.moveBy(const Offset(0, 30));
-        await tester.pump();
-        final painted = railPainted(); // 认领瞬间取样(松手后 440ms 隐藏)
-        await g.up();
-        await tester.pumpAndSettle();
-        return painted;
-      }
-
-      expect(await dragPaints(railHitX(listRect)), isFalse, reason: '右侧偏好:左缘无命中层');
-      expect(await dragPaints(railHitX(listRect, onLeft: false)), isTrue,
-          reason: '右侧偏好 = 旧实现几何(right:20,44 宽),railHitX 按侧别取坐标');
+      expect(tester.getRect(col).right, closeTo(listRect.right - 8.0, 1.0),
+          reason: '右侧偏好:按钮列固定 8dp 贴边(左右对称)');
     });
   });
 
@@ -569,70 +475,50 @@ void main() {
     });
   });
 
-  group('B4-1 F7 刻度锚行 seq 稳定键(workRailTurnGroups 寻址)', () {
+  group('A1 轮次寻址键(workRounds seq/key)', () {
     WorkItem seqIt(String key, String kind, int seq, {String text = ''}) =>
         WorkItem(key: key, kind: kind, text: text, seq: seq);
-    double h(String key) => 100; // 均一高度,断言按行数求和
 
-    test('㉓ durable 行 seq 随组带出;seq=null 回退分量;模拟 loadOlder 重编 key 后按 seq 仍命中原回合', () {
-      // durable 回合:user(seq=7)+wrapper(startSeq=8)+answer(seq=9) → 锚 seq=7
-      final one = workRailTurnGroups([
-        seqIt('k3', 'user', 7),
+    test('㉓ durable user 行的 seq 随轮次带出;pending/echo 行 seq 为 null/负值', () {
+      final one = workRounds([
+        seqIt('k3', 'user', 7, text: '问'),
         seqIt('w1', 'turnGroup', 8),
         seqIt('a1', 'assistant', 9),
-      ], '', h);
-      expect(one, [(300.0, 'k3', 7)], reason: 'F7:锚行 seq 随 groups 带出');
-      // pending 行(seq=null)/echo 行(seq=-1)→ 分量 -1,调用方回退 key 寻址
-      final neg = workRailTurnGroups([
+      ]);
+      expect(one, hasLength(1));
+      expect(one.single.key, 'k3');
+      expect(one.single.seq, 7, reason: 'A1:seq 是跳转寻址的稳定键');
+      final neg = workRounds([
         WorkItem(key: 'pending-r1', kind: 'user', text: 'x'),
         WorkItem(key: 'k9', kind: 'user', text: 'y', seq: -1),
-      ], '', h);
-      expect(neg, [(200.0, 'pending-r1', -1)], reason: '连发合并锚取首行;seq null → -1(key 兜底)');
-      // 纯流式特例:('__streaming__', -1) → key 特判路径
-      expect(workRailTurnGroups(const [], '流式输出', h), [(100.0, '__streaming__', -1)]);
+      ]);
+      expect(neg.map((r) => r.seq), [null, -1], reason: 'pending/echo 行无稳定 seq → 调用方回退 key');
+    });
 
-      // 模拟 loadOlder 头部插入 → _refold 全量重编 'kN' key(work_store nk()
-      // 从 0 重编):原回合 user 行旧 key 'k3' 在新代被"补历史回合2"的
-      // assistant 行占用(1.4c 根因:旧 key 漂移命中另一行);seq=7 稳定不变。
+    test('㉔ loadOlder 重编 key 后 seq 不变(跳转向导仍命中原行)', () {
       final older = [
         seqIt('k0', 'user', 3),
-        seqIt('k1', 'assistant', 4), // 补历史回合 1
+        seqIt('k1', 'assistant', 4),
         seqIt('k2', 'user', 5),
-        seqIt('k3', 'assistant', 6), // 补历史回合 2 —— key 与旧代原回合 user 行撞名!
+        seqIt('k3', 'assistant', 6), // key 与旧代原回合 user 行撞名
         seqIt('k60', 'user', 7), // 原回合 user 行:key 被重编成 k60,seq 不变
         seqIt('w2', 'turnGroup', 8),
         seqIt('a2', 'assistant', 9),
       ];
-      final groups2 = workRailTurnGroups(older, '', h);
+      final rounds = workRounds(older);
+      expect(rounds.map((r) => r.key), ['k0', 'k2', 'k60']);
       final hitBySeq = older.indexWhere((it) => (it.seq ?? -1) == 7);
       final hitByKey = older.indexWhere((it) => it.key == 'k3');
-      expect(hitBySeq, 4, reason: 'F7:重编 key 后按 seq 寻址仍命中原回合锚行');
-      expect(hitByKey, 3, reason: '旧行为对照:旧 key k3 漂移命中另一行(1.4c"跳错回合"根因)');
-      expect(groups2[2], (300.0, 'k60', 7), reason: '新代 groups 的锚 seq 与旧代定位表写入值一致');
-    });
-
-    test('㉔ 头部遗留段锚行:turnwrap 带 startSeq(durable 稳定);synthetic seq=-1 走 key 兜底', () {
-      // 遗留段段首 = turnwrap 行(seq=g.startSeq=42,稳定)
-      final lead = workRailTurnGroups([
-        seqIt('wrap-t1', 'turnGroup', 42),
-        seqIt('tl0', 'tool', 43),
-        seqIt('k5', 'user', 44),
-      ], '', h);
-      expect(lead, [(200.0, 'wrap-t1', 42), (100.0, 'k5', 44)],
-          reason: '遗留段锚取段首行,seq=startSeq(durable 稳定)');
-      // synthetic 组(startSeq=-1)→ seq=-1 → 调用方回退 key(turnwrap key 稳定)
-      final synthetic = workRailTurnGroups([
-        WorkItem(key: 'wrap-t-1', kind: 'turnGroup', seq: -1),
-        seqIt('k7', 'user', 50),
-      ], '', h);
-      expect(synthetic, [(100.0, 'wrap-t-1', -1), (100.0, 'k7', 50)],
-          reason: 'escalation jump-2:seq<0 回退 key 寻址兜底');
+      expect(hitBySeq, 4, reason: 'A1:重编 key 后按 seq 寻址仍命中原回合头');
+      expect(hitByKey, 3, reason: '旧 key k3 漂移命中另一行(1.4c"跳错回合"根因)');
+      expect(rounds[2].seq, 7, reason: '新代轮次的 seq 与旧代定位值一致');
     });
   });
 
-  group('B4-1 F6 估计公式补漏(estimateJumpPixels 双侧 padding + history-end 行)', () {
-    test('㉕ 顶部端 padding 计入;history-end 常数使最旧端收敛满滚 clamp', () {
-      // F6(b):vertical:8 双侧计入 → 三行各 100 视口 300:8+300+8-300+16 = 32
+  group('B4-1 F6 估计公式补漏(estimateJumpPixels 起始端 padding + history-end 行)', () {
+    test('㉕ 起始端 padding 计入(最旧端 padding 不计);history-end 常数使最旧端收敛满滚 clamp', () {
+      // 8px 修正:只有 offset 0 端 vertical:8 计入行起始偏移 →
+      // 三行各 100 视口 300:8+300-300+16 = 24
       expect(
         estimateJumpPixels(
           builderHeights: [100, 100, 100],
@@ -640,11 +526,11 @@ void main() {
           viewportExtent: 300,
           maxScrollExtent: 400,
         ),
-        32.0,
+        24.0,
       );
       // F6(a):'history-end' 行(48px 常数)计入 builder 序最旧端——目标行上端
       // 估计覆盖到列表最顶,target 超 max 被 clamp 满滚(总高 8+248+8=264,
-      // 视口 200 → 真实 max=64;无修正时 target=64-8-48-8+... 系统性偏小)
+      // 视口 200 → 真实 max=64;目标行顶缘估计 8+248-200+16=72 仍超 max)
       expect(
         estimateJumpPixels(
           builderHeights: [100, 100, kWorkHistoryEndRowEst],
@@ -917,8 +803,8 @@ void main() {
   });
 
   // ══ B5-2 乙组(G5/G6,bugfix5-design 报告拍板)═══════════════════════════════
-  // G5 锚行实测终验(两阶段定位):估计链落点带 farEndPadding 结构偏移(盒顶
-  // 相对 24px)且锚行 est 误差不可自愈 → 终验按 RenderObject 实测钉回 16px;
+  // G5 锚行实测终验(两阶段定位):8px 修正后估计链自身落点即 16px(盒顶相对
+  // 16px),终验仍按 RenderObject 实测兜住未物化行的 est 误差;
   // G6(a) 抓定位条作废在飞跳转;G6(b) est 剔 '__streaming__' 与 >3× 离群;
   // G6(c) 高度缓存稳定键(kN 连号键移除)+ 换代不清表。纯函数直测;widget
   // 用例经 dynamic 调 debug*ForTest 观测钩子读私有 State(私有类无法静态引用)。
@@ -997,10 +883,8 @@ void main() {
 
     /// 前缀预热:分步扫过 [0, 锚行顶缘下方](不到最旧端,避开近 max 的
     /// loadOlder 触发带),让 tick 5 前缀全部行物化并上报实测高度。此后跳转
-    /// 估计链无 est 缺省行、落点 = 结构精确值(盒顶相对 24px),终验判据
-    /// (16px±0.5)只能由 G5 实测修正满足——用例与拍板验收意图一致且确定
-    /// (冷 est 变体的落点受未物化行真实高度分布支配,带外时拍板即交回估计
-    /// 链,不可作确定性断言)。
+    /// 估计链无 est 缺省行、落点 = 结构精确值(8px 修正后盒顶相对 16px,估算
+    /// 链直接落准,终验只兜亚像素与 markdown 增高)。
     Future<void> warmPrefix(WidgetTester tester, ScrollableState scrollable) async {
       for (var p = 0.0; p < scrollable.position.maxScrollExtent - 300; p += 500) {
         scrollable.position.jumpTo(p);
@@ -1010,24 +894,18 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    /// 定位条拖到第 tickIndex 颗刻度松手(起点取目标带下方数颗保证位移超
-    /// slop 被命中层认领,终点 = 目标带中线)。命中带默认贴左(inset 32),
-    /// 取样点距左缘 42 落在 36 宽带 [32,68] 内(railHitX 按侧别取坐标)。
-    Future<void> railJumpToTick(WidgetTester tester, int tickIndex, int tickCount) async {
-      final listRect = tester.getRect(find.byType(ListView));
-      final railH = listRect.height - 16.0; // 命中层 Positioned(top:8,bottom:8)
-      final tickH = railH / tickCount;
-      final startY = (tickIndex + 4) * tickH;
-      final endY = tickIndex * tickH + tickH / 2;
-      final g = await tester.startGesture(Offset(railHitX(listRect), listRect.top + 8 + startY));
-      await tester.pump();
-      await g.moveBy(Offset(0, endY - startY));
-      await tester.pump();
-      await g.up();
+    /// A1:直接跳到第 index 个轮次头(替代旧刻度拖动)。轮次 = user 行,
+    /// injectJumpScenario 每回合一条 user → round 5 的锚行与旧 tick 5 相同。
+    Future<void> jumpToRound(WidgetTester tester, int index) async {
+      final chat = tester.state<State>(
+          find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
+      final future = (chat as dynamic).debugJumpToRoundForTest(index) as Future;
+      await tester.pumpAndSettle();
+      await future;
       await tester.pumpAndSettle();
     }
 
-    /// tick 5 锚行(_MeasuredRow 盒顶)相对视口盒顶的距离。
+    /// 第 5 轮锚行(_MeasuredRow 盒顶)相对视口盒顶的距离。
     double anchorTopGap(WidgetTester tester) {
       final anchor = find.ancestor(
         of: find.textContaining('目标锚行超长内容'),
@@ -1040,26 +918,26 @@ void main() {
     State chatState(WidgetTester tester) =>
         tester.state<State>(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
 
-    testWidgets('㉜ 终验钉位:锚行顶缘==16px±0.5(估计链自洽落点=结构 24px,断言只能由终验满足)', (tester) async {
+    testWidgets('㉜ 终验钉位:锚行顶缘==16px±0.5(8px 修正后估算链直接落 16px)', (tester) async {
       final scrollable = await pumpJumpScenario(tester);
       expect(scrollable.position.maxScrollExtent, greaterThan(600), reason: '前置:内容可滚,落点不受 clamp 干扰');
       await warmPrefix(tester, scrollable);
-      await railJumpToTick(tester, 5, 35);
+      await jumpToRound(tester, 5);
       expect(anchorTopGap(tester), closeTo(16, 0.5),
-          reason: 'G5:终验实测钉位——估计链自洽落点(盒顶相对 24px,farEndPadding 结构偏移)≠视觉到位,16px 判据只能由实测修正满足');
+          reason: '8px 修正:估计链自洽落点即视觉 16px(旧 farEndPadding 多算 8px,只能靠终验拉回)');
     });
 
-    testWidgets('㉝ 换代(items 换实例)后同刻度重跳落点不变——G6(c) 稳定键保留联动终验', (tester) async {
+    testWidgets('㉝ 换代(items 换实例)后同轮次重跳落点不变——G6(c) 稳定键保留联动终验', (tester) async {
       final scrollable = await pumpJumpScenario(tester);
       await warmPrefix(tester, scrollable);
-      await railJumpToTick(tester, 5, 35);
+      await jumpToRound(tester, 5);
       expect(anchorTopGap(tester), closeTo(16, 0.5), reason: '前置:首跳终验钉位');
       // 最新端追加一回合 → _refold 换实例(旧行为:实例键全清 → 缓存只剩重建
       // 行,重跳落点漂移;G6(c):稳定键保留)。新行未物化只带单行 est 级残差,
       // 落点仍在物化带内,由终验吸收。
       work.debugIngestEventForTest(userEvent(500, '换代用最新端新消息', 'r500'));
       await tester.pumpAndSettle();
-      await railJumpToTick(tester, 5, 36);
+      await jumpToRound(tester, 5);
       expect(anchorTopGap(tester), closeTo(16, 0.5),
           reason: 'G6(c)+G5:换代不清稳定键,重跳落点仍钉 16px(design §5.5 验收:两种前置落点差 ≤2px)');
     });
@@ -1123,26 +1001,6 @@ void main() {
       }
       work.sendSinkForTest = null;
     });
-
-    testWidgets('㉟ G6(a) 抓住定位条即作废在飞跳转(++_jumpSeq)', (tester) async {
-      await pumpApp(tester);
-      work.subscribe('S');
-      await tester.pump();
-      injectScrollableContent();
-      await tester.pumpAndSettle();
-      final state = chatState(tester);
-      final before = (state as dynamic).debugJumpSeqForTest() as int;
-      final listRect = tester.getRect(find.byType(ListView));
-      // 抓住定位条(默认贴左,railHitX 距左缘 42;位移超 slop → 命中层认领)
-      final g = await tester.startGesture(Offset(railHitX(listRect), listRect.center.dy));
-      await tester.pump();
-      await g.moveBy(const Offset(0, 30));
-      await tester.pump();
-      expect((state as dynamic).debugJumpSeqForTest(), before + 1,
-          reason: 'G6(a):抓条 = 取消跳转意图,在飞收敛循环下一轮守卫即退出,不再抢回视口');
-      await g.up();
-      await tester.pumpAndSettle();
-    });
   });
 
   // ══ B5-3/B5-4 丙组(G7/G8,bugfix5-fold2 报告拍板)═══════════════════════════
@@ -1204,73 +1062,72 @@ void main() {
           reason: 'G8:宽度非法预排失败,调用方退化为现状(postFrame 校正兜底)');
     });
 
-    testWidgets('㊳ _TurnGroupRow 展开区:tool 区 padding 8 恒在 + notes(展开态不限行) + tool 折叠态回调 + FileEditsCard 结构', (tester) async {
-      // notes 8 行文本 → 展开态 maxLines: null 完整渲染 8 行(引擎取整
-      // 12×1.4=16.8 → 17.0/行 → 136;预排与渲染同解析器,期望按引擎实值写);
-      // tool 1 行(回调 30)
+    testWidgets('㊳ _TurnGroupRow 展开区(块版):每块头行 + 展开块 min(内容高, 封顶) + FileEditsCard 结构', (tester) async {
+      // 两个块都收起:每块 = margin 4 + divider 1 + padding 14 + 头行
+      // max(16, 12px 单行高) = 36;两块 = 72。
       expect(
         workTurnGroupExpandHeight(
-          noteTexts: ['a\nb\nc\nd\ne\nf\ng\nh'],
+          blocks: const [
+            WorkBlockExpandSpec(expanded: false, contentH: 500),
+            WorkBlockExpandSpec(expanded: false, contentH: 500),
+          ],
           fileEditCount: 0,
-          toolRowCount: 1,
           colWidth: 300,
+          blockMaxHeight: 200,
           textScaler: TextScaler.noScaling,
-          toolRowHeight: (_) => 30.0,
         ),
-        closeTo(8 + 4 + 136.0 + 19.0 + 30, 0.1),
-        reason: '展开态:notes 不限行完整渲染 8 行 + 「工具调用 1 次」标签行(6+11+2,Ahem 11px 单行) + tool 折叠态(需求3 两段式)',
+        closeTo(2 * (4 + 1 + 14 + 16), 0.1),
+        reason: 'A4/A5:块默认收起,只贡献头行(内容高被忽略)',
       );
-      // 需求3:思考小节——「思考 2 段」标签(6+11+2=19) + 2 段(各 4+17,
-      // 12px×1.4 单行引擎取整 17);无 tool 行不加工具标签,tool 区 padding 8 恒在。
+      // 一块展开:内容 500 > 封顶 200 → 只加 8 + 200。
       expect(
         workTurnGroupExpandHeight(
-          noteTexts: const [],
-          reasoningTexts: ['思考一', '思考二'],
+          blocks: const [
+            WorkBlockExpandSpec(expanded: true, contentH: 500),
+          ],
           fileEditCount: 0,
-          toolRowCount: 0,
           colWidth: 300,
+          blockMaxHeight: 200,
           textScaler: TextScaler.noScaling,
-          toolRowHeight: (_) => 30.0,
         ),
-        closeTo(8 + (6 + 11 + 2) + 2 * (4 + 17.0), 0.1),
-        reason: '需求3:思考标签行 + 段预排(展开态 maxLines 200,单行时同旧公式)',
+        closeTo((4 + 1 + 14 + 16) + 8 + 200, 0.1),
+        reason: 'A5:内容超长按 blockMaxHeight 封顶',
       );
-      // 全空组:只剩 tool 区 Padding(8,0,8,8) 8px(展开空内容组,ΔH = 结构常数;
-      // 需求3:无 reasoning/无 tool 行时不加任何小节标签)
+      // 展开但内容短:自然撑高。
       expect(
         workTurnGroupExpandHeight(
-          noteTexts: const [],
+          blocks: const [
+            WorkBlockExpandSpec(expanded: true, contentH: 40),
+          ],
           fileEditCount: 0,
-          toolRowCount: 0,
           colWidth: 300,
+          blockMaxHeight: 200,
           textScaler: TextScaler.noScaling,
-          toolRowHeight: (_) => 30.0,
         ),
-        closeTo(8, 0.1),
+        closeTo((4 + 1 + 14 + 16) + 8 + 40, 0.1),
+        reason: 'A5:内容短自然撑高',
       );
       // fileEdits 5(>4):card = 16 + max(14, 12) + 4 + 4 行×(4+12) + 二级按钮
-      // (4+max(14,11)) + border 2 = 118;全式 = 8(tool 区) + 118 + 4(外层下 padding)
+      // (4+max(14,11)) + border 2 = 118;全式 = 118 + 4(外层下 padding)。
       expect(
         workTurnGroupExpandHeight(
-          noteTexts: const [],
+          blocks: const [],
           fileEditCount: 5,
-          toolRowCount: 0,
           colWidth: 300,
+          blockMaxHeight: 200,
           textScaler: TextScaler.noScaling,
-          toolRowHeight: (_) => 30.0,
         ),
-        closeTo(8 + (16 + 14 + 4 + 4 * 16 + 18 + 2) + 4, 0.1),
+        closeTo((16 + 14 + 4 + 4 * 16 + 18 + 2) + 4, 0.1),
         reason: 'G8:FileEditsCard 结构展开(头行/4 文件行/二级按钮/border)',
       );
       // 非法宽度 → 预排失败
       expect(
         workTurnGroupExpandHeight(
-          noteTexts: const [],
+          blocks: const [],
           fileEditCount: 0,
-          toolRowCount: 0,
           colWidth: 0,
+          blockMaxHeight: 200,
           textScaler: TextScaler.noScaling,
-          toolRowHeight: (_) => 30.0,
         ),
         isNull,
       );
@@ -1378,8 +1235,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(historyReqs(), reqsBeforeExpand,
           reason: 'G7(b):折叠补偿 jumpTo 围 _jumpActive,didEndScroll 的 loadOlder 护栏拦截——用户只是展开折叠行,没有滚动意图');
-      // 展开补偿仍生效(组展开可见,既有 R4 语义不回退)
-      expect(find.textContaining('叙述一'), findsWidgets, reason: 'R4:展开明细透出,防护不吞正常补偿');
+      // 展开补偿仍生效(组展开后块头可见,既有 R4 语义不回退)
+      expect(find.text('思考与工具'), findsWidgets, reason: 'R4:展开后块头透出,防护不吞正常补偿');
       work.sendSinkForTest = null;
     });
 

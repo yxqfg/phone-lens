@@ -280,16 +280,36 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       await pumpApp(tester);
-      // 一组(3 工具行 + 6 行叙述)刚好装进小视口:收起 < 视口,展开后越过
+      // A4/A5:块默认收起,组展开只加「块头」——用多个 step 的工具调用撑出
+      // 足够多的过程块(每 step 一块),让展开增量越过小视口。
+      // 合并语义:相邻过程块会并成一个块头,这里给每 step 补一条带 tool-call
+      // 的过程叙述(次级输出)把过程块隔开,保持「每 step 一个块头」的几何前提。
       ingest(100, 'turn/start', {'turn': 1});
-      // 8 条工具明细:展开增量 ≈ 8×35 = 280 > 收起态余量(叙述会被提升出组,
-      // 组内只剩工具行,靠工具行数量撑出「展开后可滚」)
-      for (var i = 0; i < 8; i++) {
-        ingest(101 + i * 2, 'tool/call', toolCall('c$i', 'read', ''));
-        ingest(102 + i * 2, 'tool/result', toolResult('c$i', 'read 完成'));
+      for (var i = 1; i <= 20; i++) {
+        ingest(100 + i * 2, 'tool/call', {
+          'callId': 'c$i',
+          'name': 'read',
+          'step': i,
+          'arguments': '',
+        });
+        ingest(101 + i * 2, 'tool/result', {
+          ...toolResult('c$i', 'read 完成'),
+          'step': i,
+        });
+        ingest(150 + i, 'assistant/message', {
+          'turn': 1,
+          'step': i,
+          'message': {
+            'role': 'assistant',
+            'content': [
+              {'type': 'text', 'text': '步骤 $i 过程叙述'},
+              {'type': 'tool-call', 'callId': 'c$i', 'name': 'read'},
+            ],
+          },
+        });
       }
-      ingest(120, 'assistant/message', note('叙述一\n叙述二\n叙述三\n叙述四\n叙述五\n叙述六'));
-      ingest(121, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
+      ingest(200, 'assistant/message', note('叙述一\n叙述二\n叙述三\n叙述四\n叙述五\n叙述六'));
+      ingest(201, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
       await tester.pumpAndSettle();
       final state = chatState(tester);
       final scrollable = listScrollable(tester);
@@ -310,15 +330,15 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pumpAndSettle();
       expect(scrollable.position.pixels, moreOrLessEquals(px, epsilon: 0.5), reason: '无回弹(位置已稳定)');
-      expect(writes(state), lessThanOrEqualTo(2), reason: '短会话同样 ≤2 次写点');
-      expect(writes(state), greaterThanOrEqualTo(1), reason: '可滚场景确实做了预跳');
+      // A2:短会话(maxScrollExtent≈0)展开不做预跳,postFrame 越界回滚到点击前
+      // 位置(= 0)也无写点——组头随内容自然上滚(整合裁决 ②)。
+      expect(writes(state), 0, reason: 'A2/整合裁决 ②:短会话展开视口保持,不写像素');
     });
 
-    testWidgets('F12 展开态但缓存缺失(live 组流式期 postFrame 未写入)→ 折叠不误判为展开', (tester) async {
+    testWidgets('F12 展开态但缓存缺失(closed 组)→ 折叠不误判为展开', (tester) async {
       await pumpApp(tester);
-      // 长历史 + 一个进行中的回合(无 turn/end = open/live):live 组流式
-      // rebuild 会让展开点击的 postFrame 失配,缓存写不进去——用 debug 钩子
-      // 只清缓存、保留展开态,精确复现「expanded==true 且 cached==null」。
+      // 长历史 + 一个已闭合回合(A2 后 open 组不再预补偿,本用例改用 closed
+      // 组覆盖「expanded==true 且 cached==null」的收起向判定)。
       for (var i = 0; i < 10; i++) {
         work.debugIngestEventForTest(userEvent(i, '这是一条比较长的用户消息用来撑出滚动距离 $i ' * 2, 'r$i'));
       }
@@ -328,13 +348,14 @@ void main() {
         ingest(102 + i * 2, 'tool/result', toolResult('c$i', 'read 完成'));
       }
       ingest(120, 'assistant/message', note('进行中的叙述'));
+      ingest(121, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
       await tester.pumpAndSettle();
       final state = chatState(tester);
       final scrollable = listScrollable(tester);
       await tester.tap(turnWrap());
       await tester.pumpAndSettle();
       expect(expandCache(state)['t1'], isNotNull, reason: '前置:展开已写入缓存');
-      expect(find.textContaining('工具调用'), findsOneWidget, reason: '前置:组已展开');
+      expect(find.text('思考与工具'), findsOneWidget, reason: '前置:组已展开(块头可见)');
       (state as dynamic).debugClearExpandCacheForTest();
       await tester.pump();
       expect(expandCache(state), isEmpty, reason: '前置:缓存已清、组仍展开');
@@ -347,7 +368,7 @@ void main() {
           reason: 'fold:收起向缓存缺失 → 放弃预补偿,绝不按展开向预跳');
       await tester.pumpAndSettle();
       expect(estimates(state), est0, reason: 'fold:收起向缺失缓存不消耗 TextPainter 估算');
-      expect(find.textContaining('工具调用'), findsNothing, reason: '组已收起(postFrame 校正兜底)');
+      expect(find.text('思考与工具'), findsNothing, reason: '组已收起(postFrame 校正兜底)');
       expect(scrollable.position.pixels,
           lessThanOrEqualTo(scrollable.position.maxScrollExtent + 0.5),
           reason: 'pixels 不越界(不会跳最旧端)');
@@ -366,10 +387,13 @@ void main() {
       await tester.pumpAndSettle();
       final state = chatState(tester);
       final scrollable = listScrollable(tester);
-      await tester.tap(turnWrap()); // 展开组,工具行透出
+      await tester.tap(turnWrap()); // 展开组,块头透出
+      await tester.pumpAndSettle();
+      // A4:工具行在「思考与工具」块内,块默认收起——先展开块。
+      await tester.tap(find.text('思考与工具'));
       await tester.pumpAndSettle();
       final toolRow = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ToolRow');
-      expect(toolRow, findsOneWidget, reason: '前置:展开组后工具行可见');
+      expect(toolRow, findsOneWidget, reason: '前置:展开组 + 块后工具行可见');
       // 点头部而非中心:展开后工具行变高,中心落在展开区(不在 InkWell 内)
       Future<void> tapToolHead() async {
         final r = tester.getRect(toolRow);
@@ -432,8 +456,10 @@ void main() {
       await tester.pumpAndSettle();
       final state = chatState(tester);
       final writes0 = writes(state);
-      // 先展开组,让组内工具行透出
+      // 先展开组,再展开「思考与工具」块,工具行才透出(A4/A5 默认收起)
       await tester.tap(turnWrap());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('思考与工具'));
       await tester.pumpAndSettle();
       final toolRow = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ToolRow');
       expect(toolRow, findsOneWidget);
@@ -448,35 +474,41 @@ void main() {
       expect(writesMid, greaterThanOrEqualTo(writes0));
     });
 
-    testWidgets('F10 组内 tool 行状态变化 → 指纹失效、重新估算(不吃过期实测 H)', (tester) async {
+    testWidgets('F10 组内 tool 行状态变化(closed 组)→ 指纹失效、重新估算', (tester) async {
       await pumpApp(tester);
-      // 运行中的工具行(无 result → '运行中';spinner 无限动画,全程用固定 pump)
+      // A2 后 open 组不预补偿,本用例改用 closed 组:turn/end 时工具仍「运行中」,
+      // 晚到的 result 在下一回合开启后回填该行状态 → 指纹必须失效。
       ingest(100, 'turn/start', {'turn': 1});
       ingest(101, 'tool/call', toolCall('c1', 'read', '{"path":"a.txt"}'));
       ingest(103, 'assistant/message', note('状态变化用例叙述'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      ingest(104, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}});
+      await tester.pumpAndSettle();
       final state = chatState(tester);
       expect(turnWrap(), findsOneWidget);
       // 展开(指纹含 toolName=read + 状态 'r')→ 缓存写入实测 H
       await tester.tap(turnWrap());
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
       final h0 = expandCache(state)['t1'];
       expect(h0, isNotNull, reason: '前置:运行中状态已写入展开缓存');
       final est0 = estimates(state);
-      // 状态变化 运行中 → 完成(items 换代,缓存保留,只有指纹失效)
-      ingest(102, 'tool/result', toolResult('c1', 'read 完成'));
+      // 新回合开启后,晚到的结果回填第 1 回合工具行:运行中 → 完成(指纹失效)
+      ingest(200, 'turn/start', {'turn': 2});
+      ingest(201, 'tool/result', toolResult('c1', 'read 完成'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(expandCache(state)['t1'], h0, reason: 'owner 换代不清缓存(只让指纹失效)');
+      // 第 1 回合组(两个 turnGroup,按 group.key 精确定位)
+      final g1 = find.byWidgetPredicate(
+        (w) => w.runtimeType.toString() == '_TurnGroupRow' && (w as dynamic).group.key == 't1',
+      );
+      expect(g1, findsOneWidget);
       // 收起:指纹不符 → 放弃预补偿(不拿过期 H 预跳),不触发估算
-      await tapGroupHead(tester, turnWrap());
+      await tapGroupHead(tester, g1);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(estimates(state), est0, reason: '收起向指纹不符 = 放弃预补偿,不消耗估算');
       // 再展开:指纹不符 → 重新估算(旧实现只比 key,会误用运行中的旧 H)
-      await tester.tap(turnWrap());
+      await tester.tap(g1);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(estimates(state), est0 + 1,

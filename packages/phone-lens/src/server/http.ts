@@ -22,6 +22,8 @@ import { refreshAppApkLinks, resolveLatestGiteeApk } from "./apk-link.js";
 import { buildPairingQr } from "./qr.js";
 import { VIEW_HTML } from "./static-view.js";
 import { clientKey, corsFor, deviceAuth, isAllowedHost, isLoopback, isLoopbackOrigin, queryOf, RateLimiter } from "./auth.js";
+import { lanAddresses } from "./qr.js";
+import { networkSignature, startNetworkWatcher } from "./network-watch.js";
 
 export interface ServerDeps {
   config: LensConfig;
@@ -218,6 +220,33 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
     log("warn", `port ${preferredPort} busy, fell back to ${boundPort}`);
   }
   log("info", `phone-lens listening on ${config.server.host}:${config.server.port} (paired devices: ${devices.count()})`);
+  // 需求3: watch the LAN address set so a cached pairing QR in an open panel is
+  // refreshed after a Wi-Fi switch / DHCP lease change. The server binds
+  // 0.0.0.0 (no rebind needed) — views just re-fetch /qr.json. Startup must
+  // never depend on this: a throwing interface enumeration only kills the
+  // watcher, never the receiver.
+  let stopNetworkWatcher: (() => void) | null = null;
+  try {
+    stopNetworkWatcher = startNetworkWatcher({
+      snapshot: () => networkSignature(lanAddresses(), config.server.port),
+      onChange: () => {
+        try {
+          const addrs = lanAddresses();
+          const port = config.server.port;
+          const urls = (addrs.length > 0 ? addrs : [{ ip: "127.0.0.1" }]).map((a) => `http://${a.ip}:${port}`);
+          log("info", `network changed — pairing QR address is now ${addrs[0]?.ip ?? "127.0.0.1"}:${port}`);
+          // no window open = nobody to tell (the next panel open fetches fresh)
+          if ((hub.viewCount?.() ?? 0) > 0) {
+            hub.broadcastToViews({ type: "network_changed", host: addrs[0]?.ip, port, urls });
+          }
+        } catch (error) {
+          log("warn", `network watcher callback failed: ${String(error)}`);
+        }
+      },
+    });
+  } catch (error) {
+    log("warn", `network watcher unavailable: ${String(error)}`);
+  }
   // One-shot boot sweep: the per-upload prunes only run on successful /upload
   // calls, so files that aged past their TTL while the host was down (or just
   // idle — pure viewing / work-session use) sat until the next photo. Sweep
@@ -234,6 +263,11 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
     port: config.server.port,
     dispose: async () => {
       clearInterval(heartbeat);
+      // 需求3: stop the LAN watcher alongside the heartbeat (same leak rule)
+      try {
+        stopNetworkWatcher?.();
+      } catch {}
+      stopNetworkWatcher = null;
       hub.dispose();
       hub.detachAll();
       deps.workBridge.dispose();

@@ -100,20 +100,18 @@ void main() {
     expect(rp.didExceedMaxLines, isTrue, reason: '两行装不下 → 必须走 ellipsis');
   });
 
-  testWidgets('320x640 档位页无溢出;返回键回列表页', (tester) async {
+  testWidgets('320x640 有推理档位的模型也直接切换(需求6:无二级档位页)', (tester) async {
     await _pumpSheet(tester, size: const Size(320, 640));
     expect(tester.takeException(), isNull);
     await tester.tap(find.text(kLongModelName));
-    await tester.pump(); // _pick → setState(_effortsFor/_effortsProvider)
-    expect(tester.takeException(), isNull, reason: '二级页(推理档位)也不溢出');
-    expect(find.text('$kLongModelName · 推理档位'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.arrow_back));
-    await tester.pump(); // 返回动作清空 _effortsFor/_effortsProvider
+    await tester.pump(); // _pick → 直接 _apply(subscribedId 为 null → 立即失败)
     expect(tester.takeException(), isNull);
-    expect(find.byIcon(Icons.arrow_back), findsNothing, reason: '已回一级页(标题 Row 换回 tune 图标)');
+    expect(find.text('$kLongModelName · 推理档位'), findsNothing, reason: '档位二级页已取消');
+    expect(find.byIcon(Icons.arrow_back), findsNothing);
+    expect(find.text('模型'), findsOneWidget, reason: '标题恒为「模型」');
   });
 
-  testWidgets('点档位行:provider 用 _pick 存下的字符串,不按对象身份反查', (tester) async {
+  testWidgets('点模型行:直接发 work_select_model,保留档位但支持才带上', (tester) async {
     final frames = <Map<String, dynamic>>[];
     WorkStore.instance.sendSinkForTest = frames.add;
     addTearDown(() {
@@ -123,14 +121,13 @@ void main() {
     WorkStore.instance.subscribedId.value = 'test-session'; // 让 selectModel 真正发帧
     await _pumpSheet(tester, size: const Size(320, 640));
     await tester.tap(find.text(kLongModelName));
-    await tester.pump();
-    frames.clear();
-    await tester.tap(find.text('低'));
     await tester.pump(); // _apply 同步发 work_select_model 帧
     final select = frames.firstWhere((f) => f['type'] == 'work_select_model', orElse: () => <String, dynamic>{});
-    expect(select['provider'], 'deepseek', reason: '修复前 _effortsGroup! 按对象身份匹配,catalog 重灌后变 null 会崩');
+    expect(select['provider'], 'deepseek');
     expect(select['model'], 'long-model');
-    expect(select['reasoningEffort'], 'low');
+    // 当前档位未知(defaultSelection 不带 reasoningEffort)→ 默认档 = 不写 key
+    // (绝不能传 'default' / 空串,dsh 会拒绝)。
+    expect(select.containsKey('reasoningEffort'), isFalse);
     // selectModel 无 ack,_request 的 15s timeout Timer 挂着——fakeAsync 推进
     // 20s 触发它,避免测试结束报 "Timer is still pending";顺带覆盖错误文案行。
     await tester.pump(const Duration(seconds: 20));

@@ -300,9 +300,13 @@ const SAVE_MODES = [
 	"both"
 ];
 /**
+
 * User-facing capture settings, persisted as JSON under the plugin data dir.
+
 * Stored host-side on purpose: the folder save happens on this machine, and
+
 * every loopback view (overlay, /view.html) must see the same mode.
+
 */
 var AppSettingsStore = class {
 	data;
@@ -405,8 +409,11 @@ const TIMEOUT_MS = 6e3;
 let cached$1 = null;
 let inflight$1 = null;
 /** Running plugin version. `../package.json` matches http.ts's hostVersion():
+
 * tsdown flattens every entry into lib/*.js, so ONE level up is the package
+
 * root in BOTH bundle shapes (lib/index.js, lib/dev.js). A failed read (or
+
 * "0.0.0") makes the caller report null — never a bogus "update available". */
 function ownVersion$1() {
 	try {
@@ -416,11 +423,31 @@ function ownVersion$1() {
 		return "0.0.0";
 	}
 }
-/** Three-segment x.y.z compare, tolerant of a leading "v" (missing segments = 0). */
+/**
+
+* ONE version vocabulary for the whole host side. Sources disagree on shape:
+
+* the Gitee release tag already carries a leading "v" (v1.2.3), package.json
+
+* does not (1.2.3), and build metadata may ride a "+sha" suffix. Normalize to
+
+* a bare three-segment x.y.z (missing/non-numeric segments = 0) so display and
+
+* comparison never drift apart — the web UI mirrors this exact rule in
+
+* client.js (verKey/verLabel); keep the two in lockstep.
+
+*/
+function normalizeVersion(v) {
+	const raw = (v ?? "").trim().replace(/^[vV]/, "").split("+")[0] ?? "";
+	const seg = raw.split(".").slice(0, 3).map((s) => /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : "0");
+	while (seg.length < 3) seg.push("0");
+	return seg.join(".");
+}
+/** Three-segment x.y.z compare over the normalized form (missing segments = 0). */
 function compareVersions(a, b) {
-	const parse = (v) => v.trim().replace(/^v/, "").split(".").map((seg) => Number.parseInt(seg, 10) || 0);
-	const pa = parse(a);
-	const pb = parse(b);
+	const pa = normalizeVersion(a).split(".").map((s) => Number.parseInt(s, 10) || 0);
+	const pb = normalizeVersion(b).split(".").map((s) => Number.parseInt(s, 10) || 0);
 	for (let i = 0; i < 3; i++) {
 		const av = pa[i] ?? 0;
 		const bv = pb[i] ?? 0;
@@ -428,8 +455,37 @@ function compareVersions(a, b) {
 	}
 	return 0;
 }
+/**
+
+* A release tag we can actually compare: optional leading v/V + plain dotted
+
+* digits. Prerelease/named tags ("v1.2.3-beta", "nightly") are NOT downgraded
+
+* inside compareVersions — they are skipped here so a beta tag can never be
+
+* advertised as the latest stable release.
+
+*/
+const VERSION_TAG_RE = /^[vV]?[0-9]+([.][0-9]+)*$/;
+/** Highest comparable tag + the raw tag it came from (null when none qualify). */
+function pickLatestTagEntry(tags) {
+	let best = null;
+	for (const tag of tags) {
+		if (typeof tag !== "string") continue;
+		const raw = tag.trim();
+		if (!VERSION_TAG_RE.test(raw)) continue;
+		const latest = normalizeVersion(raw);
+		if (best === null || compareVersions(latest, best.latest) > 0) best = {
+			latest,
+			raw
+		};
+	}
+	return best;
+}
 /** Highest release tag across the first page of the trusted Gitee feed, or
+
 *  null on any failure. Client-side max() over tag_name, so a stale-but-recently
+
 *  edited release can never shadow the real newest version. */
 async function fetchLatestGiteeTag() {
 	try {
@@ -439,21 +495,22 @@ async function fetchLatestGiteeTag() {
 		if (!res.ok) return null;
 		const data = await res.json();
 		if (!Array.isArray(data)) return null;
-		let best = null;
+		const tags = [];
 		for (const row of data) {
 			const tag = row?.tag_name;
-			if (typeof tag !== "string" || !tag.trim()) continue;
-			const clean = tag.trim();
-			if (best === null || compareVersions(clean, best) > 0) best = clean;
+			if (typeof tag === "string" && tag.trim()) tags.push(tag);
 		}
-		return best;
+		return pickLatestTagEntry(tags);
 	} catch {
 		return null;
 	}
 }
 /**
+
 * Check for a host-side plugin update (cached; called per panel-open).
+
 * Returns null when the feed is unreachable — the UI then shows nothing.
+
 */
 async function checkHostUpdate() {
 	if (cached$1 && Date.now() - cached$1.at < (cached$1.info ? OK_TTL_MS : FAIL_TTL_MS)) return cached$1.info;
@@ -461,11 +518,12 @@ async function checkHostUpdate() {
 	inflight$1 = (async () => {
 		const current = ownVersion$1();
 		let info = null;
-		const latest = current === "0.0.0" ? null : await fetchLatestGiteeTag();
-		if (latest && current !== "0.0.0") info = {
+		const picked = current === "0.0.0" ? null : await fetchLatestGiteeTag();
+		if (picked && current !== "0.0.0") info = {
 			current,
-			latest,
-			updateAvailable: compareVersions(latest, current) > 0,
+			latest: picked.latest,
+			latestRaw: picked.raw,
+			updateAvailable: compareVersions(picked.latest, current) > 0,
 			checkedAt: Date.now()
 		};
 		cached$1 = {
@@ -537,7 +595,9 @@ const REQUEST_TIMEOUT_MS = 6e3;
 let cached = null;
 let inflight = null;
 /** The asset URL comes from an external API response, so re-validate it before
+
 *  it ever reaches a QR code: https only, and only the expected release host —
+
 *  never localhost/loopback/private addresses or any other origin. */
 function isTrustedGiteeAsset(raw) {
 	if (typeof raw !== "string" || !raw.startsWith("https://")) return false;
@@ -574,6 +634,7 @@ async function fetchLatestGiteeApk() {
 	}
 }
 /** Resolve the latest APK URL (cached 10 min, in-flight deduped).
+
 *  Resolves null when the API is unreachable or carries no trusted asset. */
 function resolveLatestGiteeApk() {
 	if (cached && Date.now() - cached.at < CACHE_TTL_MS) return Promise.resolve(cached.url);
@@ -590,9 +651,13 @@ function resolveLatestGiteeApk() {
 	return inflight;
 }
 /**
+
 * Refresh config.app download links in place, but only while they still carry
+
 * the built-in defaults — an explicit user config always wins. Mutating the
+
 * shared config object lets the QR endpoints keep reading the plain fields.
+
 */
 async function refreshAppApkLinks(config) {
 	if (config.app.giteeUrl !== GITEE_APK_DEFAULT) return;
@@ -604,6 +669,25 @@ async function refreshAppApkLinks(config) {
 
 //#endregion
 //#region src/server/qr.ts
+/** Rank an IPv4 candidate: private LAN ranges first, virtual/tethering included. */
+function rankAddress(ip) {
+	if (ip.startsWith("192.168.")) return 0;
+	if (ip.startsWith("172.")) return 1;
+	if (ip.startsWith("10.")) return 2;
+	return 3;
+}
+/**
+
+* Sort addresses so the most useful LAN candidate is first. Extracted from
+
+* lanAddresses() (behaviour unchanged) so the payload tests can feed a fixed
+
+* list instead of the machine's real interfaces.
+
+*/
+function rankAddresses(addrs) {
+	return [...addrs].sort((a, b) => rankAddress(a.ip) - rankAddress(b.ip) || a.ip.localeCompare(b.ip));
+}
 /** Enumerate LAN IPv4 candidates: private ranges first, virtual/tethering included. */
 function lanAddresses() {
 	const out = [];
@@ -614,24 +698,30 @@ function lanAddresses() {
 			iface
 		});
 	}
-	const rank = (ip) => {
-		if (ip.startsWith("192.168.")) return 0;
-		if (ip.startsWith("172.")) return 1;
-		if (ip.startsWith("10.")) return 2;
-		return 3;
+	return rankAddresses(out);
+}
+/**
+
+* Pure pairing payload builder. `host` follows the exact historical rule:
+
+* explicit override, else the highest-ranked LAN address, else loopback.
+
+*/
+function pairingPayload(addrs, port, code, originOverride) {
+	const host = originOverride ?? addrs[0]?.ip ?? "127.0.0.1";
+	const urls = (addrs.length > 0 ? addrs : [{ ip: "127.0.0.1" }]).map((a) => `http://${a.ip}:${port}`);
+	const payload = `lensmate://pair?v=1&host=${encodeURIComponent(host)}&port=${port}&code=${code}`;
+	return {
+		payload,
+		urls,
+		host
 	};
-	return out.sort((a, b) => rank(a.ip) - rank(b.ip) || a.ip.localeCompare(b.ip));
 }
 /** Build the full pairing payload + rendered QR (data URL for browsers, ASCII for terminals). */
 async function buildPairingQr(code, expiresAt, config, originOverride) {
 	const addrs = lanAddresses();
-	const host = originOverride ?? addrs[0]?.ip ?? "127.0.0.1";
 	const port = config.server.port;
-	const payload = `lensmate://pair?v=1&host=${encodeURIComponent(host)}&port=${port}&code=${code}`;
-	const urls = (addrs.length > 0 ? addrs : [{
-		ip: "127.0.0.1",
-		iface: "loopback"
-	}]).map((a) => `http://${a.ip}:${port}`);
+	const { payload, urls } = pairingPayload(addrs, port, code, originOverride);
 	const [pngDataUrl, ascii] = await Promise.all([QRCode.toDataURL(payload, {
 		errorCorrectionLevel: "M",
 		margin: 2,
@@ -842,6 +932,12 @@ function connect() {
         // pairing consumed the one-time code: rotate the QR now, don't wait
         // for the uplink (this page keys off nothing else to trigger it)
         log('设备已配对' + (m.name ? ': ' + m.name : '') + ',二维码已更换', 'ok');
+        void refreshQr();
+        break;
+      case 'network_changed':
+        // 需求3: the host's LAN address changed — a read-only re-fetch, NOT a
+        // pairing-code rotation (the code stays valid; only its host moves)
+        log('网络地址已变化,正在更新二维码…');
         void refreshQr();
         break;
       case 'capture_pending':
@@ -1061,6 +1157,105 @@ function queryOf(req) {
 }
 
 //#endregion
+//#region src/server/network-watch.ts
+/**
+* LAN address watcher (需求3): the pairing QR embeds `lanAddresses()[0]`, so a
+* Wi-Fi switch / DHCP lease change silently invalidates every already-open
+* panel's QR. The server binds 0.0.0.0 (no rebind needed), so the host can
+* simply notice the address set changed and tell the views to re-fetch.
+*
+* Design constraints:
+* - The snapshot is a pure signature string — same addresses + port = same QR
+*   content, so compare signatures, never interface names.
+* - DHCP / APIPA flaps produce transient one-off changes; require the new
+*   signature to be observed `confirmations` times in a row (default 2) before
+*   firing. An A→B→A flap never fires (B is never seen twice).
+* - Every callback is contained: a throwing snapshot/onChange must never kill
+*   the host (setInterval callback throws are fatal).
+*/
+/** Stable signature of everything the pairing payload depends on. */
+function networkSignature(addrs, port) {
+	return `${port}|${addrs.map((a) => a.ip).join(",")}`;
+}
+/**
+* Pure confirmation state machine (exported so tests need no real 5s clock).
+*
+* `candidate` defaults to null, which keeps the classic 4-argument form
+* (`observe(prev, next, count, confirmations)`) working: any two consecutive
+* differing readings fire. The watcher passes its own candidate so a B→D→D
+* sequence confirms D, while B→D→A does not fire at all.
+*/
+function observe(prev, next, count, confirmations = 2, candidate = null) {
+	const need = Math.max(1, Math.floor(confirmations));
+	if (next === prev) return {
+		prev,
+		candidate: null,
+		count: 0,
+		fire: false
+	};
+	const continued = candidate === null || candidate === next;
+	const confirmed = continued ? count + 1 : 1;
+	if (confirmed >= need) return {
+		prev: next,
+		candidate: null,
+		count: 0,
+		fire: true
+	};
+	return {
+		prev,
+		candidate: next,
+		count: confirmed,
+		fire: false
+	};
+}
+/**
+* Start polling the network signature. The first snapshot only primes the
+* baseline (never fires). Returns a disposer; the interval is unref'd so a
+* linked dev host can still exit on its own.
+*/
+function startNetworkWatcher(opts) {
+	const intervalMs = opts.intervalMs ?? 5e3;
+	const confirmations = opts.confirmations ?? 2;
+	let prev = "";
+	let primed = false;
+	try {
+		prev = opts.snapshot();
+		primed = true;
+	} catch {}
+	let candidate = null;
+	let count = 0;
+	let stopped = false;
+	const tick = () => {
+		if (stopped) return;
+		let next;
+		try {
+			next = opts.snapshot();
+		} catch {
+			return;
+		}
+		if (!primed) {
+			prev = next;
+			primed = true;
+			return;
+		}
+		const result = observe(prev, next, count, confirmations, candidate);
+		prev = result.prev;
+		candidate = result.candidate;
+		count = result.count;
+		if (result.fire) try {
+			opts.onChange(result.prev);
+		} catch {}
+	};
+	const timer = setInterval(tick, intervalMs);
+	const unref = timer.unref;
+	if (typeof unref === "function") unref.call(timer);
+	return () => {
+		stopped = true;
+		clearInterval(timer);
+	};
+}
+
+//#endregion
 //#region src/server/http.ts
 /** Process-lifetime marker: surfaces service rebuilds via /status. */
 const SERVER_BOOT_AT = Date.now();
@@ -1198,6 +1393,30 @@ async function startLensServer(deps) {
 		log("warn", `port ${preferredPort} busy, fell back to ${boundPort}`);
 	}
 	log("info", `phone-lens listening on ${config.server.host}:${config.server.port} (paired devices: ${devices.count()})`);
+	let stopNetworkWatcher = null;
+	try {
+		stopNetworkWatcher = startNetworkWatcher({
+			snapshot: () => networkSignature(lanAddresses(), config.server.port),
+			onChange: () => {
+				try {
+					const addrs = lanAddresses();
+					const port = config.server.port;
+					const urls = (addrs.length > 0 ? addrs : [{ ip: "127.0.0.1" }]).map((a) => `http://${a.ip}:${port}`);
+					log("info", `network changed — pairing QR address is now ${addrs[0]?.ip ?? "127.0.0.1"}:${port}`);
+					if ((hub.viewCount?.() ?? 0) > 0) hub.broadcastToViews({
+						type: "network_changed",
+						host: addrs[0]?.ip,
+						port,
+						urls
+					});
+				} catch (error) {
+					log("warn", `network watcher callback failed: ${String(error)}`);
+				}
+			}
+		});
+	} catch (error) {
+		log("warn", `network watcher unavailable: ${String(error)}`);
+	}
 	pruneUploads(deps.fallbackDir, config.limits.maxStoredUploads).catch((error) => log("warn", `upload pruning failed: ${String(error)}`));
 	prunePending(deps.pendingDir, PENDING_TTL_MS).catch(() => {});
 	resolveLatestGiteeApk().then((url) => {
@@ -1207,6 +1426,10 @@ async function startLensServer(deps) {
 		port: config.server.port,
 		dispose: async () => {
 			clearInterval(heartbeat);
+			try {
+				stopNetworkWatcher?.();
+			} catch {}
+			stopNetworkWatcher = null;
 			hub.dispose();
 			hub.detachAll();
 			deps.workBridge.dispose();
@@ -2000,6 +2223,30 @@ var ViewHub = class {
 	*/
 	previewState = "off";
 	stallTimer = null;
+	/**
+	
+	* Host→view binary fan-out is paused (the web UI is pairing a SECOND phone
+	
+	* and must keep the QR card visible). ONLY the preview stops: ingestFrame
+	
+	* still refreshes lastFrame/lastFrameAt/fps, so the active phone's socket,
+	
+	* capture injection and the devices list stay untouched. The flag is
+	
+	* hub-wide, not per-view (every window sees the same stream_paused).
+	
+	*/
+	viewPaused = false;
+	/**
+	
+	* The view is in its add-device flow. The next camera uplink that is NOT
+	
+	* the active device becomes the active one (the freshly paired phone takes
+	
+	* the hot seat); a reconnect of the SAME active phone must not clear it.
+	
+	*/
+	addDeviceMode = false;
 	constructor(config, log) {
 		this.config = config;
 		this.log = log;
@@ -2044,6 +2291,7 @@ var ViewHub = class {
 		this.abandonedDirect.clear();
 	}
 	attachCamera(deviceId, ws, name) {
+		const wasActive = this.activeDeviceId === deviceId;
 		const prev = this.cameras.get(deviceId);
 		if (prev) {
 			this.log("warn", `camera re-attach: kicking previous ws for ${deviceId.slice(0, 8)}`);
@@ -2065,6 +2313,11 @@ var ViewHub = class {
 			measuredFps: 0
 		};
 		this.cameras.set(deviceId, cam);
+		if (this.addDeviceMode && !wasActive && deviceId !== this.activeDeviceId) {
+			this.selectDevice(deviceId);
+			this.addDeviceMode = false;
+			this.setViewPaused(false);
+		}
 		if (this.activeDeviceId === null) {
 			this.activeDeviceId = deviceId;
 			this.preferredDeviceId = deviceId;
@@ -2306,7 +2559,9 @@ var ViewHub = class {
 		}
 		if (this.activeDeviceId === deviceId) {
 			this.markPreviewActive();
-			for (const view of this.views) if (view.readyState === view.OPEN) view.send(frame, { binary: true });
+			if (!this.viewPaused) {
+				for (const view of this.views) if (view.readyState === view.OPEN) view.send(frame, { binary: true });
+			}
 		}
 	}
 	/** Flip the view-side preview state to on (once) when stream activity returns. */
@@ -2411,6 +2666,10 @@ var ViewHub = class {
 		ws.on("close", (code, reason) => {
 			this.log("warn", `view ws closed: code=${code} reason=${reason.toString("utf8") || "-"} (views left: ${this.views.size - 1})`);
 			this.views.delete(ws);
+			if (this.views.size === 0) {
+				this.viewPaused = false;
+				this.addDeviceMode = false;
+			}
 		});
 		ws.on("error", (err) => {
 			this.log("warn", `view ws error: ${String(err)}`);
@@ -2429,6 +2688,8 @@ var ViewHub = class {
 			} else if (msg.type === "select_device") this.selectDevice(msg.deviceId);
 			else if (msg.type === "rename_device") hooks.onRenameDevice?.(msg.deviceId, msg.name);
 			else if (msg.type === "refresh_pairing") hooks.onRefreshPairing?.();
+			else if (msg.type === "set_view_paused") this.setViewPaused(Boolean(msg.on));
+			else if (msg.type === "set_add_device_mode") this.setAddDeviceMode(Boolean(msg.on));
 		});
 		const active = this.activeCam();
 		ws.send(JSON.stringify({
@@ -2447,7 +2708,11 @@ var ViewHub = class {
 			on: this.previewState === "on",
 			...this.previewState === "offline" ? { reason: "offline" } : {}
 		}));
-		if (this.previewState === "on" && active?.lastFrame && ws.readyState === ws.OPEN) ws.send(active.lastFrame, { binary: true });
+		ws.send(JSON.stringify({
+			type: "stream_paused",
+			on: this.viewPaused
+		}));
+		if (!this.viewPaused && this.previewState === "on" && active?.lastFrame && ws.readyState === ws.OPEN) ws.send(active.lastFrame, { binary: true });
 	}
 	viewCount() {
 		return this.views.size;
@@ -2470,6 +2735,31 @@ var ViewHub = class {
 		this.broadcastDevices();
 		this.pushActiveFrameToViews();
 	}
+	/**
+	
+	* Pause/resume ONLY the host→view binary fan-out (add-device flow). The
+	
+	* phone's uplink is untouched: frames keep landing in lastFrame, so capture
+	
+	* injection and the devices list stay live. Resume replays the current frame
+	
+	* right away instead of waiting for the next phone frame.
+	
+	*/
+	setViewPaused(on) {
+		this.viewPaused = on;
+		this.broadcastToViews({
+			type: "stream_paused",
+			on
+		});
+		if (!on) this.pushActiveFrameToViews();
+		this.log("info", on ? "view stream paused (add-device)" : "view stream resumed");
+	}
+	/** Enter/leave the view's add-device flow (auto-switch on the next uplink). */
+	setAddDeviceMode(on) {
+		this.addDeviceMode = on;
+		this.log("info", `add-device mode ${on ? "on" : "off"}`);
+	}
 	/** Send one control message to a specific phone uplink. */
 	sendControl(deviceId, msg) {
 		const cam = this.cameras.get(deviceId);
@@ -2477,7 +2767,7 @@ var ViewHub = class {
 	}
 	pushActiveFrameToViews() {
 		const active = this.activeCam();
-		if (this.previewState === "on" && active?.lastFrame) {
+		if (!this.viewPaused && this.previewState === "on" && active?.lastFrame) {
 			for (const view of this.views) if (view.readyState === view.OPEN) view.send(active.lastFrame, { binary: true });
 		}
 		if (active) this.broadcastToViews({
@@ -2945,23 +3235,41 @@ function parseViewClient(text) {
 //#endregion
 //#region src/work/command-mode.ts
 /**
+
 * First-party command identities (mirrors the host's dsh-commands builtin
+
 * table). inputMode is this bridge's composer-grammar classification of the
+
 * command's own handler contract — read from the dsh command source, not
+
 * guessed from the hint text:
+
 * - plan's handler steers the trailing message into the session (`/plan <msg>`
+
 *   = enter plan mode + prompt), so it is commandWithPrompt;
+
 * - compact/export take no argument (export rejects a path), so they are
+
 *   standalone — the phone must split `/compact 正文` instead of dropping 正文;
+
 * - goal/feedback consume free-form text (`/goal <objective>`,
+
 *   `/feedback <text>`), so they are commandText — the whole line must ride
+
 *   commands.execute();
+
 * - permission takes one STRUCTURED parameter (a preset name the phone picks
+
 *   from its catalog), so it is parameter — free text is not a valid preset
+
 *   and a mobile composer should not pass a typed body to it.
+
 * The host catalog is third-party-open: a descriptor that matches neither a
+
 * builtin definitionId nor a builtin name defaults to `parameter` (the
+
 * conservative "keep passing the trailing text as command args" behavior).
+
 */
 const BUILTIN_COMMAND_TOKENS = [
 	{
@@ -3011,9 +3319,13 @@ function commandAliases(descriptor) {
 	return hit ? [hit.en, hit.zh] : [];
 }
 /**
+
 * Resolve a typed token (canonical name, zh or en alias) against the agent's
+
 * effective catalog — exact scoped names win, aliases only select their
+
 * first-party definition (same precedence as the host's resolveCommand).
+
 */
 function resolveCommandToken(token, descriptors) {
 	const lower = token.toLowerCase();
@@ -3024,9 +3336,13 @@ function resolveCommandToken(token, descriptors) {
 	return descriptors.find((d) => d?.definitionId === hit.pkg);
 }
 /**
+
 * Composer-grammar classification for one host descriptor: definitionId wins
+
 * (the stable plugin identity), the canonical name is the fallback for hosts
+
 * that strip definitionId, and anything third-party defaults to `parameter`.
+
 */
 function commandInputMode(descriptor) {
 	const id = typeof descriptor?.definitionId === "string" ? descriptor.definitionId : "";
@@ -3036,10 +3352,15 @@ function commandInputMode(descriptor) {
 	return BUILTIN_INPUT_MODE_BY_NAME.get(name) ?? "parameter";
 }
 /**
+
 * The 1.2.3 split plan for a standalone command carrying trailing text.
+
 * `undefined` = no split (bare command, non-standalone, or whitespace-only
+
 * body). The returned command is the CANONICAL name (aliases such as `/压缩`
+
 * resolve to `/compact` before this runs).
+
 */
 function standaloneSplitPlan(descriptor, rawInput) {
 	if (commandInputMode(descriptor) !== "standalone") return void 0;
@@ -3075,9 +3396,13 @@ var CommandAttemptCache = class {
 		this.entries.clear();
 	}
 	/**
+	
 	* Run `run` once per key, or join/replay an existing attempt.
+	
 	* The returned promise never gains an extra rejection path from this cache
+	
 	* (bookkeeping handlers are attached without replacing `run`'s outcome).
+	
 	*/
 	async run(key, run) {
 		const now = this.now();
@@ -3119,10 +3444,15 @@ var CommandAttemptCache = class {
 //#endregion
 //#region src/work/bridge.ts
 /**
+
 * Filter out prompt-injection and context events (runtime-context, time-context,
+
 * skill-catalog, system/developer prompts, model-selection notices, etc.).
+
 * Dropped both at snapshot delivery and live echo to save bandwidth and keep
+
 * the phone timeline focused strictly on human/agent dialogue and tool results.
+
 */
 function isContextInjectionEvent(ev) {
 	if (!ev || typeof ev !== "object") return false;
@@ -3144,11 +3474,17 @@ function filterEvents(events) {
 	return events.filter((e) => !isContextInjectionEvent(e));
 }
 /**
+
 * Containment test for the file routes. On Windows the comparison must ignore
+
 * case: models routinely print `c:\users\...` while `resolve(cwd)` keeps the
+
 * on-disk casing, so a case-sensitive startsWith would refuse a file that is
+
 * plainly inside the workspace. (realpath() returns the real casing on both
+
 * sides, but the literal pre-check runs before that.)
+
 */
 function isInsideDir(base, abs) {
 	if (abs === base) return true;
@@ -3156,10 +3492,15 @@ function isInsideDir(base, abs) {
 	return norm(abs).startsWith(norm(base) + sep);
 }
 /**
+
 * Directory names the recursive file search never descends into. These are
+
 * VCS/tooling trees: including them would drown real results in vendored code
+
 * and make the "download all" batch pull half a build directory over the LAN.
+
 * Match is by exact directory name at any depth.
+
 */
 const FILE_SEARCH_IGNORED = new Set([
 	".git",
@@ -3185,7 +3526,9 @@ const FILE_SEARCH_IGNORED = new Set([
 	".mypy_cache"
 ]);
 /**
+
 * Static fallback directory when the host exposes no CommandRuntime service
+
 *  (still names the six first-party commands so the phone UI stays usable). */
 const FALLBACK_COMMANDS = BUILTIN_COMMAND_TOKENS.map((c) => ({
 	name: c.en,
@@ -3193,34 +3536,56 @@ const FALLBACK_COMMANDS = BUILTIN_COMMAND_TOKENS.map((c) => ({
 	inputMode: c.inputMode
 }));
 /**
+
 * Events we tap. Verified against dsh-agent 0.2.x runtime-types: the LIVE
+
 * event surface is the agent layer (durable session events do NOT hit the
+
 * cordis bus). Waterfall events (approval/request etc.) are DELIBERATELY
+
 * absent — the desktop keeps answering approvals, we only poll state() for
+
 * pendingInput visibility.
+
 */
 const TAPPED_EVENTS = [
 	"agent/created",
 	"agent/disposed",
 	"agent/status",
 	"agent/inbox/inserted",
+	"agent/inbox/claimed",
+	"agent/inbox/discarded",
 	"agent/assistant-stream",
 	"agent/error"
 ];
 /**
+
 * Tool-layer live taps, registered SEPARATELY from TAPPED_EVENTS because
+
 * both carry two handler parameters. Verified against dsh-tools
+
 * events.ts/docs (tools.md event catalog):
+
 * - `tools/pre-execute` (waterfall): (exec, next) — we observe and MUST
+
 *   return next() to keep dispatching; a plugin-level listener sees every
+
 *   agent's calls (same posture as the master-switch tap in index.ts).
+
 * - `tools/result` (plain emit): (exec, result), frozen & lossless-JSON;
+
 *   listener failures are contained by the tools service.
+
 *
+
 * Why: durable tool/call|tool/result events never hit the cordis bus, so a
+
 * running turn used to show NO tool rows on the phone until it ended (tail
+
 * refresh on running:false). The phone already renders the durable shapes —
+
 * we forward these as seq:-1 session_events in exactly those shapes.
+
 */
 const TOOL_RESULT_EVENT = "tools/result";
 const TOOL_PRE_EVENT = "tools/pre-execute";
@@ -3230,18 +3595,129 @@ function agentSessionId(agent) {
 	return typeof sid === "string" && sid ? sid : null;
 }
 /**
+
 * 1.2.3: opaque client-side split-group id (command + trailing prompt sent as
+
 * two work_sends). Trimmed and length-capped, never used for host dedupe.
+
 */
 function clientGroupIdOf(msg) {
 	const id = msg?.clientGroupId;
 	return typeof id === "string" && id.trim() ? id.trim().slice(0, 128) : void 0;
 }
 /**
+
+* 1.2.6: project one inbox message's content blocks into the wire shape the
+
+* phone renders. Text blocks are concatenated verbatim; attachments carry only
+
+* their durable ref (the App re-reads pixels through `attachment_read`).
+
+*/
+function queueContentParts(content) {
+	const texts = [];
+	const images = [];
+	const files = [];
+	if (Array.isArray(content)) for (const raw of content) {
+		if (!raw || typeof raw !== "object") continue;
+		const block = raw;
+		if (block.type === "text" && typeof block.text === "string") {
+			texts.push(block.text);
+			continue;
+		}
+		const attachment = block.attachment;
+		if (!attachment || typeof attachment !== "object") continue;
+		const attachmentId = typeof attachment.attachmentId === "string" ? attachment.attachmentId : "";
+		if (!attachmentId) continue;
+		if (block.type === "image") {
+			const image = { attachmentId };
+			if (typeof attachment.mediaType === "string" && attachment.mediaType) image.mediaType = attachment.mediaType;
+			if (typeof attachment.bytes === "number" && Number.isFinite(attachment.bytes)) image.bytes = attachment.bytes;
+			if (typeof attachment.width === "number" && Number.isFinite(attachment.width)) image.width = attachment.width;
+			if (typeof attachment.height === "number" && Number.isFinite(attachment.height)) image.height = attachment.height;
+			if (typeof attachment.name === "string" && attachment.name) image.name = attachment.name;
+			images.push(image);
+		} else if (block.type === "file") {
+			const name = typeof attachment.name === "string" && attachment.name ? attachment.name : "文件";
+			const file = {
+				attachmentId,
+				name
+			};
+			if (typeof attachment.bytes === "number" && Number.isFinite(attachment.bytes)) file.bytes = attachment.bytes;
+			files.push(file);
+		}
+	}
+	return {
+		text: texts.join(""),
+		images,
+		files
+	};
+}
+/** Single-line preview for the queue dock: text plus `[图片]`/`[文件]` tags. */
+function queuePreview(text, imageCount, fileCount) {
+	const flat = text.replace(/\s+/g, " ").trim();
+	const tags = [...Array.from({ length: imageCount }, () => "[图片]"), ...Array.from({ length: fileCount }, () => "[文件]")];
+	const joined = [flat, ...tags].filter(Boolean).join(" ");
+	if (!joined) return "";
+	return joined.length > 80 ? `${joined.slice(0, 79)}…` : joined;
+}
+/**
+
+* 1.2.6: replace the first text block of a pending message (or append one when
+
+* the message carried none), keeping every image/file block untouched.
+
+*/
+function mergeQueueText(content, text) {
+	const blocks = Array.isArray(content) ? content.filter((b) => !!b && typeof b === "object") : [];
+	const next = blocks.map((b) => ({ ...b }));
+	const index = next.findIndex((b) => b.type === "text");
+	if (index >= 0) next[index] = {
+		...next[index],
+		type: "text",
+		text
+	};
+	else next.push({
+		type: "text",
+		text
+	});
+	return next;
+}
+/**
+
+* Map one dsh inbox message to a phone queue row. Only `source.kind === "user"`
+
+* entries are user prompts — runtime-context/notice injections are dropped.
+
+*/
+function queueItemFromMessage(message, placement) {
+	const id = typeof message?.id === "string" ? message.id : "";
+	if (!id) return null;
+	const source = message?.source;
+	if (!source || typeof source !== "object" || source.kind !== "user") return null;
+	const { text, images, files } = queueContentParts(message?.content);
+	const item = {
+		id,
+		placement,
+		text,
+		preview: queuePreview(text, images.length, files.length),
+		images,
+		files,
+		editable: true
+	};
+	if (typeof source.rpcId === "string" && source.rpcId) item.requestId = source.rpcId;
+	return item;
+}
+/**
+
 * Human-readable ack copy for a sessionController.resolveAgent failure. dsh
+
 * failures are discriminated by their stable code (never by instanceof):
+
 * session/not-found | session/agent-busy | session/writer-held |
+
 * gateway/internal. Unknown shapes still produce a non-empty reason.
+
 */
 function commandResolveFailureReason(error) {
 	const code = typeof error?.code === "string" ? error.code : "";
@@ -3256,27 +3732,51 @@ function commandResolveFailureReason(error) {
 }
 const APPROVAL_POLL_MS = 5e3;
 /**
+
 * Mock mode (dev.js smoke tests only, gated by LENS_MOCK_WORK=1): serves
+
 * fabricated sessions/events/streams so the phone UI can be exercised end to
+
 * end without a live dsh host. Never active in production — the env var is
+
 * only ever set by the standalone dev receiver.
+
 */
 const MOCK = process.env.LENS_MOCK_WORK === "1";
 const CLIENT_SILENCE_MS = 9e4;
 const SESSION_LIST_DEBOUNCE_MS = 300;
 /** permission_changed live-broadcast debounce (需求2): preset switches append
+
 *  three events in a burst (permission/preset + sandbox/mode + approval/policy)
+
 *  — one re-read after the burst settles, never three. */
 const PERMISSION_BROADCAST_DEBOUNCE_MS = 120;
+/** 1.2.6: pending-queue push debounce. A turn boundary mutates the inbox in
+
+*  bursts (steering splice + claim + insert), so one re-read per burst keeps
+
+*  the phone's dock fresh without frame spam. 60ms sits in the app's 40-80ms
+
+*  perceptual window and stays shorter than one stream chunk batch. */
+const QUEUE_PUSH_DEBOUNCE_MS = 60;
 /**
+
 * UI-presence freshness for the work_devices list (contract frame 1): 25s =
+
 * 2.5× the app's 10s ping, same doctrine as hub.ts OFFLINE_SILENCE_MS — ONE
+
 * lost ping (worst-case inbound gap 20s) must never trip it. The judged value
+
 * is WorkClient.lastSeenAt (the per-frame heartbeat on THIS connection table,
+
 * NOT the devices.json field of the same name). The three existing parameters
+
 * keep their own jobs (recheck-6): hub.ts 25s = camera preview UI, the app's
+
 * 30s _halfOpenAfter = app-side self-heal, and CLIENT_SILENCE_MS above still
+
 * owns the actual eviction — this constant only corrects the UI semantics.
+
 */
 const PRESENCE_FRESH_MS = 25e3;
 var WorkBridge = class WorkBridge {
@@ -3285,6 +3785,22 @@ var WorkBridge = class WorkBridge {
 	disposers = [];
 	/** 需求2: per-session permission_changed debounce timers (teardown-cleared). */
 	permissionBroadcastTimers = new Map();
+	/** 需求5: per-parent debounce timers for `subagents` pushes (teardown-cleared). */
+	subagentPushTimers = new Map();
+	/** 1.2.6: per-session debounce timers for `queue_state` pushes (teardown-cleared). */
+	queuePushTimers = new Map();
+	/** 1.2.6: host-monotonic queue revision per session (bumped only on a real
+	
+	*  change, so every mutation does not force a rebase in the App). */
+	queueRevisions = new Map();
+	/** 1.2.6: last serialized queue payload per session (change detection for
+	
+	*  the revision counter). */
+	queueSnapshots = new Map();
+	/** 需求5: child session id → parent session id (from subagent/start) so an
+	
+	*  `agent/status` flip on a child can be routed to the parent's directory. */
+	subagentParents = new Map();
 	/** sessionController service (lazily probed; null = not available yet). */
 	sc = null;
 	/** Which service name the probe resolved the controller under. */
@@ -3293,51 +3809,83 @@ var WorkBridge = class WorkBridge {
 	/** sessionId → (approvalId → meta) mirror of pending approvals. */
 	pendingApprovals = new Map();
 	/**
+	
 	* Interactive requests (approval / question) waiting on the phone leg, by
+	
 	* request id. The waterfall answerer HOLDS its promise until either the
+	
 	* phone answers, the desktop's remote answerer (raced via next()) settles,
+	
 	* or the fallback timer fires. First valid answer wins; the loser's card is
+	
 	* torn down by an approval_resolved broadcast — a late tap on a torn-down
+	
 	* card resolves nothing (AGENTS.md #22 semantics, user-confirmed).
+	
 	*/
 	pendingInteractions = new Map();
 	/**
+	
 	* 需求4: cards whose 5-minute phone hold ALREADY lapsed, parked here by the
+	
 	* timeout callback instead of being discarded. A phone that subscribes
+	
 	* after the desktop raised the request still gets the card's CONTENT —
+	
 	* replayed as the same approval_request frame stamped answerable:false
+	
 	* (read-only; answerInteraction refuses the id). Entries die at expiresAt
+	
 	* (EXPIRED_RETENTION_MS after the lapse, pruned by pollPendingInput) or
+	
 	* earlier when finish()/teardown clears them.
+	
 	*/
 	expiredInteractions = new Map();
 	/** sessionId → working directory (learned from readSession / snapshots). */
 	cwdCache = new Map();
 	sessionListTimer = null;
 	/** Serialized device rows of the last work_devices broadcast (flip detect —
+	
 	*  the 10s presence timer only broadcasts on an actual change). */
 	lastDevicesSnapshot = "";
 	presenceTimer = null;
 	/** Per-session text-delta micro-batch (lane-07 P3): chunk frames carry
+	
 	*  ~150-200B of envelope for a few bytes of payload; a 40ms batch cuts the
+	
 	*  frame count 5-20×. start/end/non-text frames flush and pass through. */
 	streamBatches = new Map();
 	/**
+	
 	* 1.2.3: short-lived command-attempt dedupe. commands.execute() mints its own
+	
 	* commandId (no host-level requestId idempotency), so a phone retry reusing
+	
 	* the same requestId used to run /compact (or any side-effecting command)
+	
 	* twice. Entries exist ONLY for attempts that actually reached
+	
 	* commands.execute — parameter validation and the standalone split refusal
+	
 	* are never cached (the App resends the bare command with the same requestId
+	
 	* after a split, and a stale refusal must not block it).
+	
 	* Key = sessionId + requestId + normalized line. In-flight attempts share one
+	
 	* promise; settled SUCCESSES replay for COMMAND_ATTEMPT_TTL_MS, settled
+	
 	* FAILURES are dropped on settle so an explicit retry can execute again
+	
 	* (see command-attempts.ts).
+	
 	*/
 	commandAttempts;
 	/** When awaitController last exhausted its probe loop: probe retry is then
+	
 	*  cached for CONTROLLER_PROBE_TTL_MS instead of re-spinning a full 5s loop
+	
 	*  on every poll/list against a host that simply lacks the controller. */
 	controllerProbeFailedAt = 0;
 	constructor(ctx, settings, log, version) {
@@ -3357,6 +3905,7 @@ var WorkBridge = class WorkBridge {
 		this.teardown();
 		for (const t of this.mockStreams.values()) clearInterval(t);
 		this.mockStreams.clear();
+		this.mockQueues.clear();
 		for (const c of this.clients) try {
 			c.ws.close(1e3, "server-dispose");
 		} catch {}
@@ -3369,8 +3918,11 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* React to the settings switch. Turning OFF tears the taps down and closes
+	
 	* every work client — nothing keeps listening on the host side.
+	
 	*/
 	setEnabled(on) {
 		if (on) {
@@ -3386,10 +3938,15 @@ var WorkBridge = class WorkBridge {
 		this.log("info", "work beta disabled — taps removed, clients closed");
 	}
 	/**
+	
 	* Attach one work client. `device` carries the upgrade's authenticated
+	
 	* record ({deviceId, name}) — the http upgrade side owns passing it (same
+	
 	* posture as the camera channel's hub.attachCamera); loopback debug links
+	
 	* pass undefined and fall back to the placeholder identity below.
+	
 	*/
 	attachClient(ws, device) {
 		if (!this.enabled()) {
@@ -3408,6 +3965,7 @@ var WorkBridge = class WorkBridge {
 		this.clients.add(client);
 		this.ensureWiring();
 		ws.on("close", () => {
+			client.searchAbort?.abort();
 			this.clients.delete(client);
 			this.pushDeviceList();
 		});
@@ -3455,7 +4013,9 @@ var WorkBridge = class WorkBridge {
 		return this.clients.size;
 	}
 	/** Device rows for the work_devices broadcast: deduped per deviceId (a
+	
 	*  half-open stale connection plus its reconnect can coexist briefly — the
+	
 	*  freshest heartbeat wins), online = ws OPEN + lastSeenAt fresh. */
 	snapshotDevices() {
 		const now = Date.now();
@@ -3477,8 +4037,11 @@ var WorkBridge = class WorkBridge {
 		return rows;
 	}
 	/** Broadcast the device list, flip-driven: an unchanged snapshot sends
+	
 	*  nothing (the 10s presence timer recomputes; attach/close/subscribe push
+	
 	*  eagerly). The phone consumes it for the device card; a frozen link goes
+	
 	*  online:false but STAYS in the list until the 90s eviction removes it. */
 	pushDeviceList() {
 		let snap;
@@ -3495,8 +4058,11 @@ var WorkBridge = class WorkBridge {
 		});
 	}
 	/**
+	
 	* Subscribe to host events + grab the sessionController. Idempotent, lazy:
+	
 	* nothing here runs while the beta switch is off.
+	
 	*/
 	ensureWiring() {
 		if (this.wired) return;
@@ -3617,6 +4183,22 @@ var WorkBridge = class WorkBridge {
 		} catch (error) {
 			this.log("warn", `work tap ${TOOL_RESULT_EVENT} unavailable: ${String(error)}`);
 		}
+		for (const eventName of ["subagent/start", "subagent/end"]) try {
+			const dSub = ctx.on?.(eventName, (info, second) => {
+				if (!this.enabled()) return;
+				try {
+					const { parent, child } = this.subagentPairFromEvent(info, second);
+					if (parent && child) this.subagentParents.set(child, parent);
+					const target = parent ?? (child ? this.subagentParents.get(child) : void 0);
+					if (target) this.scheduleSubagentsPush(target);
+				} catch (error) {
+					this.log("warn", `work tap ${eventName} handler failed: ${String(error)}`);
+				}
+			});
+			if (typeof dSub === "function") this.disposers.push(dSub);
+		} catch (error) {
+			this.log("warn", `work tap ${eventName} unavailable: ${String(error)}`);
+		}
 		on("commands/change", () => {
 			for (const c of this.clients) this.sendTo(c, { type: "commands_changed" });
 		});
@@ -3640,7 +4222,10 @@ var WorkBridge = class WorkBridge {
 						});
 						return;
 					}
-					if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") return;
+					if (type !== "permission/preset" && type !== "sandbox/mode" && type !== "approval/policy") {
+						if (type === "agent/inbox/spliced" && typeof sid === "string" && sid && this.hasSubscriber(sid)) this.scheduleQueuePush(sid);
+						return;
+					}
 					if (typeof sid !== "string" || !sid) return;
 					if (!this.hasSubscriber(sid)) return;
 					this.schedulePermissionBroadcast(sid);
@@ -3687,6 +4272,7 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/** Defensive sessionId extraction from workspace tap payloads (shape
+	
 	*  unverified on this host build — lane-02 §5.2). */
 	sessionIdFromTapPayload(payload) {
 		const p = payload;
@@ -3751,16 +4337,23 @@ var WorkBridge = class WorkBridge {
 		return false;
 	}
 	/**
+	
 	* The phone-leg answer surface: hold until `answerInteraction` resolves it,
+	
 	* the desktop leg (raced via next()) settles first, or 5 minutes pass —
+	
 	* a phone must never be the reason a turn hangs forever.
+	
 	*/
 	static INTERACTION_TIMEOUT_MS = 3e5;
 	/** 需求4: how long a lapsed card stays replayable (answerable:false) in
+	
 	*  expiredInteractions after its 5-minute phone hold expired. */
 	static EXPIRED_RETENTION_MS = 30 * 6e4;
 	/** Snapshot baseline split threshold (recheck-4 §3.2): slices on EVENT
+	
 	*  boundaries into several session_snapshot frames (App merge-by-seq is
+	
 	*  idempotent); a single oversized event is never byte-cut. */
 	static SNAPSHOT_CHUNK_BYTES = 8 * 1024 * 1024;
 	/** text-delta micro-batch window (lane-07 P3: 30-50ms recommended). */
@@ -3768,12 +4361,17 @@ var WorkBridge = class WorkBridge {
 	/** awaitController probe-failure cache TTL (H16). */
 	static CONTROLLER_PROBE_TTL_MS = 3e4;
 	/** 1.2.3 replay window for settled command SUCCESSES. Longer than the 300s
+	
 	*  execute envelope so a retry after a slow /compact still hits the cached
+	
 	*  outcome instead of running the command a second time. Failures are never
+	
 	*  kept (a transient error must stay retryable). */
 	static COMMAND_ATTEMPT_TTL_MS = 15 * 6e4;
 	/** 1.2.3 command-attempt cache cap. Commands are low-frequency; 128 entries
+	
 	*  bounds memory even under a pathological retry loop (completed successes
+	
 	*  are evicted oldest-first, in-flight ones are never dropped). */
 	static COMMAND_ATTEMPT_MAX = 128;
 	raceInteraction(kind, req, next) {
@@ -3872,12 +4470,19 @@ var WorkBridge = class WorkBridge {
 		return raced;
 	}
 	/**
+	
 	* Phone won the race → settle the remote bridge's pending waterfall so the
+	
 	* gateway pushes cancel frames to every desktop window (card tears down
+	
 	* immediately). A desktop click AFTER this is dropped idempotently by the
+	
 	* gateway (pending already removed from its map). Uses internal gateway
+	
 	* members (pendingRemoteEvents / settleRemoteEvent) — capability-probed,
+	
 	* failure just means the desktop card stays until clicked (status quo).
+	
 	*/
 	settleDesktopRemoteLeg(kind, req, outcome) {
 		let gw;
@@ -3927,12 +4532,19 @@ var WorkBridge = class WorkBridge {
 		this.log("info", `race ${kind} desktop leg: scanned=${scanned} settled=${settledCount}`);
 	}
 	/**
+	
 	* Whether the gateway's projected request describes THIS card: compared on
+	
 	* the discriminating business fields (toolName/callId/reason/displayReason
+	
 	* + question ids). A shape mismatch (older host without frame.request, or
+	
 	* an unforeseen projection) just returns false — the desktop card then
+	
 	* stays until clicked, which is the documented degradation, instead of the
+	
 	* old blast-radius teardown of every same-kind pending.
+	
 	*/
 	sameInteractionRequest(req, projected) {
 		if (!projected || typeof projected !== "object") return false;
@@ -3988,10 +4600,15 @@ var WorkBridge = class WorkBridge {
 		};
 	}
 	/**
+	
 	* Phone answered a card. Stores the validated answer on the entry and
+	
 	* settles its phone leg (the race in raceInteraction does the rest).
+	
 	* Unknown id = the request already settled elsewhere (the desktop answered
+	
 	* first and the phone's card was torn down): the tap is simply void.
+	
 	*/
 	answerInteraction(client, msg) {
 		const entry = this.pendingInteractions.get(msg.id);
@@ -4018,12 +4635,19 @@ var WorkBridge = class WorkBridge {
 		})) });
 	}
 	/**
+	
 	* Re-send every pending interactive card (phone reconnect handshake). 需求4:
+	
 	* live entries replay verbatim as before; lapsed cards (expiredInteractions)
+	
 	* replay as the SAME approval_request frame stamped answerable:false — the
+	
 	* content stays visible, the host refuses any answer for that id — so a
+	
 	* phone entering after the desktop raised the request sees what it was
+	
 	* instead of an empty table.
+	
 	*/
 	replayPendingInteractions(client) {
 		for (const entry of this.pendingInteractions.values()) {
@@ -4059,6 +4683,13 @@ var WorkBridge = class WorkBridge {
 		this.streamBatches.clear();
 		for (const timer of this.permissionBroadcastTimers.values()) clearTimeout(timer);
 		this.permissionBroadcastTimers.clear();
+		for (const timer of this.subagentPushTimers.values()) clearTimeout(timer);
+		this.subagentPushTimers.clear();
+		this.subagentParents.clear();
+		for (const timer of this.queuePushTimers.values()) clearTimeout(timer);
+		this.queuePushTimers.clear();
+		this.queueRevisions.clear();
+		this.queueSnapshots.clear();
 	}
 	probeSessionController() {
 		if (this.sc) return;
@@ -4082,11 +4713,17 @@ var WorkBridge = class WorkBridge {
 		} catch {}
 	}
 	/**
+	
 	* Debug surface for calibration. lane-10 L2 convergence: the full dump
+	
 	* (ctx keys + host method signatures) used to reach ANY paired phone —
+	
 	* host-internal structure the phone doesn't need. Production now gets the
+	
 	* service-availability summary only; the method-signature dump rides the
+	
 	* mock receiver (dev.js calibration) exclusively.
+	
 	*/
 	handleDebugProbe(client, reqId) {
 		const ctx = this.ctx;
@@ -4141,10 +4778,15 @@ var WorkBridge = class WorkBridge {
 		});
 	}
 	/**
+	
 	* Calibration-only passthrough: invoke a whitelisted READ-ONLY host method
+	
 	* with arbitrary args and return the raw JSON. Lets the probe round iterate
+	
 	* argument shapes without a rebuild per try. Mutation methods are absent
+	
 	* from the whitelist on purpose.
+	
 	*/
 	async handleDebugCall(client, reqId, service, method, args) {
 		const READ_METHODS = new Set([
@@ -4201,6 +4843,9 @@ var WorkBridge = class WorkBridge {
 					running: status === "running",
 					status
 				});
+				this.scheduleQueuePush(sessionId);
+				const parentSid = this.subagentParents.get(sessionId);
+				if (parentSid) this.scheduleSubagentsPush(parentSid);
 				this.scheduleSessionListRefresh();
 				break;
 			}
@@ -4215,6 +4860,10 @@ var WorkBridge = class WorkBridge {
 					type: "user/message",
 					data: { message: p.message }
 				})) return;
+				const placement = this.inboxPlacement(p.agent, p.message?.id);
+				const running = p.agent?.status === "running";
+				this.scheduleQueuePush(sessionId);
+				if (placement === "queued" && running) return;
 				this.forward(sessionId, {
 					type: "session_event",
 					sessionId,
@@ -4224,10 +4873,41 @@ var WorkBridge = class WorkBridge {
 						time: Date.now(),
 						data: {
 							message: p.message,
-							inbox: "inserted"
+							inbox: "inserted",
+							...placement ? { placement } : {}
 						}
 					}
 				});
+				break;
+			}
+			case "agent/inbox/claimed": {
+				if (!sessionId || !p.message) return;
+				if (isContextInjectionEvent({
+					type: "user/message",
+					data: { message: p.message }
+				})) {
+					this.scheduleQueuePush(sessionId);
+					return;
+				}
+				this.forward(sessionId, {
+					type: "session_event",
+					sessionId,
+					event: {
+						type: "user/message",
+						seq: -1,
+						time: Date.now(),
+						data: {
+							message: p.message,
+							inbox: "claimed",
+							placement: "queued"
+						}
+					}
+				});
+				this.scheduleQueuePush(sessionId);
+				break;
+			}
+			case "agent/inbox/discarded": {
+				if (sessionId) this.scheduleQueuePush(sessionId);
 				break;
 			}
 			case "agent/error": {
@@ -4261,18 +4941,31 @@ var WorkBridge = class WorkBridge {
 		this.forward(sessionId, this.buildApprovalState(sessionId));
 	}
 	/**
+	
 	* Assemble the approval_state frame for one session (需求4). pending rows in
+	
 	* priority order:
+	
 	* 1. live interactive cards (pendingInteractions) — the card's REAL fields:
+	
 	*    id/kind/toolName/callId/reason/displayReason/questionCount, answerable
+	
 	*    true, expiresAt = mint time + the 5-min hold;
+	
 	* 2. lapsed cards (expiredInteractions) — the same fields, answerable:false,
+	
 	*    expiresAt = the end of the 30-min replay retention;
+	
 	* 3. the state().pendingInput kind mirror (pendingApprovals, kept fresh by
+	
 	*    pollPendingInput) as the FALLBACK when neither table describes the
+	
 	*    session (e.g. a pending input learned by the poll while the waterfall
+	
 	*    never raced one) — bare id + optional toolName/reason, answerable left
+	
 	*    absent so the App keeps its legacy display-only treatment.
+	
 	*/
 	buildApprovalState(sessionId) {
 		const pending = [];
@@ -4323,12 +5016,19 @@ var WorkBridge = class WorkBridge {
 		};
 	}
 	/** Send to every client currently subscribed to this session. The old
+	
 	*  "no subscriber → dump onto sessionId===null connections" fallback is
+	
 	*  GONE (lane-01 R6): the work feature shipped with 1.1.6, and its App
+	
 	*  filters every fallback-eligible frame (session_event/approval_state/
+	
 	*  model_changed/session_archived/session_state/resolved) against its
+	
 	*  subscribedId, so on a subscriberless window those bytes were dropped on
+	
 	*  arrival — dead bytes. The list page's running state comes from the
+	
 	*  session_list broadcast, not these frames. */
 	forward(sessionId, msg) {
 		const text = JSON.stringify(msg);
@@ -4343,12 +5043,19 @@ var WorkBridge = class WorkBridge {
 		} catch {}
 	}
 	/**
+	
 	* H10 (lane-07 P3): buffer per-session text-delta chunks for STREAM_BATCH_MS
+	
 	* and emit ONE merged chunk frame — each chunk's ~150-200B envelope used to
+	
 	* hit the wire verbatim for a few bytes of text (5-20× amplification). The
+	
 	* app's chunk ingestion concatenates `chunk.text`, so a merged frame needs
+	
 	* no client change. start/end/non-text frames flush the pending batch and
+	
 	* pass through immediately; a new attemptId/revision flushes too.
+	
 	*/
 	enqueueStreamFrame(sessionId, frame) {
 		const chunk = frame.chunk;
@@ -4391,6 +5098,316 @@ var WorkBridge = class WorkBridge {
 			frame: batch.frame
 		});
 	}
+	/**
+	
+	* Read the session's pending queue.
+	
+	* - LIVE agent: `agent.inbox.nextTurn/nextStep` + `agent.status`.
+	
+	* - COLD session: the durable `inbox` projection (`values.inbox`), which the
+	
+	*   driver keeps folded from `agent/inbox/spliced` — no activation.
+	
+	* Returns null only when a cold read genuinely failed (timeout/error): the
+	
+	* caller must then keep the phone's last view instead of fabricating an
+	
+	* empty queue.
+	
+	*/
+	async readQueueInbox(sessionId) {
+		const live = this.resolveAgent(sessionId);
+		if (live) {
+			const running = live.status === "running";
+			const items = this.queueItemsFromLiveAgent(live);
+			return {
+				items,
+				running,
+				paused: items.some((i) => i.placement === "queued") && !running
+			};
+		}
+		try {
+			const sc = await this.awaitController(4e3);
+			if (!sc || typeof sc.projections !== "function") return null;
+			const projection = await sc.projections({ sessionId }, AbortSignal.timeout(4e3));
+			const values = projection?.values ?? projection?.projection?.values ?? {};
+			const inbox = values?.inbox ?? projection?.projection?.inbox;
+			const items = [];
+			const nextTurn = Array.isArray(inbox?.["next-turn"]) ? inbox["next-turn"] : [];
+			for (const message of nextTurn) {
+				const item = queueItemFromMessage(message, "queued");
+				if (item) items.push(item);
+			}
+			const nextStep = Array.isArray(inbox?.["next-step"]) ? inbox["next-step"] : [];
+			for (const message of nextStep) {
+				const item = queueItemFromMessage(message, "steering");
+				if (item) items.push(item);
+			}
+			return {
+				items,
+				running: false,
+				paused: items.some((i) => i.placement === "queued")
+			};
+		} catch (error) {
+			this.logOnce(`queue projection read failed: ${String(error).slice(0, 160)}`);
+			return null;
+		}
+	}
+	queueItemsFromLiveAgent(agent) {
+		const items = [];
+		try {
+			const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+			for (const message of nextTurn) {
+				const item = queueItemFromMessage(message, "queued");
+				if (item) items.push(item);
+			}
+			const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+			for (const message of nextStep) {
+				const item = queueItemFromMessage(message, "steering");
+				if (item) items.push(item);
+			}
+		} catch {}
+		return items;
+	}
+	/** Which inbox list currently holds this message id (null = not pending). */
+	inboxPlacement(agent, messageId) {
+		if (typeof messageId !== "string" || !messageId) return null;
+		try {
+			const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+			if (nextTurn.some((m) => m?.id === messageId)) return "queued";
+			const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+			if (nextStep.some((m) => m?.id === messageId)) return "steering";
+		} catch {}
+		return null;
+	}
+	/** Resolve the agent behind a queue mutation (resumes a cold session). */
+	async resolveQueueAgent(sessionId) {
+		const resolved = await this.resolveCommandAgent(sessionId);
+		if (!resolved.agent) return resolved;
+		const inbox = resolved.agent.inbox;
+		if (!inbox || typeof inbox !== "object" || typeof inbox.replace !== "function" || typeof inbox.remove !== "function" || typeof inbox.prepend !== "function") return {
+			agent: null,
+			reason: "宿主暂不支持发送队列(请升级 dsh)"
+		};
+		return resolved;
+	}
+	locateQueueMessage(agent, itemId) {
+		try {
+			const nextTurn = Array.isArray(agent?.inbox?.nextTurn) ? agent.inbox.nextTurn : [];
+			const inTurn = nextTurn.find((m) => m?.id === itemId);
+			if (inTurn) return {
+				target: "next-turn",
+				message: inTurn
+			};
+			const nextStep = Array.isArray(agent?.inbox?.nextStep) ? agent.inbox.nextStep : [];
+			const inStep = nextStep.find((m) => m?.id === itemId);
+			if (inStep) return {
+				target: "next-step",
+				message: inStep
+			};
+		} catch {}
+		return null;
+	}
+	/** Best-effort put-back after a failed queue move (never duplicates). */
+	restoreQueueMessage(agent, message) {
+		try {
+			if (!message?.id || this.locateQueueMessage(agent, message.id)) return;
+			agent?.inbox?.prepend?.("next-turn", message);
+		} catch {}
+	}
+	/**
+	
+	* Push one `queue_state` frame. The revision only advances when the payload
+	
+	* actually changed (a deliberate duplicate push for an explicit pull keeps
+	
+	* the same revision, and the App accepts equal revisions).
+	
+	*/
+	async pushQueueState(sessionId, client) {
+		const state = await this.readQueueInbox(sessionId);
+		if (!state) return;
+		const snapshot = JSON.stringify(state);
+		let revision = this.queueRevisions.get(sessionId) ?? 0;
+		if (this.queueSnapshots.get(sessionId) !== snapshot) {
+			revision += 1;
+			this.queueRevisions.set(sessionId, revision);
+			this.queueSnapshots.set(sessionId, snapshot);
+		}
+		const frame = {
+			type: "queue_state",
+			sessionId,
+			items: state.items,
+			paused: state.paused,
+			running: state.running,
+			revision
+		};
+		if (client) this.sendTo(client, frame);
+		else this.forward(sessionId, frame);
+	}
+	/** Debounced queue push (bursts of inbox splices collapse into one read). */
+	scheduleQueuePush(sessionId) {
+		if (!sessionId || !this.enabled() || !this.hasSubscriber(sessionId)) return;
+		const existing = this.queuePushTimers.get(sessionId);
+		if (existing) clearTimeout(existing);
+		const timer = setTimeout(() => {
+			this.queuePushTimers.delete(sessionId);
+			this.pushQueueState(sessionId);
+		}, QUEUE_PUSH_DEBOUNCE_MS);
+		if (typeof timer.unref === "function") timer.unref();
+		this.queuePushTimers.set(sessionId, timer);
+	}
+	/** queue_req: unicast the authoritative queue (an empty queue is answered). */
+	async handleQueueReq(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+		await this.pushQueueState(msg.sessionId, client);
+		return this.ack(client, msg.reqId, true);
+	}
+	/** queue_edit: replace the pending message's text, keep its attachments. */
+	async handleQueueEdit(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+		const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+		if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+		const text = typeof msg.text === "string" ? msg.text.trim() : "";
+		if (!text) return this.ack(client, msg.reqId, false, "消息内容不能为空");
+		const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+		if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+		const located = this.locateQueueMessage(agent, itemId);
+		if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+		try {
+			const content = mergeQueueText(located.message?.content, text);
+			const replaced = agent.inbox.replace(itemId, {
+				...located.message,
+				content
+			});
+			if (replaced === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+			await this.pushQueueState(msg.sessionId);
+			return this.ack(client, msg.reqId, true);
+		} catch (error) {
+			this.log("warn", `work queue edit failed: ${String(error).slice(0, 200)}`);
+			try {
+				await this.pushQueueState(msg.sessionId);
+			} catch {}
+			return this.ack(client, msg.reqId, false, `编辑失败: ${String(error).slice(0, 120)}`);
+		}
+	}
+	/** queue_remove: cancel one still-pending message of either placement. */
+	async handleQueueRemove(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+		const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+		if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+		const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+		if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+		const located = this.locateQueueMessage(agent, itemId);
+		if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+		try {
+			const removed = agent.inbox.remove(itemId);
+			if (removed === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+			const source = located.message?.source;
+			const rpcId = source && typeof source === "object" && source.kind === "user" && typeof source.rpcId === "string" ? source.rpcId : "";
+			if (rpcId) try {
+				this.ctx.get?.("fileUploads")?.retirePrompt?.(agent, rpcId);
+			} catch {}
+			await this.pushQueueState(msg.sessionId);
+			return this.ack(client, msg.reqId, true);
+		} catch (error) {
+			this.log("warn", `work queue remove failed: ${String(error).slice(0, 200)}`);
+			try {
+				await this.pushQueueState(msg.sessionId);
+			} catch {}
+			return this.ack(client, msg.reqId, false, `删除失败: ${String(error).slice(0, 120)}`);
+		}
+	}
+	/**
+	
+	* queue_send_now: a steering item is already going to be injected (answer
+	
+	* `alreadySending`); otherwise remove it and either steer it into the running
+	
+	* turn or prepend it to next-turn and wake the driver.
+	
+	*/
+	async handleQueueSendNow(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+		const itemId = typeof msg.itemId === "string" ? msg.itemId : "";
+		if (!itemId) return this.ack(client, msg.reqId, false, "缺少消息 id");
+		const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+		if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+		const located = this.locateQueueMessage(agent, itemId);
+		if (!located) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+		if (located.target === "next-step") return this.ack(client, msg.reqId, true, void 0, { alreadySending: true });
+		const running = agent.status === "running";
+		let removed = false;
+		let placed = false;
+		try {
+			const result = agent.inbox.remove(itemId);
+			if (result === false) return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+			removed = true;
+			if (running) {
+				if (typeof agent.steer !== "function") throw new Error("宿主不支持插话");
+				agent.steer(located.message);
+				placed = true;
+			} else if (typeof agent.wakeDriver === "function") {
+				agent.inbox.prepend("next-turn", located.message);
+				placed = true;
+				agent.wakeDriver(true);
+			} else if (typeof agent.steer === "function") {
+				agent.steer(located.message);
+				placed = true;
+			} else throw new Error("宿主不支持唤醒会话");
+			await this.pushQueueState(msg.sessionId);
+			return this.ack(client, msg.reqId, true);
+		} catch (error) {
+			this.log("warn", `work queue send-now failed: ${String(error).slice(0, 200)}`);
+			if (removed && !placed) this.restoreQueueMessage(agent, located.message);
+			try {
+				await this.pushQueueState(msg.sessionId);
+			} catch {}
+			return this.ack(client, msg.reqId, false, `立即发送失败: ${String(error).slice(0, 120)}`);
+		}
+	}
+	/** queue_resume: continue the queued turns of a paused (interrupted) queue. */
+	async handleQueueResume(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
+		const { agent, reason } = await this.resolveQueueAgent(msg.sessionId);
+		if (!agent) return this.ack(client, msg.reqId, false, reason ?? "宿主暂不支持发送队列");
+		const nextTurn = Array.isArray(agent.inbox.nextTurn) ? agent.inbox.nextTurn : [];
+		const first = nextTurn.find((m) => m && typeof m === "object");
+		if (!first) {
+			await this.pushQueueState(msg.sessionId);
+			return this.ack(client, msg.reqId, true, void 0, { empty: true });
+		}
+		try {
+			if (typeof agent.wakeDriver === "function") agent.wakeDriver(true);
+			else {
+				if (typeof agent.steer !== "function") throw new Error("宿主不支持唤醒会话");
+				const removed = agent.inbox.remove(first.id);
+				if (removed === false) {
+					await this.pushQueueState(msg.sessionId);
+					return this.ack(client, msg.reqId, false, "该消息已不在队列中");
+				}
+				try {
+					agent.steer(first);
+				} catch (error) {
+					this.restoreQueueMessage(agent, first);
+					throw error;
+				}
+			}
+			await this.pushQueueState(msg.sessionId);
+			return this.ack(client, msg.reqId, true);
+		} catch (error) {
+			this.log("warn", `work queue resume failed: ${String(error).slice(0, 200)}`);
+			try {
+				await this.pushQueueState(msg.sessionId);
+			} catch {}
+			return this.ack(client, msg.reqId, false, `继续失败: ${String(error).slice(0, 120)}`);
+		}
+	}
 	sendHello(client) {
 		let version = "0.0.0";
 		try {
@@ -4403,7 +5420,12 @@ var WorkBridge = class WorkBridge {
 			capabilities: {
 				commandInputModes: true,
 				coldCommandResume: true,
-				commandIdempotency: true
+				commandIdempotency: true,
+				sessionSearch: false,
+				subagents: true,
+				queue: true,
+				queueResume: true,
+				queueEditAttachments: true
 			}
 		});
 		this.replayPendingInteractions(client);
@@ -4443,6 +5465,9 @@ var WorkBridge = class WorkBridge {
 			case "session_list_req":
 				this.pushSessionList().then(() => this.ack(client, msg.reqId, true));
 				return;
+			case "session_search":
+				this.handleSessionSearch(client, msg);
+				return;
 			case "session_subscribe":
 				this.handleSubscribe(client, msg);
 				return;
@@ -4470,6 +5495,21 @@ var WorkBridge = class WorkBridge {
 			case "work_cancel":
 				this.handleCancel(client, msg);
 				return;
+			case "queue_req":
+				this.handleQueueReq(client, msg);
+				return;
+			case "queue_edit":
+				this.handleQueueEdit(client, msg);
+				return;
+			case "queue_remove":
+				this.handleQueueRemove(client, msg);
+				return;
+			case "queue_send_now":
+				this.handleQueueSendNow(client, msg);
+				return;
+			case "queue_resume":
+				this.handleQueueResume(client, msg);
+				return;
 			case "model_catalog_req":
 				this.handleModelCatalog(client, msg);
 				return;
@@ -4481,6 +5521,9 @@ var WorkBridge = class WorkBridge {
 				return;
 			case "session_stats_req":
 				this.handleSessionStats(client, msg);
+				return;
+			case "subagents_req":
+				this.handleSubagents(client, msg);
 				return;
 			case "session_preset_req":
 				this.handleSessionPreset(client, msg);
@@ -4526,12 +5569,19 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* H1/H4/H7/H8: subscribe (or unsubscribe via an empty sessionId — the
+	
 	* app's leave-session path). Async because the existence probe rides the
+	
 	* host list; the ack only goes out AFTER that verdict so the phone sees
+	
 	* exactly one ack. Cards replay AFTER the snapshot lands (timeline first,
+	
 	* cards second) — the reconnect/subscribe path that used to lose live
+	
 	* cards entirely (replay was dead code: attach-time sessionId is null).
+	
 	*/
 	async handleSubscribe(client, msg) {
 		const requested = msg.sessionId || null;
@@ -4547,6 +5597,7 @@ var WorkBridge = class WorkBridge {
 			return this.ack(client, msg.reqId, false, "会话不存在（可能已被删除）");
 		}
 		this.ack(client, msg.reqId, true);
+		this.pushQueueState(requested);
 		this.pushSessionPreset(client, requested);
 		const sinceSeq = typeof msg.sinceSeq === "number" && Number.isFinite(msg.sinceSeq) && msg.sinceSeq > 0 ? msg.sinceSeq : void 0;
 		this.sendTo(client, {
@@ -4565,11 +5616,17 @@ var WorkBridge = class WorkBridge {
 		this.pollPendingInput();
 	}
 	/**
+	
 	* 需求4: replay the interactive cards for the requested session and hand
+	
 	* back an approval_state snapshot plus the card count. Requires an ACTIVE
+	
 	* subscription to that session on THIS connection — mirrors the push
+	
 	* routing doctrine (frames only flow to subscribers), so a card list can
+	
 	* never leak to a connection mirroring a different session.
+	
 	*/
 	handlePendingInteractionsReq(client, msg) {
 		if (client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "未订阅该会话");
@@ -4585,14 +5642,23 @@ var WorkBridge = class WorkBridge {
 		return n;
 	}
 	/**
+	
 	* Best-effort existence + blank probe for a subscribe target against the
+	
 	* host's session list. exists true/false only when the list is readable and
+	
 	* non-empty; null = unknown (host cold/unavailable) — the caller then lets
+	
 	* the snapshot flow decide instead of rejecting a subscribable session.
+	
 	* blank mirrors dsh's sessionListMetadata projection (`list.ts`
+	
 	* applySessionListMetadata: cleared by the first turn/start): a session
+	
 	* minted by `session_create` that never ran has no journal on disk, so the
+	
 	* snapshot path must not attempt a readSession on it.
+	
 	*/
 	async sessionProbe(sessionId) {
 		const sc = await this.awaitController(3e3);
@@ -4661,6 +5727,216 @@ var WorkBridge = class WorkBridge {
 		title: "empty-ws"
 	}];
 	mockStreams = new Map();
+	/** 1.2.6 mock parity: per-session pending sends (`inbox.nextTurn` stand-in). */
+	mockQueues = new Map();
+	mockQueueSeq = 0;
+	pushMockQueueState(sessionId, client) {
+		const items = this.mockQueues.get(sessionId) ?? [];
+		const running = this.mockStreams.has(sessionId);
+		const revision = (this.queueRevisions.get(sessionId) ?? 0) + 1;
+		this.queueRevisions.set(sessionId, revision);
+		const frame = {
+			type: "queue_state",
+			sessionId,
+			items: items.map((item) => ({
+				...item,
+				images: [...item.images],
+				files: [...item.files]
+			})),
+			paused: items.some((i) => i.placement === "queued") && !running,
+			running,
+			revision
+		};
+		if (client) this.sendTo(client, frame);
+		else this.forward(sessionId, frame);
+	}
+	/** Build the mock queue row (and its durable-ref echo) from one work_send. */
+	mockQueueItemFromSend(msg) {
+		const text = typeof msg.text === "string" ? msg.text : "";
+		const images = [];
+		for (const img of Array.isArray(msg.images) ? msg.images : []) {
+			if (!img || typeof img.data !== "string") continue;
+			const id = "mock-img-" + Buffer.from(img.data.slice(0, 24)).toString("hex").slice(0, 16);
+			images.push({
+				attachmentId: id,
+				mediaType: img.mediaType ?? "image/jpeg",
+				bytes: 0,
+				width: 0,
+				height: 0,
+				...img.name ? { name: img.name } : {}
+			});
+		}
+		const files = [];
+		for (const f of Array.isArray(msg.files) ? msg.files : []) {
+			if (!f || typeof f.name !== "string") continue;
+			const id = "mock-file-" + Buffer.from(String(f.data ?? "").slice(0, 24)).toString("hex").slice(0, 16);
+			files.push({
+				attachmentId: id,
+				name: f.name,
+				bytes: 0
+			});
+		}
+		this.mockQueueSeq += 1;
+		return {
+			id: `mock-q-${this.mockQueueSeq}`,
+			placement: "queued",
+			text,
+			preview: queuePreview(text, images.length, files.length),
+			images,
+			files,
+			...msg.requestId ? { requestId: String(msg.requestId) } : {},
+			editable: true
+		};
+	}
+	/**
+	
+	* Echo one queued mock message and stream its fabricated reply. On stream
+	
+	* end the next queued item starts automatically (the real driver's next turn
+	
+	* boundary), so the dev receiver exercises the whole queue lifecycle.
+	
+	*/
+	startMockSend(sessionId, item) {
+		const content = [];
+		if (item.text) content.push({
+			type: "text",
+			text: item.text
+		});
+		for (const img of item.images) content.push({
+			type: "image",
+			attachment: {
+				attachmentId: img.attachmentId,
+				mediaType: img.mediaType ?? "image/jpeg",
+				bytes: img.bytes ?? 0,
+				width: img.width ?? 0,
+				height: img.height ?? 0,
+				...img.name ? { name: img.name } : {}
+			}
+		});
+		for (const f of item.files) content.push({
+			type: "file",
+			attachment: {
+				attachmentId: f.attachmentId,
+				name: f.name,
+				bytes: f.bytes ?? 0
+			}
+		});
+		this.forward(sessionId, {
+			type: "session_event",
+			sessionId,
+			event: {
+				type: "user/message",
+				seq: -1,
+				time: Date.now(),
+				data: { message: {
+					role: "user",
+					content,
+					source: {
+						kind: "user",
+						...item.requestId ? { rpcId: item.requestId } : {}
+					}
+				} }
+			}
+		});
+		this.forward(sessionId, {
+			type: "session_state",
+			sessionId,
+			running: true
+		});
+		this.forward(sessionId, {
+			type: "stream_frame",
+			sessionId,
+			frame: {
+				type: "start",
+				attemptId: "mock",
+				revision: 1,
+				turn: 2,
+				step: 1
+			}
+		});
+		const reply = `收到「${item.text.slice(0, 40)}」。这是 mock 模式的流式回复,用来验证手机端的流式渲染、光标动画与折叠交互。包含 \`code span\` 与多行文本。`;
+		const prevStream = this.mockStreams.get(sessionId);
+		if (prevStream) clearInterval(prevStream);
+		let i = 0;
+		const timer = setInterval(() => {
+			if (i >= reply.length) {
+				clearInterval(timer);
+				this.mockStreams.delete(sessionId);
+				this.forward(sessionId, {
+					type: "stream_frame",
+					sessionId,
+					frame: {
+						type: "end",
+						attemptId: "mock",
+						revision: 1,
+						index: reply.length,
+						outcome: {
+							kind: "committed",
+							eventType: "assistant/message",
+							seq: 99
+						}
+					}
+				});
+				this.forward(sessionId, {
+					type: "session_event",
+					sessionId,
+					event: {
+						type: "assistant/message",
+						seq: 99,
+						time: Date.now(),
+						data: {
+							turn: 2,
+							step: 1,
+							message: {
+								role: "assistant",
+								content: [{
+									type: "text",
+									text: reply
+								}]
+							},
+							usage: {
+								inputTokens: 2100,
+								outputTokens: reply.length
+							}
+						}
+					}
+				});
+				this.forward(sessionId, {
+					type: "session_state",
+					sessionId,
+					running: false,
+					status: "completed"
+				});
+				const queue = this.mockQueues.get(sessionId) ?? [];
+				const next = queue.shift();
+				this.mockQueues.set(sessionId, queue);
+				if (next) this.startMockSend(sessionId, next);
+				else this.pushMockQueueState(sessionId);
+				return;
+			}
+			const step = Math.min(3 + Math.floor(Math.random() * 6), reply.length - i);
+			const piece = reply.slice(i, i + step);
+			i += step;
+			this.forward(sessionId, {
+				type: "stream_frame",
+				sessionId,
+				frame: {
+					type: "chunk",
+					attemptId: "mock",
+					revision: 1,
+					index: i,
+					time: Date.now(),
+					chunk: {
+						type: "text-delta",
+						text: piece
+					}
+				}
+			});
+		}, 90);
+		this.mockStreams.set(sessionId, timer);
+		this.pushMockQueueState(sessionId);
+	}
 	onMockMessage(client, msg) {
 		switch (msg.type) {
 			case "ping":
@@ -4675,6 +5951,27 @@ var WorkBridge = class WorkBridge {
 				});
 				this.ack(client, msg.reqId, true);
 				return;
+			case "session_search": {
+				const q = String(msg.query ?? "").trim().toLowerCase();
+				const hits = [];
+				if (q) for (const s of this.mockSessions) {
+					const snippet = `…这里是 ${s.title ?? s.sessionId} 的对话内容,命中「${msg.query}」的上下文片段…`;
+					if ((s.title ?? "").toLowerCase().includes(q) || q.length >= 2) hits.push({
+						sessionId: s.sessionId,
+						title: s.title,
+						cwd: s.cwd,
+						snippet
+					});
+				}
+				this.sendTo(client, {
+					type: "session_search_result",
+					reqId: msg.reqId,
+					query: msg.query,
+					items: hits.slice(0, 20),
+					hasMore: hits.length > 20
+				});
+				return;
+			}
 			case "session_create": {
 				if (msg.cwd && msg.workspaceId) {
 					this.ack(client, msg.reqId, false, "cwd 与 workspaceId 只能传其一");
@@ -4796,6 +6093,7 @@ var WorkBridge = class WorkBridge {
 				this.ack(client, msg.reqId, true);
 				const sid = msg.sessionId;
 				if (!sid) return;
+				this.pushMockQueueState(sid);
 				const mockPreset = this.mockSessions.find((r) => r.sessionId === sid)?.preset;
 				if (mockPreset) this.sendTo(client, {
 					type: "session_preset",
@@ -5026,149 +6324,15 @@ var WorkBridge = class WorkBridge {
 					return;
 				}
 				this.ack(client, msg.reqId, true, void 0, { requestId: msg.requestId });
-				const mockContent = [];
-				if (typeof msg.text === "string" && msg.text) mockContent.push({
-					type: "text",
-					text: msg.text
-				});
-				for (const img of Array.isArray(msg.images) ? msg.images : []) {
-					if (!img || typeof img.data !== "string") continue;
-					const id = "mock-img-" + Buffer.from(img.data.slice(0, 24)).toString("hex").slice(0, 16);
-					mockContent.push({
-						type: "image",
-						attachment: {
-							attachmentId: id,
-							mediaType: img.mediaType ?? "image/jpeg",
-							bytes: 0,
-							width: 0,
-							height: 0,
-							...img.name ? { name: img.name } : {}
-						}
-					});
+				const item = this.mockQueueItemFromSend(msg);
+				if (this.mockStreams.has(sid)) {
+					const queue = this.mockQueues.get(sid) ?? [];
+					queue.push(item);
+					this.mockQueues.set(sid, queue);
+					this.pushMockQueueState(sid);
+					return;
 				}
-				for (const f of Array.isArray(msg.files) ? msg.files : []) {
-					if (!f || typeof f.name !== "string") continue;
-					const id = "mock-file-" + Buffer.from(String(f.data ?? "").slice(0, 24)).toString("hex").slice(0, 16);
-					mockContent.push({
-						type: "file",
-						attachment: {
-							attachmentId: id,
-							name: f.name,
-							bytes: 0
-						}
-					});
-				}
-				this.forward(sid, {
-					type: "session_event",
-					sessionId: sid,
-					event: {
-						type: "user/message",
-						seq: -1,
-						time: Date.now(),
-						data: { message: {
-							role: "user",
-							content: mockContent,
-							source: {
-								kind: "user",
-								rpcId: msg.requestId
-							}
-						} }
-					}
-				});
-				this.forward(sid, {
-					type: "session_state",
-					sessionId: sid,
-					running: true
-				});
-				this.forward(sid, {
-					type: "stream_frame",
-					sessionId: sid,
-					frame: {
-						type: "start",
-						attemptId: "mock",
-						revision: 1,
-						turn: 2,
-						step: 1
-					}
-				});
-				const reply = `收到「${msg.text.slice(0, 40)}」。这是 mock 模式的流式回复,用来验证手机端的流式渲染、光标动画与折叠交互。包含 \`code span\` 与多行文本。`;
-				const prevStream = this.mockStreams.get(sid);
-				if (prevStream) {
-					clearInterval(prevStream);
-					this.mockStreams.delete(sid);
-				}
-				let i = 0;
-				const timer = setInterval(() => {
-					if (i >= reply.length) {
-						clearInterval(timer);
-						this.mockStreams.delete(sid);
-						this.forward(sid, {
-							type: "stream_frame",
-							sessionId: sid,
-							frame: {
-								type: "end",
-								attemptId: "mock",
-								revision: 1,
-								index: reply.length,
-								outcome: {
-									kind: "committed",
-									eventType: "assistant/message",
-									seq: 99
-								}
-							}
-						});
-						this.forward(sid, {
-							type: "session_event",
-							sessionId: sid,
-							event: {
-								type: "assistant/message",
-								seq: 99,
-								time: Date.now(),
-								data: {
-									turn: 2,
-									step: 1,
-									message: {
-										role: "assistant",
-										content: [{
-											type: "text",
-											text: reply
-										}]
-									},
-									usage: {
-										inputTokens: 2100,
-										outputTokens: reply.length
-									}
-								}
-							}
-						});
-						this.forward(sid, {
-							type: "session_state",
-							sessionId: sid,
-							running: false,
-							status: "completed"
-						});
-						return;
-					}
-					const step = Math.min(3 + Math.floor(Math.random() * 6), reply.length - i);
-					const piece = reply.slice(i, i + step);
-					i += step;
-					this.forward(sid, {
-						type: "stream_frame",
-						sessionId: sid,
-						frame: {
-							type: "chunk",
-							attemptId: "mock",
-							revision: 1,
-							index: i,
-							time: Date.now(),
-							chunk: {
-								type: "text-delta",
-								text: piece
-							}
-						}
-					});
-				}, 90);
-				this.mockStreams.set(sid, timer);
+				this.startMockSend(sid, item);
 				return;
 			}
 			case "work_cancel": {
@@ -5195,6 +6359,86 @@ var WorkBridge = class WorkBridge {
 						status: "interrupted"
 					});
 				}
+				this.pushMockQueueState(msg.sessionId);
+				return;
+			}
+			case "queue_req": {
+				if (client.sessionId !== msg.sessionId) {
+					this.ack(client, msg.reqId, false, "未订阅该会话");
+					return;
+				}
+				this.pushMockQueueState(msg.sessionId, client);
+				this.ack(client, msg.reqId, true);
+				return;
+			}
+			case "queue_edit": {
+				const text = typeof msg.text === "string" ? msg.text.trim() : "";
+				const queue = this.mockQueues.get(msg.sessionId) ?? [];
+				const item = queue.find((i) => i.id === msg.itemId);
+				if (!item) {
+					this.ack(client, msg.reqId, false, "该消息已不在队列中");
+					return;
+				}
+				if (!text) {
+					this.ack(client, msg.reqId, false, "消息内容不能为空");
+					return;
+				}
+				item.text = text;
+				item.preview = queuePreview(text, item.images.length, item.files.length);
+				this.pushMockQueueState(msg.sessionId);
+				this.ack(client, msg.reqId, true);
+				return;
+			}
+			case "queue_remove": {
+				const queue = this.mockQueues.get(msg.sessionId) ?? [];
+				const next = queue.filter((i) => i.id !== msg.itemId);
+				if (next.length === queue.length) {
+					this.ack(client, msg.reqId, false, "该消息已不在队列中");
+					return;
+				}
+				this.mockQueues.set(msg.sessionId, next);
+				this.pushMockQueueState(msg.sessionId);
+				this.ack(client, msg.reqId, true);
+				return;
+			}
+			case "queue_send_now": {
+				const queue = this.mockQueues.get(msg.sessionId) ?? [];
+				const index = queue.findIndex((i) => i.id === msg.itemId);
+				if (index < 0) {
+					this.ack(client, msg.reqId, false, "该消息已不在队列中");
+					return;
+				}
+				const item = queue[index];
+				if (this.mockStreams.has(msg.sessionId)) {
+					queue.splice(index, 1);
+					queue.unshift(item);
+					this.mockQueues.set(msg.sessionId, queue);
+					this.pushMockQueueState(msg.sessionId);
+					this.ack(client, msg.reqId, true);
+					return;
+				}
+				queue.splice(index, 1);
+				this.mockQueues.set(msg.sessionId, queue);
+				this.startMockSend(msg.sessionId, item);
+				this.ack(client, msg.reqId, true);
+				return;
+			}
+			case "queue_resume": {
+				const queue = this.mockQueues.get(msg.sessionId) ?? [];
+				if (queue.length === 0) {
+					this.pushMockQueueState(msg.sessionId);
+					this.ack(client, msg.reqId, true, void 0, { empty: true });
+					return;
+				}
+				if (this.mockStreams.has(msg.sessionId)) {
+					this.pushMockQueueState(msg.sessionId);
+					this.ack(client, msg.reqId, true);
+					return;
+				}
+				const next = queue.shift();
+				this.mockQueues.set(msg.sessionId, queue);
+				this.startMockSend(msg.sessionId, next);
+				this.ack(client, msg.reqId, true);
 				return;
 			}
 			case "commands_list":
@@ -5409,6 +6653,37 @@ var WorkBridge = class WorkBridge {
 					decodeTokens: 3535
 				});
 				return;
+			case "subagents_req":
+				this.ack(client, msg.reqId, true, void 0, {
+					subagents: [
+						{
+							id: "mock-sub-1",
+							label: "调研登录页崩溃",
+							mode: "continuable",
+							running: true,
+							activity: "running",
+							hasChildren: false
+						},
+						{
+							id: "mock-sub-2",
+							label: "修复依赖版本",
+							mode: "one-shot",
+							running: false,
+							activity: "inactive",
+							hasChildren: false
+						},
+						{
+							id: "mock-sub-3",
+							label: "汇总改动",
+							mode: "continuable",
+							running: false,
+							activity: "inactive",
+							hasChildren: true
+						}
+					],
+					parentAvailable: true
+				});
+				return;
 			case "session_preset_req": {
 				const row = this.mockSessions.find((r) => r.sessionId === msg.sessionId);
 				this.ack(client, msg.reqId, row?.preset != null, row?.preset ? void 0 : "未获取到会话模式", row?.preset ? { preset: row.preset } : void 0);
@@ -5553,12 +6828,19 @@ var WorkBridge = class WorkBridge {
 		return this.sc;
 	}
 	/**
+	
 	* Wait (≤5s) for the host's sessionController to mount — phone-lens loads
+	
 	* before the API controllers on some boots, and a request landing inside
+	
 	* that window must not hard-fail ("服务不可用") when waiting one beat fixes it.
+	
 	* A probe loop that ends WITHOUT the controller is cached for
+	
 	* CONTROLLER_PROBE_TTL_MS: every 5s poll/list used to re-spin a full 5s
+	
 	* probe loop against a host that simply lacks the controller (H16).
+	
 	*/
 	async awaitController(timeoutMs = 5e3) {
 		if (Date.now() - this.controllerProbeFailedAt < WorkBridge.CONTROLLER_PROBE_TTL_MS) return null;
@@ -5584,6 +6866,101 @@ var WorkBridge = class WorkBridge {
 			if (Array.isArray(v)) return v;
 		}
 		return [];
+	}
+	/**
+	
+	* 1.2.5: dialogue-content search delegated to the host's own
+	
+	* sessionController.search — read-only, never activates a matching cold
+	
+	* session (the provider walks persisted logs). Results carry sessionId +
+	
+	* snippet only; title/cwd are joined from the session list so the phone can
+	
+	* render sessions it never opened. A newer search from the same client
+	
+	* aborts the previous one (two overlapping cold-log walks would burn the
+	
+	* host's provider-call budget for nothing).
+	
+	*/
+	async handleSessionSearch(client, msg) {
+		const query = String(msg.query ?? "").trim();
+		if (!query) {
+			this.ack(client, msg.reqId, false, "搜索关键词不能为空");
+			return;
+		}
+		const sendResult = (items, hasMore, extra) => {
+			this.sendTo(client, {
+				type: "session_search_result",
+				reqId: msg.reqId,
+				query,
+				items,
+				hasMore,
+				...extra?.unavailable ? { unavailable: true } : {},
+				...extra?.error ? { error: extra.error } : {}
+			});
+		};
+		const sc = await this.awaitController();
+		if (!sc || typeof sc.search !== "function") {
+			sendResult([], false, { unavailable: true });
+			return;
+		}
+		client.searchAbort?.abort();
+		const ac = new AbortController();
+		client.searchAbort = ac;
+		const timer = setTimeout(() => ac.abort(), 1e4);
+		const unref = timer.unref;
+		if (typeof unref === "function") unref.call(timer);
+		try {
+			const res = await sc.search({ query: query.slice(0, 500) }, ac.signal);
+			const rawItems = Array.isArray(res?.items) ? res.items : [];
+			const rows = new Map();
+			try {
+				const listed = await sc.list();
+				for (const it of this.extractItems(listed)) {
+					const sid = String(it?.sessionId ?? it?.id ?? "");
+					if (!sid) continue;
+					const pTitle = it?.projections?.values?.title;
+					const title = typeof pTitle === "string" && pTitle.trim() ? pTitle.trim() : void 0;
+					const cwd = typeof it?.cwd === "string" && it.cwd ? it.cwd : void 0;
+					rows.set(sid, {
+						...title ? { title } : {},
+						...cwd ? { cwd } : {}
+					});
+				}
+			} catch {}
+			const items = [];
+			for (const hit of rawItems) {
+				const sid = String(hit?.sessionId ?? "");
+				if (!sid) continue;
+				const row = rows.get(sid);
+				items.push({
+					sessionId: sid,
+					...row?.title ? { title: row.title } : {},
+					...row?.cwd ? { cwd: row.cwd } : {},
+					snippet: String(hit?.snippet ?? "")
+				});
+			}
+			if (client.searchAbort !== ac) return;
+			sendResult(items, res?.hasMore === true);
+		} catch (error) {
+			if (client.searchAbort !== ac) return;
+			const text = String(error);
+			if (/session search is unavailable/i.test(text)) {
+				sendResult([], false, { unavailable: true });
+				return;
+			}
+			if (ac.signal.aborted) {
+				sendResult([], false, { error: "搜索超时" });
+				return;
+			}
+			this.log("warn", `work session search failed: ${text.slice(0, 200)}`);
+			sendResult([], false, { error: text.slice(0, 160) });
+		} finally {
+			clearTimeout(timer);
+			if (client.searchAbort === ac) client.searchAbort = void 0;
+		}
 	}
 	async pushSessionList() {
 		if (!this.enabled() || this.clients.size === 0) return;
@@ -5628,19 +7005,33 @@ var WorkBridge = class WorkBridge {
 	}
 	workspaceRowsProbeLogged = false;
 	/**
+	
 	* Best-effort workspace rows for session_list (contract A1): the desktop
+	
 	* workspace-registry entities projected as { workspaceId, path, title }.
+	
 	* Same candidate list as the archived-set probe, same risk face as
+	
 	* resolveWorkspaceId — svc.list may or may not accept the AbortSignal
+	
 	* (a stray extra argument is harmless on JS hosts). The entity getter is
+	
 	* `id`, NOT a `workspaceId` projection (dsh-workspace lib/index.js:76-104,
+	
 	* read from .tmp-dsh-asar) — hence String(r.id) here. The first candidate
+	
 	* answering a valid array wins; an EMPTY array is a valid answer (zero
+	
 	* registered workspaces) and is returned as-is, NOT filtered — the phone
+	
 	* groups exactly like the desktop. null = every candidate failed: the
+	
 	* session_list frame omits the field entirely (logged once so the service
+	
 	* name can be calibrated from boot.log). Never throws — a workspace probe
+	
 	* failure must not block the session list.
+	
 	*/
 	async workspaceRows() {
 		for (const svc of this.workspaceServiceCandidates()) try {
@@ -5668,18 +7059,30 @@ var WorkBridge = class WorkBridge {
 	}
 	archivedProbeLogged = false;
 	/**
+	
 	* Best-effort archived-session set. Archival is registry-global (workspace
+	
 	* domain state), NOT a SessionSummary field — the desktop workspace tree
+	
 	* partitions on it and hides archived rows by default, and the phone must
+	
 	* match. The workspace controller's service name is build-dependent: probe
+	
 	* a few candidates; failure only means no filtering (logged once so the
+	
 	* name can be calibrated from boot.log).
+	
 	*/
 	/**
+	
 	* Workspace-domain service candidates (the desktop's ownership ledger).
+	
 	* Was three hand-rolled candidate lists that drifted apart (lane-10 L7:
+	
 	* archived-set probe / create-cwd mapping / archive-unarchive each had
+	
 	* their own, in different orders); callers filter by the method they need.
+	
 	*/
 	workspaceServiceCandidates() {
 		const ctx = this.ctx;
@@ -5729,9 +7132,13 @@ var WorkBridge = class WorkBridge {
 		}, SESSION_LIST_DEBOUNCE_MS);
 	}
 	/**
+	
 	* Read a session's event history. Signature verified against the host's
+	
 	* typert schema (0.2.2-rc.1): events(args, signal) → {cursor, records:
+	
 	* [{type:'event', event: SessionWireEvent}], hasMore}.
+	
 	*/
 	async readHistory(sessionId, beforeSeq, maxMessages) {
 		const sc = await this.awaitController();
@@ -5800,17 +7207,29 @@ var WorkBridge = class WorkBridge {
 		});
 	}
 	/**
+	
 	* 需求6: derive the snapshot kind/anchor/reset plan from the request's
+	
 	* sinceSeq against the event list (first match wins):
+	
 	* - no sinceSeq → full;
+	
 	* - sinceSeq > headSeq → reset replay full (the phone's cached head ran
+	
 	*   PAST the host's — its journal was truncated/rebuilt; alignment lost);
+	
 	* - sinceSeq == headSeq → empty delta (the phone is already at the head);
+	
 	* - sinceSeq < headSeq → delta anchored at the event with seq==sinceSeq
+	
 	*   (the App validates its cache tail against it); when that anchor event
+	
 	*   is gone (rewrite/trim) → reset replay full.
+	
 	* `events` must be the UNFILTERED list on the readSession path so headSeq
+	
 	* and the anchor lookup see the true journal.
+	
 	*/
 	snapshotPlan(sinceSeq, events) {
 		if (sinceSeq === void 0 || !(sinceSeq > 0)) return { kind: "full" };
@@ -5836,16 +7255,27 @@ var WorkBridge = class WorkBridge {
 		};
 	}
 	/**
+	
 	* Serialize one snapshot baseline through the shared guards:
+	
 	* - H7 race guard: the phone may have re-subscribed elsewhere while the
+	
 	*   60s readSession was in flight — per-session seq spaces overlap
+	
 	*   STRUCTURALLY (both start at 0, recheck-3), so a stale baseline would
+	
 	*   poison the new session's timeline. Drop when the subscription moved.
+	
 	* - H8/contract 3: with sinceSeq only seq > sinceSeq rides along (a
+	
 	*   re-subscribing phone already holds the older rows; omitting = full).
+	
 	* - H9: an >8MB baseline splits into several session_snapshot frames cut
+	
 	*   on EVENT boundaries (the App merges by seq; a single event — measured
+	
 	*   up to ~1.1MB — is never byte-cut).
+	
 	*/
 	sendSnapshot(client, sessionId, events, lastSeq, hasMore, sinceSeq, meta) {
 		if (client.sessionId !== sessionId) return;
@@ -5942,10 +7372,15 @@ var WorkBridge = class WorkBridge {
 		return this.handleSendPrompt(client, msg, requestId, text, images, files);
 	}
 	/**
+	
 	* The prompt half of handleSend (text + images + staged files → prompt()).
+	
 	* Split out so the command path can fall back to it when a `/token` turns
+	
 	* out to be a SKILL rather than a command — both entry points must produce
+	
 	* byte-identical prompt behavior.
+	
 	*/
 	async handleSendPrompt(client, msg, requestId, text, images, files) {
 		const sc = await this.awaitController();
@@ -6012,17 +7447,29 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Dispatch a `/name args` line through the host's CommandRuntime instead of
+	
 	* prompt().
+	
 	*
+	
 	* 1.2.3: commands.execute() needs a LIVE agent, so a cold session (the phone
+	
 	* only browsed it, never prompted) is resumed through the host's own
+	
 	* sessionController.resolveAgent before list/execute. This is the ONE place
+	
 	* the bridge activates a session for a command; session_subscribe/snapshot
+	
 	* and commands_list stay read-only. The host still mints the commandId, so
+	
 	* requestId idempotency here is ours: see runCommandAttempt (a retry reusing
+	
 	* the same requestId+line replays the settled outcome instead of executing
+	
 	* the command twice).
+	
 	*/
 	async handleSendCommand(client, msg, requestId, trimmed) {
 		const commands = this.commandsService();
@@ -6102,11 +7549,17 @@ var WorkBridge = class WorkBridge {
 		return this.ack(client, msg.reqId, outcome.ok, outcome.reason, outcome.data);
 	}
 	/**
+	
 	* 1.2.3: resolve (resuming when cold) the Agent a command executes against.
+	
 	* Only sessionController.resolveAgent is used — never agents.resume directly;
+	
 	* the controller dedupes concurrent resumes and returns a stable
+	
 	* `{ agent } | { error }` failure. Hosts without that method fall back to the
+	
 	* live-only agents.get lookup (old behavior: cold session = unavailable).
+	
 	*/
 	async resolveCommandAgent(sessionId) {
 		const live = this.resolveAgent(sessionId);
@@ -6136,12 +7589,19 @@ var WorkBridge = class WorkBridge {
 		};
 	}
 	/**
+	
 	* Run one command execution attempt exactly once per
+	
 	* sessionId+requestId+normalized line. Concurrent retries (including a
+	
 	* timeout retry) await the same in-flight promise; a later retry replays a
+	
 	* settled SUCCESS for COMMAND_ATTEMPT_TTL_MS but never a settled failure
+	
 	* (a transient host error must stay retryable — see command-attempts.ts).
+	
 	* Validation / split refusals never reach here, so they are never cached.
+	
 	*/
 	async runCommandAttempt(sessionId, requestId, line, run) {
 		const key = `${sessionId}\u0000${requestId}\u0000${line}`;
@@ -6162,14 +7622,23 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Host permission-presets service (cordis `permissionPresets`, mounted by
+	
 	* @deepseek-ai/dsh-permission-presets — the owner of the product's permission
+	
 	* tiers). Same defensive posture as commandsService(): the package is a host
+	
 	* bundle component, so a build without it must degrade to a read-only card,
+	
 	* never throw. There is NO four-tier enum on the wire — the tier list (the
+	
 	* three configured presets plus the experimental plugin's live "auto") comes
+	
 	* from this service's catalog, and the ONLY write path is the `/permission
+	
 	* <preset>` command it registers.
+	
 	*/
 	permissionPresetsService() {
 		try {
@@ -6180,10 +7649,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* The session's durable Agent preset from dsh's OWN projection (`agentPreset`
+	
 	* face: init = header.agentPreset, apply = agent-preset/selected). A cold
+	
 	* session read does not activate an agent. Falls back to the live agent's
+	
 	* session header when projections are unavailable.
+	
 	*/
 	async readSessionPreset(sessionId) {
 		try {
@@ -6207,9 +7681,13 @@ var WorkBridge = class WorkBridge {
 		return null;
 	}
 	/**
+	
 	* 1.2.3: the session's preset for the settings-sheet title. Read-only and
+	
 	* non-activating; an older host simply never acks (App falls back to the
+	
 	* preset echoed by session_create or shows no suffix).
+	
 	*/
 	async handleSessionPreset(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6219,6 +7697,7 @@ var WorkBridge = class WorkBridge {
 		return this.ack(client, msg.reqId, true, void 0, { preset });
 	}
 	/** Unicast the session's preset to one subscriber (only if it is still
+	
 	*  subscribed to that session — never leak a mode card across sessions). */
 	async pushSessionPreset(client, sessionId) {
 		const preset = await this.readSessionPreset(sessionId);
@@ -6279,14 +7758,23 @@ var WorkBridge = class WorkBridge {
 		});
 	}
 	/**
+	
 	* User-invocable skills for one session (desktop `/` parity).
+	
 	*
+	
 	* Three outcomes on purpose:
+	
 	* - `{ skills: [...] }` — authoritative for this session right now;
+	
 	* - `{ skills: [], skillsError: "no-service" }` — this dsh build has no
+	
 	*   SessionSkillCatalog (older host), so skills can never appear;
+	
 	* - `{ skills: [], skillsError: "list-failed" }` — blank/unprojected
+	
 	*   session or a transient host error; retry on the next `/` open.
+	
 	*/
 	async listSkills(sessionId) {
 		const svc = this.skillCatalogService();
@@ -6375,13 +7863,21 @@ var WorkBridge = class WorkBridge {
 		});
 	}
 	/**
+	
 	* 1.2.0:@ 候选的 cwd 文件系统兜底(只读、无副作用)。
+	
 	*
+	
 	* `fileReferences.list(agent)` 需要 live agent,而手机订阅**有意不激活**
+	
 	* 会话——冷会话与刚 fork 出来的会话因此拿不到任何候选。这里按桌面同一
+	
 	* 语义直接列会话 cwd:相对路径、目录在前、名称按 zh 排序、上限 12;
+	
 	* query 支持 `dir/name` 下钻(斜杠前是目录前缀、后面是名字过滤)。
+	
 	* 路径 containment 与 realpath 双重校验,任何越界/解析失败都返回空。
+	
 	*/
 	async listMentionFilesFromCwd(sessionId, query) {
 		const cwd = this.cwdCache.get(sessionId);
@@ -6419,6 +7915,7 @@ var WorkBridge = class WorkBridge {
 		try {
 			await sc.cancel({ sessionId: msg.sessionId }, AbortSignal.timeout(15e3));
 			this.log("info", `work cancel → session ${msg.sessionId.slice(0, 8)}`);
+			this.scheduleQueuePush(msg.sessionId);
 			return this.ack(client, msg.reqId, true);
 		} catch (error) {
 			const lastError = String(error);
@@ -6427,12 +7924,19 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Mint a blank session for the phone's workspace-group "+" button. cwd XOR
+	
 	* workspaceId (dsh rejects both); with neither, dsh uses its defaultCwd.
+	
 	* Without sessionId dsh always mints a brand-new `session-{uuid}` — the
+	
 	* phone disables the button per request to avoid double-tap piling blanks.
+	
 	* List refresh rides the existing agent/created → scheduleSessionListRefresh
+	
 	* route; the ack also carries sessionId so the phone can subscribe directly.
+	
 	*/
 	async handleSessionCreate(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6466,10 +7970,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* 1.2.3: create with the requested Agent preset; if dsh rejects an unknown/
+	
 	* invalid preset (a custom preset deleted on the desktop, or a dsh build
+	
 	* without that roster), drop `agentPreset` and retry once — the same
+	
 	* restoreBlank fallback the desktop UI does, so「+」never dead-ends.
+	
 	*/
 	async createSessionWithFallback(sc, request, requested) {
 		try {
@@ -6483,10 +7992,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Map an absolute cwd to a REGISTERED workspace id (the desktop's ownership
+	
 	* ledger — dsh-workspace workspaceRegistry). Path comparison normalizes
+	
 	* slashes/case (Windows realpath vs session header shapes); null = no
+	
 	* registered workspace covers this cwd.
+	
 	*/
 	async resolveWorkspaceId(cwd) {
 		const norm = (p) => p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -6502,12 +8016,19 @@ var WorkBridge = class WorkBridge {
 		return null;
 	}
 	/**
+	
 	* Desktop turn-tail fork parity: duplicate the session prefix up to and
+	
 	* INCLUDING atSeq into a new session, then best-effort rename the child to
+	
 	* the incremented source title ("标题 (1)" → "标题 (2)", plain titles get
+	
 	* " (1)" appended — client-side behavior on the desktop, service.ts:476).
+	
 	* The child inherits the source cwd; its model is the GLOBAL default (host
+	
 	* semantics, not the source's). ack data = { sessionId }.
+	
 	*/
 	async handleSessionFork(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6541,9 +8062,13 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Desktop increasedForkTitle parity: bump the "(N)" tail (half- AND
+	
 	* full-width brackets, BigInt like the desktop) and loop to a free slot.
+	
 	* taken unreadable → a single bump still applies (old behavior).
+	
 	*/
 	nextForkTitle(base, taken) {
 		const bump = (t) => {
@@ -6558,6 +8083,7 @@ var WorkBridge = class WorkBridge {
 		return next;
 	}
 	/** Existing display titles (projections.values.title — the same source the
+	
 	*  list broadcast uses) for fork-rename avoidance; null = list unreadable. */
 	async existingSessionTitles() {
 		const sc = await this.awaitController(3e3);
@@ -6575,10 +8101,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Archive / unarchive via the workspaceController (the desktop's list
+	
 	* context-menu channel). Archiving a RUNNING session without stopActivity
+	
 	* is rejected by the host (workspace/session-active) — the error text rides
+	
 	* the ack reason to the phone. ack data = { archivedSessionIds }.
+	
 	*/
 	async handleSessionArchive(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6617,22 +8148,39 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Delete a workspace REGISTRY entry, phone-triggered (contract DEL): only
+	
 	* the registry record goes — the directory on disk and the sessions inside
+	
 	* it stay untouched (desktop list context-menu parity, locales.ts:59). Two
+	
 	* call shapes share the name `delete` (dsh-api-workspace-controller
+	
 	* lib/index.js:251-254): the controller takes { workspaceId } and answers
+	
 	* { deleted: true }, THROWING not-found for an unknown id, while the raw
+	
 	* registry takes the bare id and answers a plain boolean (dsh-workspace
+	
 	* lib/index.js:466-471 — false = unknown id, i.e. already gone). The
+	
 	* controller shape goes first; ANY unsatisfying outcome (throw / body
+	
 	* without deleted:true) falls through to the registry shape on the SAME
+	
 	* candidate, whose boolean is authoritative: true = deleted, false =
+	
 	* already absent (idempotent success). A bare false from the FIRST shape
+	
 	* is deliberately NOT trusted — it may just be the registry choking on an
+	
 	* object argument. No existence pre-check: the host's own not-found text
+	
 	* rides the ack reason verbatim. Fired only by an explicit user action
+	
 	* (button + confirm dialog) — never automatically (AGENTS.md #22).
+	
 	*/
 	async handleWorkDeleteWorkspace(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6677,13 +8225,21 @@ var WorkBridge = class WorkBridge {
 		return this.ack(client, msg.reqId, false, `删除工作区失败: ${detail.slice(0, 140)}`);
 	}
 	/**
+	
 	* Rename one workspace REGISTRY row (title only) — the phone's long-press
+	
 	* parity with the desktop context menu "重命名工作区". dsh owns validation:
+	
 	* `workspaceController.rename({workspaceId,title})` trims, rejects blank and
+	
 	* raises `workspace/name-conflict` on an exact duplicate. We MUST NOT invent
+	
 	* extra length/charset rules here — the desktop accepts those titles.
+	
 	* Fired only by an explicit user action (long-press + dialog), never
+	
 	* automatically (AGENTS.md #22).
+	
 	*/
 	async handleWorkRenameWorkspace(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -6799,16 +8355,27 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* 需求2: the permission card's authoritative snapshot, assembled from two
+	
 	* host surfaces (both host-version-dependent — read everything defensively):
+	
 	* - the session's durable `permissions` projection (0.1.x ships
+	
 	*   {options, currentValue}; 0.2.x wire.view collapsed to {currentValue})
+	
 	* - the process-level preset catalog (`permissionPresets.catalog()` on
+	
 	*   0.2.x: {options:[{value,name,description?}], defaultOptions,
+	
 	*   defaultPreset}), falling back to `names` + `optionOf(name)` per entry
+	
 	* writable = the presets service is mounted AND the session has a live
+	
 	* agent (the /permission command needs one) — a cold session renders
+	
 	* read-only, no auto-resume is attempted.
+	
 	*/
 	async readPermissionSnapshot(sessionId) {
 		let current = "";
@@ -6893,11 +8460,17 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* 1.2.1: session statistics pull for the 会话设置「上下文」card. Reads dsh's
+	
 	* OWN session projections through the API controller's non-activating
+	
 	* `projections` endpoint (serves the persisted projection cache, so a cold
+	
 	* session works too). Every field is optional; missing projections just
+	
 	* drop their group and the App renders "—".
+	
 	*/
 	async handleSessionStats(client, msg) {
 		try {
@@ -6910,18 +8483,199 @@ var WorkBridge = class WorkBridge {
 			return this.ack(client, msg.reqId, false, `统计读取失败: ${lastError.slice(0, 160)}`);
 		}
 	}
+	/** The host's subagent service (lazily read; undefined on legacy hosts). */
+	subagentsService() {
+		try {
+			return this.ctx.get?.("subagents");
+		} catch {
+			return void 0;
+		}
+	}
+	agentsService() {
+		try {
+			return this.ctx.get?.("agents");
+		} catch {
+			return void 0;
+		}
+	}
 	/**
-	* Fold the three projection units that feed the context card. Semantics
-	* deliberately mirror the desktop (dsh-client-ui-chat StatsPills +
-	* dsh-client-ui-conversation ContextMeter) rather than re-deriving numbers:
-	* - contextPressure → contextWindow / pressureTokens / projectedTokens
-	* - tokenUsage → the four whole-log billing buckets
-	* - sessionStats → turns/steps + wall times + decode tokens/ms
+	
+	* Map catalog/descendant rows to the wire shape. `running` is refined through
+	
+	* `agents.get(id).status` because `activity:"running"` only means the child
+	
+	* session is alive, not that its agent is executing; when the agents service
+	
+	* is unavailable we degrade to the activity flag.
+	
 	*
+	
+	* `kind` is enforced only when present: `listDescendants` rows carry
+	
+	* `kind:"child"|"diagnostic"`, while a service-provided `listChildren` (some
+	
+	* dsh builds) returns bare catalog rows with no `kind` field.
+	
+	*/
+	mapSubagentRows(listed) {
+		if (!Array.isArray(listed)) return [];
+		const agents = this.agentsService();
+		const rows = [];
+		for (const entry of listed) {
+			const child = entry;
+			if (!child || typeof child !== "object") continue;
+			if (child.kind !== void 0 && child.kind !== "child") continue;
+			const id = typeof child.id === "string" ? child.id : "";
+			if (!id) continue;
+			const activity = child.activity === "running" || child.activity === "inactive" ? child.activity : void 0;
+			const mode = child.mode === "one-shot" || child.mode === "continuable" ? child.mode : void 0;
+			let running;
+			try {
+				const live = agents?.get?.(id);
+				if (live && typeof live.status === "string") running = live.status === "running";
+			} catch {}
+			if (running === void 0 && activity) running = activity === "running";
+			rows.push({
+				id,
+				...typeof child.label === "string" && child.label ? { label: child.label } : {},
+				...mode ? { mode } : {},
+				...running !== void 0 ? { running } : {},
+				...activity ? { activity } : {},
+				...typeof child.hasChildren === "boolean" ? { hasChildren: child.hasChildren } : {}
+			});
+		}
+		return rows;
+	}
+	/**
+	
+	* Does this host expose a listing method we understand? Current dsh has
+	
+	* `SubagentRuntime.listDescendants`; some builds expose `listChildren`.
+	
+	*/
+	subagentListingAvailable(svc) {
+		return !!svc && (typeof svc.listChildren === "function" || typeof svc.listDescendants === "function");
+	}
+	async listSubagentRows(parentSessionId) {
+		const svc = this.subagentsService();
+		if (!this.subagentListingAvailable(svc)) return null;
+		const signal = AbortSignal.timeout(3e3);
+		if (typeof svc.listChildren === "function") {
+			const listed$1 = await svc.listChildren(parentSessionId, signal);
+			return this.mapSubagentRows(listed$1);
+		}
+		const listed = await svc.listDescendants(parentSessionId, signal);
+		const direct = Array.isArray(listed) ? listed.filter((entry) => entry && (entry.depth === 1 || entry.parentId === parentSessionId)) : [];
+		return this.mapSubagentRows(direct);
+	}
+	/** Derive (parent, child) from either lifecycle payload shape. */
+	subagentPairFromEvent(info, second) {
+		const infoParent = typeof info?.parentSessionId === "string" ? info.parentSessionId : void 0;
+		const infoChild = typeof info?.id === "string" ? info.id : typeof info?.childSessionId === "string" ? info.childSessionId : void 0;
+		if (infoParent && infoChild) return {
+			parent: infoParent,
+			child: infoChild
+		};
+		const a = agentSessionId(info);
+		const b = agentSessionId(second);
+		if (a && b) {
+			const parent$1 = this.hasSubscriber(a) ? a : this.hasSubscriber(b) ? b : a;
+			return {
+				parent: parent$1,
+				child: parent$1 === a ? b : a
+			};
+		}
+		const parent = infoParent ?? a;
+		const child = infoChild ?? b;
+		return {
+			...parent ? { parent } : {},
+			...child ? { child } : {}
+		};
+	}
+	/**
+	
+	* `subagents_req`: read-only directory pull. Refuses to serve a session this
+	
+	* connection is not subscribed to (a paired phone must not enumerate another
+	
+	* session's children). Every host failure answers ok:false — never throws.
+	
+	*/
+	async handleSubagents(client, msg) {
+		if (!msg.sessionId || client.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "只能查询当前已订阅会话的子代理");
+		const svc = this.subagentsService();
+		if (!this.subagentListingAvailable(svc)) return this.ack(client, msg.reqId, false, "旧版电脑端插件不支持子代理目录");
+		try {
+			const rows = await this.listSubagentRows(msg.sessionId) ?? [];
+			return this.ack(client, msg.reqId, true, void 0, {
+				subagents: rows,
+				parentAvailable: !!this.resolveAgent(msg.sessionId)
+			});
+		} catch (error) {
+			const reason = String(error?.message ?? error ?? "");
+			this.log("warn", `work subagents list failed: ${reason.slice(0, 200)}`);
+			return this.ack(client, msg.reqId, false, `子代理目录读取失败: ${reason.slice(0, 160)}`);
+		}
+	}
+	/** Debounced directory push for one parent session (only if subscribed). */
+	scheduleSubagentsPush(parentSessionId) {
+		if (!parentSessionId) return;
+		const existing = this.subagentPushTimers.get(parentSessionId);
+		if (existing) clearTimeout(existing);
+		const timer = setTimeout(() => {
+			this.subagentPushTimers.delete(parentSessionId);
+			this.pushSubagents(parentSessionId);
+		}, 200);
+		const unref = timer.unref;
+		if (typeof unref === "function") unref.call(timer);
+		this.subagentPushTimers.set(parentSessionId, timer);
+	}
+	/** Recompute + forward the directory to subscribers of the parent session. */
+	async pushSubagents(parentSessionId) {
+		let hasSubscriber = false;
+		for (const c of this.clients) if (c.sessionId === parentSessionId && c.ws.readyState === c.ws.OPEN) {
+			hasSubscriber = true;
+			break;
+		}
+		if (!hasSubscriber || !this.enabled()) return;
+		try {
+			const rows = await this.listSubagentRows(parentSessionId);
+			if (rows === null) return;
+			if (!this.enabled()) return;
+			this.forward(parentSessionId, {
+				type: "subagents",
+				sessionId: parentSessionId,
+				subagents: rows,
+				parentAvailable: !!this.resolveAgent(parentSessionId)
+			});
+		} catch (error) {
+			this.log("warn", `work subagents push failed: ${String(error).slice(0, 160)}`);
+		}
+	}
+	/**
+	
+	* Fold the three projection units that feed the context card. Semantics
+	
+	* deliberately mirror the desktop (dsh-client-ui-chat StatsPills +
+	
+	* dsh-client-ui-conversation ContextMeter) rather than re-deriving numbers:
+	
+	* - contextPressure → contextWindow / pressureTokens / projectedTokens
+	
+	* - tokenUsage → the four whole-log billing buckets
+	
+	* - sessionStats → turns/steps + wall times + decode tokens/ms
+	
+	*
+	
 	* Degradation is per layer: no sessionController / no projections endpoint
+	
 	* (older host) → null; `migration-required` → its (possibly smaller) cache
+	
 	* hint values; a unit whose provider never sampled usage → field absent.
+	
 	* Never a fabricated zero.
+	
 	*/
 	async readSessionStats(sessionId) {
 		const sc = await this.awaitController(2e3);
@@ -6960,13 +8714,21 @@ var WorkBridge = class WorkBridge {
 		return Object.values(out).some((v) => v !== void 0) ? out : null;
 	}
 	/**
+	
 	* 需求2: switch the session's permission preset. Decided product semantics
+	
 	* (no native set() call): the name goes through the host's SAME `/permission
+	
 	* <preset>` command the desktop uses, so every switch leaves a command-log
+	
 	* trace. The name is whitelist-matched against the snapshot's option values
+	
 	* BEFORE being spliced into the command line — no arbitrary string ever
+	
 	* reaches the host. Cold sessions cannot resume in-place: refuse with the
+	
 	* hint instead of auto-resuming.
+	
 	*/
 	async handleSelectPermission(client, msg) {
 		const name = typeof msg.permission === "string" ? msg.permission.trim() : "";
@@ -7005,7 +8767,9 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/** Collapse a permission event burst into ONE re-read (需求2, see the
+	
 	*  session/event tap in ensureWiring). Timer tracked per session so a
+	
 	*  disable/re-enable cycle cannot leak it (teardown clears the map). */
 	schedulePermissionBroadcast(sessionId) {
 		const existing = this.permissionBroadcastTimers.get(sessionId);
@@ -7018,6 +8782,7 @@ var WorkBridge = class WorkBridge {
 		this.permissionBroadcastTimers.set(sessionId, timer);
 	}
 	/** Re-read the snapshot and push permission_changed to the session's
+	
 	*  subscribers (desktop-side switches reach the phone through this path). */
 	async broadcastPermissionChanged(sessionId) {
 		try {
@@ -7032,10 +8797,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Best-effort titles: for the N most recent sessions pull the projections
+	
 	* once and use the latest turn prompt as the display title (+ cache the
+	
 	* working directory for the file panel). Projections are read-only and do
+	
 	* not resume cold sessions; failures just leave the row title-less.
+	
 	*/
 	async enrichSessionMeta(sessions) {
 		const sc = await this.awaitController();
@@ -7100,16 +8870,27 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* 1.2.2: recursive file search / full workspace listing.
+	
 	*
+	
 	* The App's file sheet only knows single-level `file_list`; its search bar
+	
 	* and the "download all / update stale" buttons need every file under the
+	
 	* workspace in one round-trip. Same containment contract as file_list
+	
 	* (resolve → literal prefix → realpath → prefix, fail closed), then a bounded
+	
 	* BFS: ignored trees (VCS/build), symlinks, depth 12, 20k visited nodes and
+	
 	* `limit` rows (default 200, max 2000). `truncated` tells the App whether the
+	
 	* result is partial so batch actions can say so instead of silently missing
+	
 	* files.
+	
 	*/
 	async handleFileSearch(client, msg) {
 		const cwd = await this.resolveSessionCwd(msg.sessionId);
@@ -7218,10 +8999,15 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* cwd for a file read, lazily backfilled from `readSession` when the cache
+	
 	* is still empty — e.g. the phone opens a cached (cold) session and the
+	
 	* Markdown image requests arrive before any snapshot has run. Without this,
+	
 	* the first read always failed with "尚未确定该会话的工作目录".
+	
 	*/
 	async resolveSessionCwd(sessionId) {
 		const cached$2 = this.cwdCache.get(sessionId);
@@ -7288,20 +9074,35 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* 1.2.0: read the pixels behind ONE durable image reference.
+	
 	*
+	
 	* The journal only ever holds `{type:'image', attachment:{attachmentId,
+	
 	* mediaType, bytes, width, height, name}}` — no bytes. dsh's desktop UI
+	
 	* closes that hop with `session.readAttachment`, and the host's own
+	
 	* `sessionController.attachment` is the same thing (it re-verifies id,
+	
 	* format, byte length and dimensions, then returns base64). The bridge never
+	
 	* exposed it, which is exactly why every historical image on the phone fell
+	
 	* back to the grey placeholder card.
+	
 	*
+	
 	* The ref travels through verbatim — the App copied it out of the journal, so
+	
 	* the host re-checks it rather than trusting a phone-supplied path. Session
+	
 	* existence is NOT required (the gateway permission scope only); a cold,
+	
 	* archived or just-deleted session can still render its own history.
+	
 	*/
 	async handleAttachmentRead(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
@@ -7327,13 +9128,21 @@ var WorkBridge = class WorkBridge {
 		}
 	}
 	/**
+	
 	* Line counts for one turn's workspace/changes announcement. The
+	
 	* workspaceChanges service is provided in-process by dsh-workspace-changes
+	
 	* (summary(sessionId, seq) → {turn, cwd, files[{path,display,added,deleted}],
+	
 	* total, added, deleted} | undefined); unavailable when the host lacks the
+	
 	* plugin or the session was disposed — the phone then renders file names
+	
 	* without counts. Deliberately NOT part of debug_call's read-only whitelist
+	
 	* shape: it is its own typed request so the payload stays strict.
+	
 	*/
 	handleChangesSummary(client, msg) {
 		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");

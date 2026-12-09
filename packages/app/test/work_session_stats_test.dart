@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:lens_mate/core/api.dart' show LensStore;
+import 'package:lens_mate/features/work/thinking_depth_bar.dart';
 import 'package:lens_mate/features/work/work_screen.dart';
 import 'package:lens_mate/features/work/work_store.dart';
 
@@ -173,6 +174,17 @@ void main() {
             },
           });
           break;
+        // 需求5:入口 sheet 会预取子代理;不 ack 会留 6s 超时 Timer 挂在
+        // testWidgets 尾部(「Timer is still pending」)。空列表即权威空态。
+        case 'work_subagents':
+        case 'subagents_req':
+          work.feedFrameForTest({
+            'type': 'work_ack',
+            'reqId': frame['reqId'],
+            'ok': true,
+            'data': {'subagents': <Map<String, dynamic>>[]},
+          });
+          break;
         case 'session_stats_req':
           if (!statsAvailable) {
             work.feedFrameForTest({
@@ -208,10 +220,13 @@ void main() {
       }
     }
 
-    Future<void> pumpChat(WidgetTester tester) async {
+    Future<void> pumpChat(
+      WidgetTester tester, {
+      void Function(Map<String, dynamic> frame)? ack,
+    }) async {
       SharedPreferences.setMockInitialValues(<String, Object>{});
       final store = LensStore(await SharedPreferences.getInstance());
-      work.sendSinkForTest = autoAck;
+      work.sendSinkForTest = ack ?? autoAck;
       await tester.pumpWidget(MaterialApp(
         home: Builder(
           builder: (c) => MediaQuery(
@@ -269,6 +284,176 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('未获取到统计'), findsOneWidget);
       expect(find.text('0%'), findsNothing, reason: '缺数据绝不渲染成 0');
+    });
+
+    /// 带思考深度的模型目录(current = 模型 M / High)。
+    Map<String, dynamic> effortCatalog() => <String, dynamic>{
+      'groups': [
+        {
+          'id': 'p',
+          'name': '提供商 P',
+          'models': [
+            {
+              'id': 'm',
+              'name': '模型 M',
+              'reasoning': {
+                'efforts': [
+                  {'id': 'low', 'name': '低'},
+                  {'id': 'medium', 'name': '中'},
+                  {'id': 'high', 'name': '高'},
+                  {'id': 'xhigh', 'name': '超高'},
+                  {'id': 'max', 'name': '最大'},
+                ],
+              },
+            },
+            {
+              'id': 'm2',
+              'name': '模型 M2',
+              'reasoning': {
+                'efforts': [
+                  {'id': 'low', 'name': '低'},
+                  {'id': 'high', 'name': '高'},
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      'current': {'provider': 'p', 'model': 'm', 'reasoningEffort': 'high'},
+    };
+
+    testWidgets('⑩ 模型卡标题右侧显示档位 chip;进度条内不再有大字', (tester) async {
+      void ack(Map<String, dynamic> frame) {
+        if (frame['type'] == 'model_catalog_req') {
+          work.feedFrameForTest({
+            'type': 'work_ack',
+            'reqId': frame['reqId'],
+            'ok': true,
+            'data': effortCatalog(),
+          });
+          return;
+        }
+        autoAck(frame);
+      }
+
+      await pumpChat(tester, ack: ack);
+      await tester.tap(find.byIcon(Icons.tune));
+      await tester.pumpAndSettle();
+
+      expect(find.text('High'), findsOneWidget, reason: 'chip 显示当前档位名');
+      expect(find.byType(ThinkingDepthBar), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(ThinkingDepthBar),
+          matching: find.byType(Text),
+        ),
+        findsNothing,
+        reason: '轨道内不再画档位大字',
+      );
+    });
+
+    testWidgets('⑪ 选完模型后重新打开会话设置(不是直接回对话页)', (tester) async {
+      void ack(Map<String, dynamic> frame) {
+        switch (frame['type']) {
+          case 'model_catalog_req':
+            work.feedFrameForTest({
+              'type': 'work_ack',
+              'reqId': frame['reqId'],
+              'ok': true,
+              'data': effortCatalog(),
+            });
+            return;
+          case 'work_select_model':
+            work.feedFrameForTest({
+              'type': 'work_ack',
+              'reqId': frame['reqId'],
+              'ok': true,
+              'data': {
+                'selected': {
+                  'provider': 'p',
+                  'model': 'm2',
+                  'reasoningEffort': 'high',
+                },
+              },
+            });
+            return;
+        }
+        autoAck(frame);
+      }
+
+      await pumpChat(tester, ack: ack);
+      await tester.tap(find.byIcon(Icons.tune));
+      await tester.pumpAndSettle();
+      expect(find.text('会话设置'), findsOneWidget);
+
+      await tester.tap(find.text('模型'));
+      await tester.pumpAndSettle();
+      expect(find.text('搜索模型 / 提供商'), findsOneWidget, reason: '进入模型弹层');
+
+      await tester.tap(find.text('模型 M2'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('搜索模型 / 提供商'), findsNothing, reason: '模型弹层已关闭');
+      expect(find.text('会话设置'), findsOneWidget, reason: '选完模型回到会话设置');
+      expect(find.text('模型 M2'), findsOneWidget, reason: '副标题已是新模型');
+      expect(find.text('High'), findsOneWidget, reason: 'chip 仍在,方便继续调深度');
+    });
+
+    testWidgets('⑫ 拖动未松手 chip 实时预览 Max;松手只发一次 work_select_model', (tester) async {
+      var selectFrames = 0;
+      void ack(Map<String, dynamic> frame) {
+        switch (frame['type']) {
+          case 'model_catalog_req':
+            work.feedFrameForTest({
+              'type': 'work_ack',
+              'reqId': frame['reqId'],
+              'ok': true,
+              'data': effortCatalog(),
+            });
+            return;
+          case 'work_select_model':
+            selectFrames++;
+            work.feedFrameForTest({
+              'type': 'work_ack',
+              'reqId': frame['reqId'],
+              'ok': true,
+              'data': {
+                'selected': {
+                  'provider': 'p',
+                  'model': 'm',
+                  'reasoningEffort': frame['reasoningEffort'],
+                },
+              },
+            });
+            return;
+        }
+        autoAck(frame);
+      }
+
+      await pumpChat(tester, ack: ack);
+      await tester.tap(find.byIcon(Icons.tune));
+      await tester.pumpAndSettle();
+      expect(find.text('High'), findsOneWidget, reason: '当前档位 High(第 3 槽)');
+
+      final rect = tester.getRect(find.byType(ThinkingDepthBar));
+      // 6 槽:从 High 槽中心拖到最右槽中心、先不松手 → chip 应立即变成
+      // Max(本地预览),不依赖 host ack;拖动中 host 请求必须为 0。
+      final g = await tester.startGesture(
+        Offset(rect.left + rect.width * 3.5 / 6, rect.center.dy),
+      );
+      await tester.pump();
+      await g.moveTo(
+        Offset(rect.left + rect.width * 5.5 / 6, rect.center.dy),
+      );
+      await tester.pump();
+      expect(find.text('Max'), findsOneWidget, reason: '拖动中 chip 已实时预览 Max');
+      expect(find.text('High'), findsNothing, reason: 'chip 不再停在旧档位');
+      expect(selectFrames, 0, reason: '拖动中零 host 请求');
+
+      await g.up();
+      await tester.pumpAndSettle();
+      expect(find.text('Max'), findsOneWidget, reason: '松手确认后仍是 Max');
+      expect(selectFrames, 1, reason: '一次拖动只提交一次');
     });
   });
 }

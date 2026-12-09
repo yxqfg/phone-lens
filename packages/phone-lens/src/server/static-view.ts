@@ -186,6 +186,12 @@ function connect() {
         log('设备已配对' + (m.name ? ': ' + m.name : '') + ',二维码已更换', 'ok');
         void refreshQr();
         break;
+      case 'network_changed':
+        // 需求3: the host's LAN address changed — a read-only re-fetch, NOT a
+        // pairing-code rotation (the code stays valid; only its host moves)
+        log('网络地址已变化,正在更新二维码…');
+        void refreshQr();
+        break;
       case 'capture_pending':
         pendingShot = m.captureId;
         log('快门已触发' + (m.note ? '(' + m.note + ')' : '') + '…');

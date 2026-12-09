@@ -85,10 +85,15 @@ class WorkItem {
   /// assistant rows only: token usage summary, when the event carried one.
   String? usage;
 
-  /// assistant rows only: the dsh step this message belongs to (`data.step`).
-  /// Null on old hosts / shapes without the field. Kept for diagnostics;
-  /// the answer rule keys off [hasToolCall], not the step number.
-  final int? step;
+  /// assistant/reasoning/tool rows: the dsh step this row belongs to
+  /// (`data.step`). Null on old hosts / shapes without the field. NOT final:
+  /// a `tool/result` lands after its call and backfills the call row's step,
+  /// and a durable row carrying a step backfills same-owner live rows that
+  /// had none ([WorkStore._rebuildBlocks]). Live rows also take the stream's
+  /// current step so process/secondary blocks line up before the journal
+  /// catches up. Kept for diagnostics; the answer rule keys off
+  /// [hasToolCall], not the step number.
+  int? step;
 
   /// assistant rows only: whether the message's `content` carries a tool-call
   /// block. Text in such a step is process narration ("let me search…"), not
@@ -160,6 +165,164 @@ class WorkFileEdit {
   final String display;
   int added = -1;
   int deleted = -1;
+}
+
+/// 需求 A4:回合内的一层内容段。一个回合组按 step 交替排列「次级思考链与
+/// 工具链」过程块和「次级输出」文字段;主输出不进段(仍在组外气泡)。
+/// 由 [WorkStore._rebuildBlocks] 在每次 _refold 尾部全量重建,UI 只读。
+///
+/// 两个具体形态,语义不同,**不可互相替代**(需求 A4 问题 2 修正):
+/// · [WorkProcessBlock] —— 思考链 + 工具调用,**可折叠**:有自己的展开态
+///   ([WorkStore.isBlockExpanded]),默认收起,主折叠收起时复位;
+/// · [WorkSecondaryOutput] —— 次级输出,**不可折叠**:没有展开态,只受最大
+///   的主折叠控制(主折叠收起即整体隐藏),自身默认带内嵌滑动窗口查看。
+/// 相邻的多个过程块(中间没有次级输出隔断)合并成一个过程块,详见
+/// [WorkProcessBlock.parts]。
+sealed class WorkSegment {
+  const WorkSegment({required this.id, this.step});
+
+  /// 组内唯一:`p<step>`(过程块)/ `s<step>`(次级输出段),无 step 时用
+  /// `pn` / `sn`。
+  final String id;
+  final int? step;
+
+  /// 内容行(过程块 = reasoning + tool;次级输出段 = 该 step 的 notes)。
+  List<WorkItem> get rows;
+
+  /// [WorkStore.blockText] 的键;null = 无 live 文本,渲染 durable 行即可。
+  /// 合并过程块可能有多个 live 源,块级 getter 只返回首个非空 part 的键;
+  /// 渲染请遍历 [WorkProcessBlock.parts] 逐个监听。
+  String? get liveKey;
+
+  /// 过渡期兼容别名:过程块为 true,次级输出段为 false。
+  /// 新代码请用 `is WorkProcessBlock` 判定。
+  bool get process => this is WorkProcessBlock;
+
+  /// 过渡期兼容别名:仅次级输出段可能为 true。
+  bool get synthetic =>
+      this is WorkSecondaryOutput && (this as WorkSecondaryOutput).synthetic;
+}
+
+/// 合并过程块里的一个 step 片段:自己的 durable 行 + 自己的 live 键。
+///
+/// 相邻的多个过程块会被 [WorkStore._rebuildBlocks] 合并成一个
+/// [WorkProcessBlock],但合并块里每个 step 的思考链是**独立**的流式源
+/// (`<sid>:<owner>:r:<step>` 各自增长),所以 live 键必须按 part 保留,
+/// 不能塌缩成块级单键。
+class WorkProcessBlockPart {
+  const WorkProcessBlockPart({
+    required this.step,
+    required this.rows,
+    this.liveKey,
+  });
+
+  /// 该片段所属的 dsh step;null = 老 host 数据没有 step。
+  final int? step;
+
+  /// reasoningRows + toolRows 按 step 归并(同 step 内 durable 按 seq;
+  /// seq<0 保持插入序且 reasoning 先于 tool)。
+  final List<WorkItem> rows;
+
+  /// `<sessionId>:<owner>:r:<step>` — [WorkStore.blockText] 的键;null =
+  /// 该 step 没有 live 文本(旧 host / 无 owner),渲染 durable 行。
+  final String? liveKey;
+}
+
+/// 过程块:思考链 + 工具调用流。**可折叠**——带展开态,默认收起。
+///
+/// 相邻的多个 step(中间没有次级输出隔断)合并成**一个**块:块 id 固定为
+/// 组内第一个 step(`p<首个 step>`),流式过程中追加 step 不改变 id,展开态
+/// 键因此稳定。块内按 [parts] 逐 step 渲染,每个 part 保留自己的 live 源。
+class WorkProcessBlock extends WorkSegment {
+  const WorkProcessBlock({
+    required super.id,
+    super.step,
+    required this.parts,
+  });
+
+  /// 合并进本块的各 step 片段,按 step 升序。
+  final List<WorkProcessBlockPart> parts;
+
+  /// 所有 part 的 rows 拼接(按 part 顺序)。保留给只关心「块里有什么」的
+  /// 调用点;渲染侧要同时流式多个 part 时必须遍历 [parts]。
+  @override
+  List<WorkItem> get rows => [for (final p in parts) ...p.rows];
+
+  /// 合并块可能有多个 live 源(多个 step 的思考链同时增长)。此 getter 只
+  /// 返回**第一个非空** part 的键,仅为兼容旧调用点;新代码遍历 [parts]
+  /// 各自取 [WorkProcessBlockPart.liveKey]。
+  @override
+  String? get liveKey {
+    for (final p in parts) {
+      if (p.liveKey != null) return p.liveKey;
+    }
+    return null;
+  }
+
+  bool get hasReasoning =>
+      parts.any((p) => p.rows.any((r) => r.kind == 'reasoning'));
+
+  /// 头行 step 范围:单 step 块 = (step, step);合并块 = (首个 part 的 step,
+  /// 末个 part 的 step)。任一端为 null(老 host 无 step)→ null,沿用无
+  /// step 的兜底文案。
+  (int, int)? get stepSpan {
+    if (parts.isEmpty) {
+      final s = step;
+      return s == null ? null : (s, s);
+    }
+    final first = parts.first.step;
+    final last = parts.last.step;
+    if (first == null || last == null) return null;
+    return (first, last);
+  }
+}
+
+/// 次级输出段:该 step 的次级输出正文。**不可折叠**——没有展开态,列在主
+/// 折叠里面,只被主折叠收起隐藏;自身内容完整、顺序正确、流式增量可用,渲染
+/// 侧放进内嵌滑动窗口(高度由 UI 决定)。
+class WorkSecondaryOutput extends WorkSegment {
+  const WorkSecondaryOutput({
+    required super.id,
+    super.step,
+    required this.rows,
+    this.liveKey,
+    this.synthetic = false,
+  });
+
+  @override
+  final List<WorkItem> rows;
+
+  /// `<sessionId>:<owner>:t:<step>` — [WorkStore.blockText] 的键;null = 无
+  /// live 文本(旧 host / 无 owner),渲染 durable 行。
+  @override
+  final String? liveKey;
+
+  /// true = 该 step 只有 live 过程(tool/call 回声)与 live 正文,durable
+  /// 正文还没到——rows 为空,文字只从 [liveKey] 的 notifier 取。
+  @override
+  final bool synthetic;
+}
+
+/// 过渡期兼容别名:上一轮的「可折叠块」单一类型。**不要再用同一个可折叠块
+/// 类型硬套两种语义**——次级输出已拆成 [WorkSecondaryOutput](不可折叠),
+/// 过程块是 [WorkProcessBlock](可折叠)。此别名仅为让尚未迁移的 UI 代码继续
+/// 编译。
+@Deprecated('改用 WorkProcessBlock / WorkSecondaryOutput')
+class WorkBlock {
+  const WorkBlock._(this._segment);
+
+  factory WorkBlock.fromSegment(WorkSegment s) => WorkBlock._(s);
+
+  final WorkSegment _segment;
+
+  String get id => _segment.id;
+  int? get step => _segment.step;
+
+  /// true = 过程块(思考链 + 工具调用,可折叠);false = 次级输出段(不可折叠)。
+  bool get process => _segment.process;
+  List<WorkItem> get rows => _segment.rows;
+  String? get liveKey => _segment.liveKey;
+  bool get synthetic => _segment.synthetic;
 }
 
 /// One agent turn's process content, folded behind a summary line
@@ -242,6 +405,30 @@ class WorkTurnGroup {
 
   /// Category counts for the collapsed summary line (中文标签 → count).
   final Map<String, int> categoryCounts = {};
+
+  /// 需求 A4:回合内的分层内容段(按 step 交替「过程块 → 次级输出段」),最旧→
+  /// 最新。由 [WorkStore._rebuildBlocks] 在每次 _refold 尾部重建。非 final:
+  /// 待处理组跨 refold 复用,段列表每次整体替换。
+  /// 顺序口径:过程块Ⅰ → 次级输出Ⅰ → 过程块Ⅱ → 次级输出Ⅱ … → 主输出(组外)。
+  List<WorkSegment> segments = const [];
+
+  /// 过渡期兼容别名(UI 侧迁移完成前的桥):旧代码按 `group.blocks` 读分层
+  /// 内容,现在同一份数据在 [segments]。新代码一律用 [segments] +
+  /// `is WorkProcessBlock` / `is WorkSecondaryOutput` 判定形态——**次级输出
+  /// 段不可折叠**,不要再对它调 [WorkStore.isBlockExpanded] /
+  /// [WorkStore.setBlockExpanded](那两个方法对 `s*` id 一律 no-op)。
+  @Deprecated('改用 segments + WorkProcessBlock/WorkSecondaryOutput 形态判定')
+  List<WorkSegment> get blocks => segments;
+
+  /// 过渡期兼容别名:[segments] 里可折叠的过程块(思考链 + 工具调用)。
+  @Deprecated('改用 segments.whereType<WorkProcessBlock>()')
+  List<WorkProcessBlock> get processBlocks =>
+      segments.whereType<WorkProcessBlock>().toList(growable: false);
+
+  /// 过渡期兼容别名:[segments] 里不可折叠的次级输出段。
+  @Deprecated('改用 segments.whereType<WorkSecondaryOutput>()')
+  List<WorkSecondaryOutput> get secondaryOutputs =>
+      segments.whereType<WorkSecondaryOutput>().toList(growable: false);
 }
 
 /// Image attached to a user message row.
@@ -354,6 +541,88 @@ class WorkSendFile {
   final String name;
 }
 
+/// One pending message of the host-side send queue (`queue_state.items[]`),
+/// or a local optimistic twin of one (`localPending` = the ack/queue_state has
+/// not confirmed it yet).
+///
+/// [placement] is `'queued'` (runs after the current turn) or `'steering'`
+/// (injected into the running turn). Steering items are never counted in the
+/// collapsed dock — the queue sheet lists them in a separate footer line.
+class WorkQueueItem {
+  const WorkQueueItem({
+    required this.id,
+    this.placement = 'queued',
+    this.text = '',
+    this.preview = '',
+    this.images = const [],
+    this.files = const [],
+    this.requestId,
+    this.localPending = false,
+    this.editable = true,
+  });
+
+  final String id;
+  final String placement;
+  final String text;
+  final String preview;
+  final List<WorkImage> images;
+  final List<WorkFileAttachment> files;
+
+  /// Idempotent send id of the message that produced this item (host echoes
+  /// it so the local optimistic row can be retired exactly once).
+  final String? requestId;
+
+  /// True while only this phone knows the item (no queue_state yet): the row
+  /// says 「发送中」 and its edit/remove/send-now actions stay disabled.
+  final bool localPending;
+
+  /// Host-declared editability (false = already being handed to the model).
+  final bool editable;
+
+  bool get isQueued => placement == 'queued';
+  bool get isSteering => placement == 'steering';
+}
+
+/// Snapshot of the host-side pending queue for the subscribed session.
+class WorkQueueState {
+  const WorkQueueState({
+    this.items = const [],
+    this.paused = false,
+    this.running = false,
+    this.revision = 0,
+  });
+
+  final List<WorkQueueItem> items;
+
+  /// The queue was paused by a user interrupt; it resumes on an explicit
+  /// 「继续」 or when the next ordinary message is sent.
+  final bool paused;
+
+  /// Host's view of whether the agent is running (informational).
+  final bool running;
+
+  /// Host-side monotonic revision; stale frames are dropped.
+  final int revision;
+
+  int get queuedCount => items.where((i) => i.isQueued).length;
+  int get steeringCount => items.where((i) => i.isSteering).length;
+  bool get isEmpty => items.isEmpty;
+
+  WorkQueueState copyWith({
+    List<WorkQueueItem>? items,
+    bool? paused,
+    bool? running,
+    int? revision,
+  }) {
+    return WorkQueueState(
+      items: items ?? this.items,
+      paused: paused ?? this.paused,
+      running: running ?? this.running,
+      revision: revision ?? this.revision,
+    );
+  }
+}
+
 /// Slash-menu entry. Commands execute on the host; skills are plain prompt
 /// text (`/name` injected by dsh-tool-skill on the next turn) — the desktop's
 /// "/" menu merges both registries, which is why it lists so many more rows.
@@ -444,6 +713,70 @@ class WorkSessionRow {
   /// 1.2.3 Agent preset hint from session_list (usually absent — the
   /// authoritative read is the create ack / subscribe push / preset_req).
   String? preset;
+}
+
+/// 1.2.5: one dialogue-content hit from the host's `session_search`
+/// (delegated to dsh's sessionController.search — read-only, never activates
+/// the matching cold session). The host joins title/cwd from its own list so
+/// rows can render for sessions this phone never opened.
+class WorkContentHit {
+  const WorkContentHit({
+    required this.sessionId,
+    this.title,
+    this.cwd,
+    this.snippet = '',
+  });
+  final String sessionId;
+  final String? title;
+  final String? cwd;
+
+  /// Best-match excerpt around the query (host truncates to 240 code points).
+  final String snippet;
+}
+
+/// Content-search UI state for the ONE active query. `query` echoes what the
+/// results belong to: a late frame whose query no longer matches the search
+/// box is dropped (the request id check already covers this, the field is the
+/// belt-and-braces copy the UI renders against).
+class WorkContentSearchState {
+  const WorkContentSearchState({
+    this.query = '',
+    this.items = const [],
+    this.searching = false,
+    this.hasMore = false,
+    this.unavailable = false,
+    this.error,
+  });
+  final String query;
+  final List<WorkContentHit> items;
+  final bool searching;
+  final bool hasMore;
+
+  /// The deployment does not mount dsh's sessionQuery provider (or the host
+  /// is older): content search is not available, local filtering still works.
+  final bool unavailable;
+  final String? error;
+
+  bool get active => query.isNotEmpty;
+}
+
+/// 需求 A6:一次「会话完成」事件(契约 #3)。连续两次 session_list 之间同一/// sessionId 的 running 由 true→false 时由 [WorkStore.sessionDoneEvents] 发出
+/// 一次;通知层只拿身份与标题,绝不读取会话内容。
+class WorkSessionDoneEvent {
+  WorkSessionDoneEvent({
+    required this.sessionId,
+    this.sessionTitle,
+    required this.workspaceTitle,
+    this.cwd,
+    required this.at,
+  });
+  final String sessionId;
+  final String? sessionTitle;
+
+  /// registry title → cwd basename → 「未分组」。
+  final String workspaceTitle;
+  final String? cwd;
+  final DateTime at;
 }
 
 /// One workspace row riding `session_list.workspaces` (contract A1): the
@@ -554,12 +887,19 @@ class _ClientSendMeta {
     this.groupId,
     this.ordinal,
     this.slashKind,
+    this.placement = 'transcript',
   });
   final String sessionKey;
   final int seq;
   final String? groupId;
   final int? ordinal;
   final String? slashKind;
+
+  /// `'transcript'` (shows in the timeline immediately), `'queued'` (host
+  /// sends after the current turn — the optimistic row is hidden until the
+  /// durable echo claims it) or `'steering'` (injected into the running turn;
+  /// the optimistic row keeps showing).
+  final String placement;
 }
 
 /// One row of the host's `approval_state.pending[]` (需求4:富化后含
@@ -953,6 +1293,125 @@ class WorkSessionStats {
       turns == null;
 }
 
+/// 需求5:子代理(subagent / subagent_fork 工具调用)的展示态。
+///
+/// 数据有两条路:host(`subagents_req` ack / `subagents` 广播)给的
+/// 权威行,**`running` 字段才是权威运行态**——continuable 模式下 tool/result
+/// 立刻返回 `started subagent <id>`,绝不能据此判断已完成;旧 host 不支持时
+/// 静默降级到 [WorkStore.extractSubagents] 的本地工具行推断。
+enum WorkSubagentState {
+  /// 正在运行(host `running: true`,或本地推断的进行中)。
+  running,
+
+  /// 已提交后台续跑(continuable 模式)——结果只说明"已启动",不代表完成。
+  started,
+
+  /// 正常完成。
+  done,
+
+  /// 工具调用失败。
+  failed,
+
+  /// 调用行没等到结果就随回合结束(中断 / 旧 host 丢结果)。
+  ended,
+}
+
+/// 需求5:会话设置「子代理」卡与二级弹层的一行数据。
+class WorkSubagent {
+  const WorkSubagent({
+    required this.id,
+    required this.label,
+    this.mode,
+    this.state = WorkSubagentState.started,
+    this.toolName,
+    this.seq,
+    this.startedAt,
+    this.hasChildren = false,
+  });
+
+  final String id;
+
+  /// 展示标题:host 的 label,或本地从 arguments 里取的 description/name/
+  /// prompt 首行;永远非空(空回退「子代理 `<id 前 8 位>`」)。
+  final String label;
+
+  /// 'one-shot' | 'continuable';null = host 未声明 / 本地推断不出来。
+  final String? mode;
+
+  final WorkSubagentState state;
+  final String? toolName;
+
+  /// durable seq(本地推断行的排序依据);host 行可为 null。
+  final int? seq;
+  final int? startedAt;
+  final bool hasChildren;
+
+  bool get running => state == WorkSubagentState.running;
+
+  /// host 行(WorkSubagentRow)→ 展示态;缺 id 的非法行返回 null。
+  /// 旧 host 只带 `running` 布尔:true→running,false→done(没有失败/结束信息)。
+  static WorkSubagent? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['id']?.toString().trim() ?? '';
+    if (id.isEmpty) return null;
+    final mode = switch (raw['mode']?.toString()) {
+      'one-shot' => 'one-shot',
+      'continuable' => 'continuable',
+      _ => null,
+    };
+    return WorkSubagent(
+      id: id,
+      label: cleanLabel(raw['label']?.toString(), id),
+      mode: mode,
+      state: raw['running'] == true
+          ? WorkSubagentState.running
+          : WorkSubagentState.done,
+      toolName: raw['toolName']?.toString(),
+      seq: raw['seq'] is num ? (raw['seq'] as num).toInt() : null,
+      startedAt: raw['startedAt'] is num
+          ? (raw['startedAt'] as num).toInt()
+          : null,
+      hasChildren: raw['hasChildren'] == true,
+    );
+  }
+
+  /// 标题清洗:换行/连续空白折成一个空格,trim 后截 60 个字符;空标签回退
+  /// 「子代理 `<id 前 8 位>`」。
+  static String cleanLabel(String? raw, String id) {
+    final t = (raw ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (t.isEmpty) {
+      final short = id.length > 8 ? id.substring(0, 8) : id;
+      return '子代理 $short';
+    }
+    return t.length > 60 ? t.substring(0, 60) : t;
+  }
+
+  /// 展示排序:运行中最前(seq 升序)→ 失败/已结束 → 已提交后台(started)
+  /// → 已完成(seq 降序,最新在前)。
+  static int compareForDisplay(WorkSubagent a, WorkSubagent b) {
+    int rank(WorkSubagentState s) => switch (s) {
+      WorkSubagentState.running => 0,
+      WorkSubagentState.failed => 1,
+      WorkSubagentState.ended => 2,
+      WorkSubagentState.started => 3,
+      WorkSubagentState.done => 4,
+    };
+    final r = rank(a.state).compareTo(rank(b.state));
+    if (r != 0) return r;
+    final as = a.seq ?? -1;
+    final bs = b.seq ?? -1;
+    return a.state == WorkSubagentState.done
+        ? bs.compareTo(as)
+        : as.compareTo(bs);
+  }
+
+  /// 就地按 [compareForDisplay] 排序(host 行与本地推断行共用同一口径)。
+  static List<WorkSubagent> sorted(List<WorkSubagent> rows) {
+    final out = List<WorkSubagent>.of(rows)..sort(compareForDisplay);
+    return out;
+  }
+}
+
 /// 需求6:快照加载阶段(加载文案分级)。旧 host 无 session_snapshot_begin/
 /// kind 字段 → 永远停在 idle/downloadingFull 两态,文案退化为现行样式。
 enum WorkSnapshotPhase {
@@ -1017,6 +1476,10 @@ class WorkStore {
   LensStore? _store;
   Timer? _kickDebounce;
 
+  /// 需求 A6:是否处于已绑定(attach)状态。detach 后不再发会话完成事件——
+  /// 迟到的 session_list 帧不该在断开后触发通知。
+  bool _detached = true;
+
   final ValueNotifier<List<WorkSessionRow>> sessions = ValueNotifier([]);
 
   /// Desktop workspace-registry rows riding `session_list.workspaces`
@@ -1029,6 +1492,13 @@ class WorkStore {
   final ValueNotifier<bool> loadingSessions = ValueNotifier(false);
   final ValueNotifier<String?> sessionListError = ValueNotifier(null);
   Timer? _sessionListTimer;
+
+  /// 需求 A6:会话完成事件流(契约 #3)——背景通知层订阅它;store 只负责
+  /// running true→false 的边沿与标题回退。broadcast controller 跨 detach
+  /// 复用(订阅方在 App 生命周期内只注册一次)。
+  final StreamController<WorkSessionDoneEvent> _sessionDone =
+      StreamController<WorkSessionDoneEvent>.broadcast();
+  Stream<WorkSessionDoneEvent> get sessionDoneEvents => _sessionDone.stream;
 
   final ValueNotifier<String?> subscribedId = ValueNotifier(null);
   final ValueNotifier<bool> loadingSnapshot = ValueNotifier(false);
@@ -1087,6 +1557,13 @@ class WorkStore {
   /// 分区渲染：默认收起为固定占位行），不再推动正文流高度。
   final ValueNotifier<String> streamingReasoning = ValueNotifier('');
 
+  /// 过程尾部预览:除主输出正文外的所有 live 过程输出(思考 delta、
+  /// 工具调用摘要行、tool/call 之后的次级输出文本)的尾部窗口。底部两行
+  /// 小框直接监听;正文开始流式时清空关框。
+  final ValueNotifier<String> processTail = ValueNotifier('');
+  static const int _processTailMaxChars = 1200;
+  bool _processTailTextStarted = false;
+
   /// 需求3:live 思维链段归档,`<sessionId>:t<turn>` → 文本。turn 边界
   /// (stream start / stream end→tail refresh 双清)把 [streamingReasoning]
   /// 的当前值转入此 map,供 _refold 在 durable journal 缺该回合 reasoning 时
@@ -1100,6 +1577,33 @@ class WorkStore {
   /// later start cannot overwrite it. `live-reasoning-step:*` rows carry the
   /// same stable identity so durable step merges can replace them in place.
   final Map<String, Map<String, WorkItem>> _liveReasoningSegments = {};
+
+  /// 需求 A4:块级 live 文本 notifier——`<sid>:<owner>:r:<step>`(思考链) /
+  /// `<sid>:<owner>:t:<step>`(次级输出)。首个 delta 才 putIfAbsent;块在
+  /// [_rebuildBlocks] 里按同一键挂 liveKey。会话/回合边界 remove+dispose
+  /// (detach、subscribe、丢弃待处理组、durable turn/end)。
+  final Map<String, ValueNotifier<String>> _liveBlockText = {};
+
+  /// 需求 A4:已出现 tool/call live 回声的 step(`<sid>:<owner>:<step>`)。
+  /// 块层据此为「有过程、无 durable 正文」的 step 生成 synthetic 次级输出块。
+  final Set<String> _processStepKeys = {};
+
+  /// 需求 A4:已由 durable 正文定稿的 step 键(同上格式)。命中后同 step 的
+  /// live 正文 delta 一律丢弃,durable 文本单调提升 notifier 且不缩短。
+  final Set<String> _durableBlockSteps = {};
+
+  /// 块级流式文本(契约 #2):liveKey → 当前 live 文本;null/未知 = 无 live
+  /// 文本,渲染 durable 行即可。
+  ValueListenable<String>? blockText(String? key) =>
+      key == null ? null : _liveBlockText[key];
+
+  /// 按谓词移除块 notifier 并 dispose(会话/回合边界的统一清理口)。
+  void _disposeBlockTextWhere(bool Function(String) test) {
+    final keys = _liveBlockText.keys.where(test).toList(growable: false);
+    for (final k in keys) {
+      _liveBlockText.remove(k)?.dispose();
+    }
+  }
 
   /// Local prompt → process-group handoff. One group is shared by the send
   /// placeholder, stream starts and durable turn/start; the turn remains
@@ -1128,31 +1632,165 @@ class WorkStore {
     return unattached.isEmpty ? null : unattached.last;
   }
 
+  /// 需求 A4:过程块的 live owner——组的本地发送优先;没有本地发送(宿主持久
+  /// 化 turn 直接进视野,如电脑端发起)时用 `turn:<turn>` 兜底,这样 durable
+  /// 回合的块也能挂上 live 段与块 notifier(契约 #1/#2)。
+  String? _liveSegmentOwner(WorkTurnGroup g) =>
+      _processOwnerForGroup(g) ?? (g.turn != null ? 'turn:${g.turn}' : null);
+
+  /// tool/call live 回声的 owner:优先当前组;组不在本折(无 durable turn/start)
+  /// 时按 [_liveReasoningOwner] 找待处理组(本地发送),最后退当前 stream 的
+  /// turn——与 [_flushStreamBuffer] 的 owner 口径一致。
+  String? _liveOwnerForTool(WorkTurnGroup? g) {
+    final owner = g == null ? null : _liveSegmentOwner(g);
+    if (owner != null) return owner;
+    return _liveReasoningOwner(subscribedId.value ?? '') ??
+        (_streamTurn != null ? 'turn:$_streamTurn' : null);
+  }
+
   /// Stable step identity for hosts whose start frame omits `step`: count
   /// starts per local send instead of reusing one segment for every step.
+  /// Returns the BARE number (real `data.step` payloads are numbers, and the
+  /// block layer parses them with int.tryParse) and keys the counter by
+  /// `<sid>:<requestId | turn:<turn>>` — the same owner live segments use, so
+  /// a stream without a pending group still counts instead of restarting.
   String _nextReasoningStep(String? requestId) {
     final sid = subscribedId.value ?? '';
-    final key = '$sid:${requestId ?? ''}';
+    final key = _reasoningStepKey(sid, requestId);
     final next = (_activeReasoningStep[key] ?? 0) + 1;
     _activeReasoningStep[key] = next;
-    return 's$next';
+    return '$next';
   }
+
+  /// 计数器键:本地发送优先,否则当前 stream 的 turn(无待处理组的流也有稳定
+  /// owner,与 [_liveSegmentOwner] 的 `turn:<turn>` 口径一致)。
+  String _reasoningStepKey(String sid, String? requestId) =>
+      '$sid:${requestId ?? 'turn:$_streamTurn'}';
 
   final Map<String, int> _activeReasoningStep = {};
 
-  void _clearProcessStateForSession(String keepSessionId) {
-    _pendingProcessGroups.removeWhere(
-      (_, g) => g.localRequestId != null &&
-          _clientSends[g.localRequestId]?.sessionKey != keepSessionId,
-    );
+  /// 需求 A4 问题 7:live 回合/段/块状态的**会话保留集**(最近订阅在前,上限
+  /// [_maxRetainedLiveSessions])。切会话不再销毁上一会话的 live 态——用户
+  /// 退出当前会话 / 切到别的会话再看回来是最高频手势,进行中的回合必须完整
+  /// 恢复(否则只剩「执行中…」空壳:过程块全丢、折叠按钮消失、正在流的内容
+  /// 打不开)。
+  ///
+  /// 安全性:所有键都带 `<sessionId>:` 前缀,读取只针对**当前订阅会话**
+  /// ([_rebuildBlocks] / [_flushStreamBuffer] 都用 `subscribedId.value`
+  /// 拼键),保留别的会话的条目不可能串味——与 `_turnExpand` 的 S2-03
+  /// 命名空间规则同款。上限避免无限增长;超出者按最久未访问淘汰。
+  static const int _maxRetainedLiveSessions = 6;
+  final List<String> _liveSessionOrder = [];
+
+  /// 记录一次订阅:该会话置为最近访问,超出上限的最久会话出列。
+  void _retainLiveSession(String sessionId) {
+    if (sessionId.isEmpty) return;
+    _liveSessionOrder
+      ..remove(sessionId)
+      ..insert(0, sessionId);
+    while (_liveSessionOrder.length > _maxRetainedLiveSessions) {
+      _liveSessionOrder.removeLast();
+    }
+  }
+
+  /// 该会话的 live 态是否仍需保留(在保留集内)。
+  bool _retainsLiveSession(String? sessionId) =>
+      sessionId != null && _liveSessionOrder.contains(sessionId);
+
+  /// `<sessionId>:<rest>` 键的会话段(sessionId 从不含 ':')。
+  static String _sidOfNamespacedKey(String key) {
+    final i = key.indexOf(':');
+    return i <= 0 ? '' : key.substring(0, i);
+  }
+
+  /// 淘汰保留集之外的 live 态(切会话 / 重订阅时调用)。保留集内的会话
+  /// 条目一律不动——重进时 owner 与 step 口径必须与退出前完全一致,否则
+  /// 块键对不上,内容进不了正确的段。
+  void _clearLiveStateOutsideRetained() {
+    _pendingProcessGroups.removeWhere((_, g) {
+      final sid = g.localRequestId == null
+          ? null
+          : _clientSends[g.localRequestId]?.sessionKey;
+      return !_retainsLiveSession(sid);
+    });
     _processRequestByTurn.removeWhere(
-      (k, _) => !k.startsWith('$keepSessionId:'),
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
     );
     _liveReasoningSegments.removeWhere(
-      (k, _) => !k.startsWith('$keepSessionId:'),
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
     );
     _activeReasoningStep.removeWhere(
-      (k, _) => !k.startsWith('$keepSessionId:'),
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _liveReasoningByTurn.removeWhere(
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _liveTurn.removeWhere((k, _) => !_retainsLiveSession(k));
+    // 需求 A4:块级状态同会话命名空间——保留集外的 step 键/durable 标记/
+    // 块 notifier 全部丢弃(notifier 一并 dispose),保留集内照旧存活。
+    _processStepKeys.removeWhere((k) => !_retainsLiveSession(_sidOfNamespacedKey(k)));
+    _durableBlockSteps.removeWhere(
+      (k) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _disposeBlockTextWhere((k) => !_retainsLiveSession(_sidOfNamespacedKey(k)));
+    // 块/主折叠展开态同理:用户点开的折叠不该因为切走再回来而复位。
+    _turnExpand.removeWhere(
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _planExposed.removeWhere(
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _blockExpand.removeWhere(
+      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    // 本地发送簿记按会话过滤:保留集内的存活(重进后 durable 行仍需
+    // group/skill/order 身份,且 `_pendingProcessGroups` 的会话归属靠它)。
+    _clientSends.removeWhere((rid, meta) => !_retainsLiveSession(meta.sessionKey));
+    _clientCommandFolded.removeWhere((rid) => !_clientSends.containsKey(rid));
+  }
+
+  /// 需求 A4 问题 7:subscribe 里的会话隔离口——**本会话**的 live 段/块
+  /// notifier/step 标记一律保留(重进时 owner 与 step 口径必须与退出前完全
+  /// 一致,否则块键对不上、正在流的内容进不了正确的段);其它会话的条目
+  /// 按保留集([_liveSessionOrder])淘汰,不在保留集内的直接丢弃。
+  void _clearProcessStateForSession(String keepSessionId) {
+    _pendingProcessGroups.removeWhere((_, g) {
+      final sid = g.localRequestId == null
+          ? null
+          : _clientSends[g.localRequestId]?.sessionKey;
+      return sid != keepSessionId && !_retainsLiveSession(sid);
+    });
+    _processRequestByTurn.removeWhere(
+      (k, _) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _liveReasoningSegments.removeWhere(
+      (k, _) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _activeReasoningStep.removeWhere(
+      (k, _) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    // 需求 A4:块级状态同会话命名空间——保留集外的 step 键/durable 标记/
+    // 块 notifier 全部丢弃(notifier 一并 dispose),本会话与保留集内照旧存活。
+    _processStepKeys.removeWhere(
+      (k) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _durableBlockSteps.removeWhere(
+      (k) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
+    );
+    _disposeBlockTextWhere(
+      (k) =>
+          !k.startsWith('$keepSessionId:') &&
+          !_retainsLiveSession(_sidOfNamespacedKey(k)),
     );
   }
 
@@ -1194,6 +1832,13 @@ class WorkStore {
   /// host 静默丢弃 `session_stats_req`(入口卡显示「—」)。detach/subscribe
   /// 清空——同一个 notifier 绝不跨会话残留(同 permissionState 的命名空间规则)。
   final ValueNotifier<WorkSessionStats?> sessionStats = ValueNotifier(null);
+
+  /// 需求5:本会话的子代理(host `subagents` 广播 / `subagents_req` ack)。
+  /// null = 尚未获取或旧 host 不支持——UI 静默降级到
+  /// [WorkStore.extractSubagents] 的本地工具行推断;[] = host 明确回了空列表,
+  /// 此时不再用本地推断(host 是权威)。detach/subscribe 清空,与其它会话
+  /// 命名空间的 notifier 同规则。
+  final ValueNotifier<List<WorkSubagent>?> subagents = ValueNotifier(null);
 
   /// 1.2.3: the subscribed session's Agent preset id (standard/ptc/minimal/
   /// cordis or a custom id). null = old host / not read yet — the settings
@@ -1292,6 +1937,12 @@ class WorkStore {
   String _turnExpandKey(String groupKey) =>
       '${subscribedId.value ?? ''}:$groupKey';
 
+  /// 需求 A4:块级展开态,键 `<sessionId>:<groupKey>#<blockId>`(占位组交接
+  /// 时另有 `<sessionId>:t<turn>#<blockId>` 前缀供清态)。默认收起;主折叠
+  /// 收起时由 [setTurnExpanded] 按两个前缀清空(契约 #2)。
+  /// **只存过程块**(`p<step>`)——次级输出段不可折叠,没有展开态。
+  final Map<String, bool> _blockExpand = {};
+
   /// A local placeholder and its durable turn use different keys. Carry BOTH
   /// directions so a user tap is never lost at handoff (including a stale
   /// placeholder that arrives after the durable group).
@@ -1359,6 +2010,58 @@ class WorkStore {
   bool get hostSupportsCommandInputModes =>
       hostCapabilities.value['commandInputModes'] == true;
 
+  /// 1.2.5: the host serves `session_search` (dialogue-content search across
+  /// sessions). Legacy hosts omit the flag — the phone then keeps its local
+  /// title/cwd filter and never sends the request (no timeout, no error).
+  bool get hostSupportsSessionSearch =>
+      hostCapabilities.value['sessionSearch'] == true;
+
+  /// Pending-queue protocol (host-side send queue): `work_hello.capabilities`
+  /// carries `queue` / `queueResume` / `queueEditAttachments`. Legacy hosts
+  /// omit them → `send()` always uses `'transcript'` placement and the queue
+  /// UI stays hidden.
+  bool get hostSupportsQueue => hostCapabilities.value['queue'] == true;
+  bool get hostSupportsQueueResume =>
+      hostCapabilities.value['queueResume'] == true;
+  bool get hostSupportsQueueEditAttachments =>
+      hostCapabilities.value['queueEditAttachments'] == true;
+
+  /// Host-pushed pending queue of the subscribed session, merged with the
+  /// local optimistic queued sends not yet confirmed by the host.
+  final ValueNotifier<WorkQueueState> workQueue = ValueNotifier(
+    const WorkQueueState(),
+  );
+  WorkQueueState _hostQueue = const WorkQueueState();
+  int _queueRevision = 0;
+
+  /// requestIds the host has confirmed at least once (their local
+  /// `_pendingRows` twin was retired) — used to release the pinned image
+  /// bytes once the claimed item leaves the queue.
+  final Set<String> _queueConfirmedRids = {};
+
+  /// True while any turn group is still open (`endReason == null`). Derived
+  /// at the end of every [_refold]. `agentRunning` alone blinks false between
+  /// tool steps (every stream attempt end clears it), which made the composer
+  /// flip back to the send arrow mid-turn — [modelBusy] is the stable signal.
+  final ValueNotifier<bool> turnOpen = ValueNotifier(false);
+
+  /// True while a `work_cancel` request is in flight (stop button disabled).
+  final ValueNotifier<bool> cancelPending = ValueNotifier(false);
+
+  /// Stable "the model is busy" signal for the composer: a host-reported run
+  /// OR a still-open turn group (thinking/tool gap between stream attempts).
+  bool get modelBusy => agentRunning.value || turnOpen.value;
+
+  /// 1.2.5: content-search state for the session-list search box. One active
+  /// query at a time; `searching` drives the small spinner, `items` the
+  /// 内容匹配 section, `unavailable` the silent-degrade case.
+  final ValueNotifier<WorkContentSearchState> contentSearch =
+      ValueNotifier(const WorkContentSearchState());
+  Timer? _contentSearchDebounce;
+  Timer? _contentSearchTimeout;
+  int _contentSearchGen = 0;
+  String? _contentSearchReqId;
+
   /// Non-null = the session being viewed was archived on the desktop while
   /// the phone sat in it: persistent banner in the chat view, sends are
   /// rejected by the host with the same reason.
@@ -1396,6 +2099,10 @@ class WorkStore {
   /// session_event/work_hello frames reach via [feedFrameForTest].
   @visibleForTesting
   void debugIngestEventForTest(Map<String, dynamic> ev) => _ingestEvent(ev);
+
+  /// Test-only: live 回声队列的当前长度(跨会话残留与 durable 剪枝的断言点)。
+  @visibleForTesting
+  int debugPendingEchoCountForTest() => _pendingEchoes.length;
 
   /// Test-only: 注入带 rootOverride 目录的 WorkCache(生产走 attach 的
   /// serverKey 懒初始化;测试环境没有 path_provider 平台通道)。
@@ -1465,6 +2172,7 @@ class WorkStore {
     }
     loadingSessions.value = sessions.value.isEmpty;
     sessionListError.value = null;
+    _detached = false;
     _socket = WorkSocket(
       host: s.host,
       port: s.port,
@@ -1486,14 +2194,42 @@ class WorkStore {
     if (pending != null && turn != null) {
       final turnKey = '$sid:t$turn';
       _processRequestByTurn.remove(turnKey);
-      _liveReasoningSegments.remove('$sid:$requestId');
-      _activeReasoningStep.remove('$sid:$requestId');
+      _clearLiveOwnerState(sid, requestId);
       if (reason != null) pending.endReason = reason;
       _turnExpand.remove('$sid:${pending.key}');
       return;
     }
-    _liveReasoningSegments.remove('$sid:$requestId');
-    _activeReasoningStep.remove('$sid:$requestId');
+    _clearLiveOwnerState(sid, requestId);
+  }
+
+  /// 丢弃一个 live owner 的全部段/块状态(键前缀 `<sid>:<owner>`)。
+  /// 段键是 `<sid>:<owner>`,块键是 `<sid>:<owner>:<kind>:<step>`,step 键是
+  /// `<sid>:<owner>:<step>` —— 三种都按同一前缀清,notifier 一并 dispose。
+  void _clearLiveOwnerState(String? sid, String owner) {
+    if (sid == null) return;
+    final prefix = '$sid:$owner';
+    _liveReasoningSegments.remove(prefix);
+    _activeReasoningStep.remove(prefix);
+    _processStepKeys.removeWhere((k) => k.startsWith('$prefix:'));
+    _durableBlockSteps.removeWhere((k) => k.startsWith('$prefix:'));
+    _disposeBlockTextWhere((k) => k.startsWith('$prefix:'));
+  }
+
+  /// Drops every queue/turn-busy runtime bit. Called on detach, leaveSession,
+  /// cross-session subscribe and a fresh work_hello; the same-session re-entry
+  /// path keeps the last snapshot and just refreshes it.
+  void _resetQueueRuntime() {
+    _hostQueue = const WorkQueueState();
+    _queueRevision = 0;
+    _queueConfirmedRids.clear();
+    if (workQueue.value.items.isNotEmpty ||
+        workQueue.value.paused ||
+        workQueue.value.running ||
+        workQueue.value.revision != 0) {
+      workQueue.value = const WorkQueueState();
+    }
+    turnOpen.value = false;
+    cancelPending.value = false;
   }
 
   void detach() {
@@ -1516,6 +2252,12 @@ class WorkStore {
     linkDown.value = false;
     hostRefused.value = false;
     hostCapabilities.value = {};
+    // 1.2.5: 内容搜索状态随链路一起退役(在飞/防抖中的请求全部作废)。
+    _contentSearchDebounce?.cancel();
+    _contentSearchTimeout?.cancel();
+    _contentSearchGen++;
+    _contentSearchReqId = null;
+    contentSearch.value = const WorkContentSearchState();
     loadingSessions.value = false;
     sessionListError.value = null;
     loadingSnapshot.value = false;
@@ -1531,6 +2273,8 @@ class WorkStore {
     items.value = [];
     streamingText.value = '';
     streamingReasoning.value = ''; // G1(B5-1·M1): 与 streamingText 同待遇双清
+    processTail.value = ''; // 过程尾部预览同待遇全清
+    _processTailTextStarted = false;
     agentRunning.value = false;
     approvals.value = [];
     pendingRequests.value = [];
@@ -1542,6 +2286,7 @@ class WorkStore {
     currentModel.value = null;
     permissionState.value = null; // 需求2:权限快照随 detach 全清
     sessionStats.value = null; // 1.2.1:统计同属会话命名空间
+    subagents.value = null; // 需求5:子代理同属会话命名空间
     sessionPreset.value = null; // 1.2.3:模式同属会话命名空间
     _presetHints.clear();
     _pendingTailSeq = null;
@@ -1585,6 +2330,25 @@ class WorkStore {
     _pendingProcessGroups.clear();
     _processRequestByTurn.clear();
     _activeReasoningStep.clear();
+    // 需求 A4:块级状态随 detach 全清(notifier 必须 dispose——测试的
+    // !timersPending / leak 检查也会抓未释放的 ChangeNotifier)。
+    _processStepKeys.clear();
+    _durableBlockSteps.clear();
+    _disposeBlockTextWhere((_) => true);
+    _streamTextToBlock = false;
+    _streamTurn = null;
+    _streamRequestId = null;
+    _streamStep = null;
+    _streamSessionId = null;
+    _blockExpand.clear();
+    // 需求 A4 问题 7:保留集随 detach 清空——detach resets EVERY in-memory
+    // state,下一次 attach 后切回任何会话都从 durable 重建。
+    _liveSessionOrder.clear();
+    // 队列/回合忙态随 detach 全清(turnOpen/cancelPending 是 UI 信号,必须
+    // 复位——否则测试泄漏 + 断链后按钮停在停止态)。
+    _resetQueueRuntime();
+    // 会话完成事件基线随 detach 清空:下一帧 session_list 视为首帧(不发)。
+    _detached = true;
   }
 
   /// The beta switch flipped: on → bind (live, no restart), off → unbind.
@@ -1641,7 +2405,22 @@ class WorkStore {
   /// as "watching it" forever — the devices sheet's three tiers would be
   /// wrong for the most common gesture there is (lane-08 §7 / recheck-2).
   /// Safe with no socket: _send is a no-op then (detach never routes here).
+  ///
+  /// 需求 A4 问题 7:进行中的回合**必须跨退订存活**——用户退出去看一眼列表
+  /// 再进来是最高频手势,清掉 live 状态会让重进后的回合只剩一个「执行中…」
+  /// 空壳(过程块全丢、折叠按钮消失、正在流的内容打不开)。因此这里只清
+  /// 「与具体订阅视图绑定」的东西(items / 流缓冲 / 主输出气泡),**保留**:
+  /// · [_liveTurn] —— 重进后合成组的 turn 标记;
+  /// · [_liveReasoningSegments] / [_pendingProcessGroups] /
+  ///   [_processRequestByTurn] / [_activeReasoningStep] —— live 段与 owner
+  ///   映射,重进后 durable 组据此挂回 liveKey(否则块键与段键口径不一致);
+  /// · [_liveBlockText] / [_processStepKeys] / [_durableBlockSteps] ——
+  ///   块级 notifier 与 step 标记,已流出的正文/思考链不丢;
+  /// · [_blockExpand] / [_turnExpand] —— 用户的展开态不因退出而复位。
+  /// 这些键全部带 `<sessionId>:` 前缀,真正的清理发生在下一次 subscribe
+  /// ([_clearProcessStateForSession] 按会话过滤)与 detach(全清)。
   void leaveSession() {
+    final sid = subscribedId.value;
     subscribedId.value = null;
     sessionPreset.value = null;
     _pendingTailSeq = null;
@@ -1653,14 +2432,20 @@ class WorkStore {
     _streamBufReasoning.clear();
     streamingText.value = '';
     streamingReasoning.value = '';
+    processTail.value = '';
+    _processTailTextStarted = false;
     agentRunning.value = false;
     items.value = [];
-    _liveTurn.clear();
-    _liveReasoningByTurn.clear();
-    _liveReasoningSegments.clear();
-    _pendingProcessGroups.clear();
-    _processRequestByTurn.clear();
-    _activeReasoningStep.clear();
+    // 离开会话 = 放弃该会话的队列视图(重进时等 host 的 queue_state 重建)。
+    _resetQueueRuntime();
+    // 需求 A4 问题 7:live 回合标记 / 段 / 块状态按会话保留(见方法注释)。
+    // 退订后 host 不再推帧,但下一次 subscribe 立刻重建,owner 与 step 口径
+    // 必须与退出前完全一致——否则块键对不上,内容进不了正确的段。
+    if (sid != null) {
+      // 流式增量若正好卡在退订瞬间,先落进块 notifier / live 段再走,否则
+      // 这几十毫秒的正文永远丢失(重进后只剩 durable 内容)。
+      _flushStreamBuffer();
+    }
     _send({'type': 'session_subscribe', 'reqId': _newReqId(), 'sessionId': ''});
   }
 
@@ -1720,6 +2505,9 @@ class WorkStore {
         // the host's subscribe-replay rebuilds still-live ones (id-idempotent).
         pendingRequests.value = [];
         approvals.value = [];
+        // 队列/回合忙态随新链路作废:host 会在 re-subscribe 后重新推
+        // queue_state / session_state,旧快照不权威。
+        _resetQueueRuntime();
         _request({'type': 'session_list_req'});
         final sid = subscribedId.value;
         if (sid != null) {
@@ -1735,10 +2523,15 @@ class WorkStore {
         _sessionListTimer?.cancel();
         loadingSessions.value = false;
         sessionListError.value = null;
+        // 需求 A6:完成事件是「上一帧 running → 本帧 running」的边沿,基线
+        // 必须在 ingest 之前抓(ingest 会整体替换 sessions.value)。
+        final prevSessions = sessions.value;
         _ingestSessionList(frame['sessions'] as List<dynamic>? ?? []);
         // contract A1: optional registry rows; old hosts omit the field —
         // null 缺省 = 置空列表（旧 host 退化，不区分'不支持'与'为空'）
         _ingestWorkspaces(frame['workspaces'] as List<dynamic>?);
+        // 在 _ingestWorkspaces 之后发:通知文案的工作区名与本帧 registry 一致。
+        _emitSessionDone(prevSessions);
         // 需求6 GC:归档集合命中即删缓存;「明确不在列表也不在归档集合」
         // 连续 2 次确认后删(旧 host 无归档集合字段 → null,只按列表对账)
         final archivedIds = (frame['archivedSessionIds'] as List<dynamic>?)
@@ -1747,6 +2540,10 @@ class WorkStore {
         _gcCacheOnSessionList({
           for (final r in sessions.value) r.sessionId,
         }, archivedIds);
+        break;
+      case 'session_search_result':
+        // 1.2.5: dialogue-content search answer (matched by reqId inside).
+        _ingestSessionSearchResult(frame);
         break;
       case 'session_snapshot_begin':
         // 需求6:新 host 在推快照分片前先发 begin(host 正在读会话文件)——
@@ -1790,12 +2587,23 @@ class WorkStore {
         // only after the durable answer is confirmed folded (see _refreshTail).
         // Without this a lost stream `end` left the truncated live line stuck
         // at the bottom forever.
-        if (!running) _refreshTail(clearStreaming: true, requireTurnEnd: true);
+        if (!running) {
+          _clearProcessTail();
+          _refreshTail(clearStreaming: true, requireTurnEnd: true);
+        }
+        break;
+      case 'subagents':
+        // 需求5:host 的子代理列表广播(权威运行态)。只收本会话——其它会话
+        // 的列表绝不能覆盖当前卡片的命名空间。
+        if (frame['sessionId'] != subscribedId.value) break;
+        final parsed = _parseSubagents(frame['subagents']);
+        if (parsed != null) subagents.value = parsed;
         break;
       case 'session_tail_done':
         // 1.2.3 late handoff (new host): turn/end is durable now. NOT folded
         // into _seenSeqs — only a trigger for the verified tail refresh.
         if (frame['sessionId'] != subscribedId.value) break;
+        _clearProcessTail();
         _refreshTail(
           clearStreaming: true,
           requireTurnEnd: true,
@@ -1893,6 +2701,11 @@ class WorkStore {
         break;
       case 'work_ack':
         _ingestAck(frame);
+        break;
+      case 'queue_state':
+        // 1.2.6: host-side pending queue snapshot (also pushed after every
+        // queue mutation, on subscribe and on multi-device changes).
+        _ingestQueueState(frame);
         break;
       case 'model_changed':
         // another client (phone or the desktop itself) switched this session's
@@ -2005,7 +2818,194 @@ class WorkStore {
       // 插入现已走 _refold）——用 _refold 而非 _publishItems，保持列表内容与
       // _pendingRows 折叠态一致（就地改的对象引用在 refold 重建后仍被复用）。
       _refold();
+      if (_clientSends[rid]?.placement == 'queued') _publishQueue();
     }
+  }
+
+  // ── pending queue (host-side) ─────────────────────────────────────────────
+
+  /// `queue_state` ingest: replace the host snapshot (revision-guarded), fill
+  /// image thumbnails from the bytes this phone just sent, retire confirmed
+  /// local rows, and publish the merged queue view.
+  void _ingestQueueState(Map<String, dynamic> frame) {
+    if (frame['sessionId']?.toString() != subscribedId.value) return;
+    final rev = (frame['revision'] as num?)?.toInt() ?? 0;
+    if (rev < _queueRevision) return; // stale frame: never roll back
+    _queueRevision = rev;
+    final items = <WorkQueueItem>[];
+    for (final raw in (frame['items'] as List<dynamic>? ?? const [])) {
+      if (raw is! Map) continue;
+      final id = raw['id']?.toString() ?? '';
+      if (id.isEmpty) continue;
+      final rid = _nonEmptyId(raw['requestId']);
+      final text = raw['text']?.toString() ?? '';
+      final rawPreview = raw['preview']?.toString() ?? '';
+      // Local bytes we sent for this requestId: the host queue item carries
+      // durable refs only, but the thumbnail should render instantly.
+      final sent = rid != null ? _sentImageBytes[rid] : null;
+      final images = <WorkImage>[];
+      final rawImages = raw['images'];
+      if (rawImages is List) {
+        for (var i = 0; i < rawImages.length; i++) {
+          final im = rawImages[i];
+          if (im is! Map) continue;
+          final aid = _nonEmptyId(im['attachmentId']);
+          if (aid == null) continue;
+          final bytes = (sent != null && i < sent.length) ? sent[i].bytes : null;
+          images.add(
+            WorkImage(
+              name: im['name']?.toString() ?? '图片',
+              bytes: bytes,
+              attachmentId: aid,
+              mediaType: im['mediaType']?.toString(),
+              size: (im['bytes'] as num?)?.toInt(),
+              width: (im['width'] as num?)?.toInt(),
+              height: (im['height'] as num?)?.toInt(),
+            ),
+          );
+        }
+      }
+      final files = <WorkFileAttachment>[];
+      final rawFiles = raw['files'];
+      if (rawFiles is List) {
+        for (final f in rawFiles) {
+          if (f is! Map) continue;
+          final name = f['name']?.toString() ?? '';
+          if (name.isEmpty) continue;
+          files.add(
+            WorkFileAttachment(
+              name: name,
+              attachmentId: _nonEmptyId(f['attachmentId']),
+              size: (f['bytes'] as num?)?.toInt() ?? 0,
+            ),
+          );
+        }
+      }
+      items.add(
+        WorkQueueItem(
+          id: id,
+          placement: raw['placement']?.toString() == 'steering'
+              ? 'steering'
+              : 'queued',
+          text: text,
+          preview: rawPreview.isNotEmpty ? rawPreview : _queuePreview(text),
+          images: images,
+          files: files,
+          requestId: rid,
+          editable: raw['editable'] is bool
+              ? raw['editable'] as bool
+              : true,
+        ),
+      );
+    }
+    _hostQueue = WorkQueueState(
+      items: items,
+      paused: frame['paused'] == true,
+      running: frame['running'] == true,
+      revision: rev,
+    );
+    final hostRids = {
+      for (final i in items)
+        if (i.requestId != null) i.requestId!,
+    };
+    // A queued local row the host has confirmed is now owned by the queue
+    // item — retire it so the timeline never shows a queue as "already sent".
+    var removed = false;
+    _pendingRows.removeWhere((rid, row) {
+      if (_clientSends[rid]?.placement != 'queued') return false;
+      if (!hostRids.contains(rid)) return false;
+      _queueConfirmedRids.add(rid);
+      removed = true;
+      return true;
+    });
+    // Release pinned bytes once a confirmed item leaves the queue (claimed by
+    // the model) — the durable echo restores thumbnails from the cache.
+    _sentImageBytes.removeWhere((rid, _) {
+      if (_pendingRows.containsKey(rid)) return false;
+      if (hostRids.contains(rid)) return false;
+      return _queueConfirmedRids.remove(rid);
+    });
+    if (removed) _refold();
+    _publishQueue();
+  }
+
+  /// Publishes host items + local optimistic queued rows (de-duplicated by
+  /// requestId). Transcript/steering local rows are never listed.
+  void _publishQueue() {
+    final hostItems = _hostQueue.items;
+    final hostRids = {
+      for (final i in hostItems)
+        if (i.requestId != null) i.requestId!,
+    };
+    final locals = <WorkQueueItem>[];
+    final currentSid = subscribedId.value;
+    for (final entry in _pendingRows.entries) {
+      final row = entry.value;
+      // rows of another (or no) session must never resurrect this view
+      if (row.sessionKey != null && row.sessionKey != currentSid) continue;
+      if (_clientSends[entry.key]?.placement != 'queued') continue;
+      if (row.sendState == 'failed') continue;
+      if (hostRids.contains(entry.key)) continue;
+      locals.add(
+        WorkQueueItem(
+          id: 'local-${entry.key}',
+          placement: 'queued',
+          text: row.text,
+          preview: _queuePreview(row.text),
+          images: row.images,
+          files: row.files,
+          requestId: entry.key,
+          localPending: true,
+          editable: false,
+        ),
+      );
+    }
+    final next = WorkQueueState(
+      items: [...hostItems, ...locals],
+      paused: _hostQueue.paused,
+      running: _hostQueue.running,
+      revision: _hostQueue.revision,
+    );
+    if (_sameQueueState(workQueue.value, next)) return;
+    workQueue.value = next;
+  }
+
+  /// Cheap structural equality: avoids rebuilding the dock on every refold.
+  bool _sameQueueState(WorkQueueState a, WorkQueueState b) {
+    if (a.paused != b.paused ||
+        a.running != b.running ||
+        a.revision != b.revision ||
+        a.items.length != b.items.length) {
+      return false;
+    }
+    for (var i = 0; i < a.items.length; i++) {
+      final x = a.items[i];
+      final y = b.items[i];
+      if (x.id != y.id ||
+          x.localPending != y.localPending ||
+          x.text != y.text ||
+          x.images.length != y.images.length ||
+          x.files.length != y.files.length) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Single-line summary used by the dock and queue rows.
+  static String _queuePreview(String text) {
+    final flat = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (flat.length <= 60) return flat;
+    return '${flat.substring(0, 59)}…';
+  }
+
+  /// Auto-refresh gate: only when the host advertises the queue protocol and
+  /// the link is live (avoids a dangling 15s ack timeout on legacy hosts and
+  /// in widget-test harnesses).
+  Future<void> _queueRefreshIfSupported() async {
+    if (!hostSupportsQueue) return;
+    if (!(_socket?.isConnected ?? false)) return;
+    await queueRefresh();
   }
 
   // ── session list ──────────────────────────────────────────────────────────
@@ -2067,6 +3067,46 @@ class WorkStore {
         .toList();
   }
 
+  /// 需求 A6:会话完成事件(契约 #3)。同一 sessionId 的 running 在连续两次
+  /// session_list 之间由 true→false 才发一次:
+  /// · 首帧没有基线(prev 里查不到该 id)→ 不发;
+  /// · 重复 false(prev 也是 false)→ 不发;
+  /// · detach 之后不发(迟到帧不该在断开后弹通知)。
+  void _emitSessionDone(List<WorkSessionRow> prev) {
+    if (_detached || _sessionDone.isClosed) return;
+    final wasRunning = <String, bool>{
+      for (final r in prev) r.sessionId: r.running,
+    };
+    for (final row in sessions.value) {
+      if (wasRunning[row.sessionId] != true || row.running) continue;
+      _sessionDone.add(
+        WorkSessionDoneEvent(
+          sessionId: row.sessionId,
+          sessionTitle: row.title,
+          workspaceTitle: _workspaceTitleFor(row),
+          cwd: row.cwd,
+          at: DateTime.now(),
+        ),
+      );
+    }
+  }
+
+  /// 通知文案的工作区名:registry title → cwd basename → 「未分组」。
+  String _workspaceTitleFor(WorkSessionRow row) {
+    final cwd = row.cwd;
+    if (cwd != null && cwd.isNotEmpty) {
+      final key = normPath(cwd);
+      for (final ws in workspaces.value) {
+        if (normPath(ws.path) != key) continue;
+        final t = ws.title?.trim() ?? '';
+        if (t.isNotEmpty) return t;
+      }
+      final base = cwdBaseName(cwd);
+      if (base != null && base.isNotEmpty) return base;
+    }
+    return '未分组';
+  }
+
   Future<void> refreshSessions() async {
     loadingSessions.value = true;
     sessionListError.value = null;
@@ -2083,6 +3123,91 @@ class WorkStore {
       loadingSessions.value = false;
       sessionListError.value = '获取会话列表失败，请检查连接';
     }
+  }
+
+  /// 1.2.5: dialogue-content search entry (the session-list search box calls
+  /// this on every change). Responsibilities kept HERE, not in the widget:
+  /// - <2 chars or a legacy host → clear state immediately (local title/cwd
+  ///   filtering is the UI's own job; no request, no error);
+  /// - 400ms debounce + generation counter: a newer keystroke invalidates the
+  ///   in-flight query (its late result must never overwrite the newer one);
+  /// - the result frame is matched by reqId in [_onFrame]; a 12s watchdog
+  ///   covers a dead link without a real ack (host answers with a result
+  ///   frame, never work_ack).
+  void searchContent(String raw) {
+    final q = raw.trim();
+    _contentSearchDebounce?.cancel();
+    _contentSearchTimeout?.cancel();
+    final gen = ++_contentSearchGen;
+    if (q.length < 2 || !hostSupportsSessionSearch) {
+      // 短词/旧 host:整块内容搜索区不渲染(静默降级)——本地标题/目录过滤
+      // 仍由列表自己的 _query 完成。这里不能留下 query(否则 UI 会显示
+      // 「没有匹配的对话内容」,把「不支持」误报成「没命中」)。
+      contentSearch.value = const WorkContentSearchState();
+      return;
+    }
+    contentSearch.value = WorkContentSearchState(query: q, searching: true);
+    _contentSearchDebounce = Timer(const Duration(milliseconds: 400), () {
+      if (gen != _contentSearchGen) return;
+      final reqId = _newReqId();
+      _contentSearchReqId = reqId;
+      _send({'type': 'session_search', 'reqId': reqId, 'query': q});
+      _contentSearchTimeout = Timer(const Duration(seconds: 12), () {
+        if (gen != _contentSearchGen) return;
+        contentSearch.value = WorkContentSearchState(
+          query: q,
+          error: '搜索超时，请检查电脑端连接',
+        );
+      });
+    });
+  }
+
+  /// Clear the content-search state (empty box / leaving the list). Cancels
+  /// the debounce and the watchdog; any late result frame is dropped by the
+  /// reqId/gen checks.
+  void clearContentSearch() {
+    _contentSearchDebounce?.cancel();
+    _contentSearchTimeout?.cancel();
+    _contentSearchGen++;
+    _contentSearchReqId = null;
+    contentSearch.value = const WorkContentSearchState();
+  }
+
+  void _ingestSessionSearchResult(Map<String, dynamic> frame) {
+    final reqId = frame['reqId']?.toString();
+    if (reqId == null || reqId != _contentSearchReqId) {
+      // late answer to a superseded query
+      return;
+    }
+    _contentSearchTimeout?.cancel();
+    final query = frame['query']?.toString() ?? contentSearch.value.query;
+    if (frame['unavailable'] == true) {
+      contentSearch.value = WorkContentSearchState(
+        query: query,
+        unavailable: true,
+      );
+      return;
+    }
+    final items = <WorkContentHit>[];
+    for (final raw in frame['items'] as List<dynamic>? ?? const []) {
+      if (raw is! Map) continue;
+      final sid = raw['sessionId']?.toString() ?? '';
+      if (sid.isEmpty) continue;
+      items.add(
+        WorkContentHit(
+          sessionId: sid,
+          title: raw['title']?.toString(),
+          cwd: raw['cwd']?.toString(),
+          snippet: raw['snippet']?.toString() ?? '',
+        ),
+      );
+    }
+    contentSearch.value = WorkContentSearchState(
+      query: query,
+      items: items,
+      hasMore: frame['hasMore'] == true,
+      error: frame['error']?.toString(),
+    );
   }
 
   /// Workspace-group "+" button: mint a blank session under [cwd] (the group's
@@ -2436,9 +3561,23 @@ class WorkStore {
       _armSnapshotStallWatch();
       _sendSubscribe(sessionId, since: _maxSeenSeq());
       unawaited(requestPendingInteractions());
+      // 同会话重入:队列快照保留,顺手拉一次权威值(host 会推 queue_state)。
+      unawaited(_queueRefreshIfSupported());
       return;
     }
     final gen = ++_subscribeGen;
+    final previousSid = subscribedId.value;
+    // 需求 A4 问题 7:先记保留集,再清保留集之外的 live 态——本会话(以及
+    // 最近访问过的几个会话)的 live 回合/段/块 notifier 一律存活,重进后
+    // 块键与段键口径与退出前完全一致,进行中的任务完整恢复。
+    _retainLiveSession(sessionId);
+    _clearLiveStateOutsideRetained();
+    // 跨会话:队列/回合忙态不串台。同会话(如 resync 清空 items 后重订)保留
+    // 快照并拉一次权威值。
+    final sameQueueSession = previousSid == sessionId;
+    if (!sameQueueSession) {
+      _resetQueueRuntime();
+    }
     subscribedId.value = sessionId;
     items.value = [];
     _streamFlushTimer?.cancel();
@@ -2448,6 +3587,8 @@ class WorkStore {
     _streamBufReasoning.clear();
     streamingText.value = '';
     streamingReasoning.value = '';
+    processTail.value = '';
+    _processTailTextStarted = false;
     agentRunning.value = false;
     lastTurnEnd.value = null;
     approvals.value = [];
@@ -2458,6 +3599,7 @@ class WorkStore {
     // 沿用上一会话模型」的既有问题,新会话模型等 model_catalog_req/快照回填。
     permissionState.value = null;
     sessionStats.value = null; // 1.2.1:切会话不沿用上一会话的统计
+    subagents.value = null; // 需求5:切会话不沿用上一会话的子代理
     // 1.2.3: create-time/previous-push hint first, host `session_preset` then
     // corrects it (both are host-confirmed — never the mere user choice).
     sessionPreset.value = _presetHints[sessionId];
@@ -2468,7 +3610,13 @@ class WorkStore {
     _tailClearPending = false;
     _tailRequireTurnEnd = false;
     _pendingEvents.clear();
-    _pendingEchoes.clear();
+    // 需求 A4 问题 7:live 回声(seq<0)里的 tool/call 是过程块的唯一来源之一
+    // ——重进时 host 只回放 durable 事件,进行中回合的 tool/call 往往还没落
+    // journal。丢弃它们会让过程块整体消失、主折叠变成打不开的空壳。因此
+    // **保留本会话的 live 回声**,只清其它会话的。
+    _pendingEchoes.removeWhere(
+      (e) => !_retainsLiveSession(_echoSessionId(e)),
+    );
     _pendingRows.clear();
     hasMoreHistory = false;
     loadingSnapshot.value = true;
@@ -2506,18 +3654,31 @@ class WorkStore {
     // rebuilt from the journal still need their group/skill/order identity).
     _clientSends.removeWhere((rid, meta) => meta.sessionKey != sessionId);
     _clientCommandFolded.removeWhere((rid) => !_clientSends.containsKey(rid));
-    // fold bookkeeping of OTHER sessions dies here; THIS session's entries
-    // survive re-entry (same philosophy as the _pendingRows cleanup above).
-    // _turnExpand keys are `<sessionId>:<groupKey>` (audit S2-03) — a prefix
-    // filter is safe because sessionIds never contain ':'. _liveTurn is
-    // keyed by bare sessionId.
+    // fold bookkeeping: THIS session's entries survive re-entry, and so do the
+    // entries of recently-visited sessions (需求 A4 问题 7 —— 切走再切回必须
+    // 完整恢复进行中的回合)。_turnExpand keys are `<sessionId>:<groupKey>`
+    // (audit S2-03) — a prefix filter is safe because sessionIds never contain
+    // ':'. _liveTurn is keyed by bare sessionId. 真正的淘汰走保留集
+    // ([_clearLiveStateOutsideRetained],已在方法开头跑过)。
     _turnExpand.removeWhere((k, _) => !k.startsWith('$sessionId:'));
     _planExposed.removeWhere((k, _) => !k.startsWith('$sessionId:'));
-    _liveTurn.removeWhere((k, _) => k != sessionId);
     // 需求3:归档思维链 key 是 `<sessionId>:t<turn>`,同前缀规则过滤(其他
     // 会话的条目随切会话死亡,本会话条目存活——与 _liveTurn 同哲学)。
     _liveReasoningByTurn.removeWhere((k, _) => !k.startsWith('$sessionId:'));
     _clearProcessStateForSession(sessionId);
+    // 需求 A4:块展开态同 _turnExpand 的 S2-03 命名空间规则(切会话清其他
+    // 会话的条目);正文块模式复位——上一个会话的 tool/call 不跨会话生效。
+    // 问题 7:`_streamTextToBlock` 只有在「跨会话」时才必须复位;本会话重进
+    // 时它必须保持,否则重进后的正文 delta 会跑回主输出气泡而不是接着写
+    // 该 step 的次级输出段(正在流的内容当场断流)。owner/step 口径同样保留。
+    _blockExpand.removeWhere((k, _) => !k.startsWith('$sessionId:'));
+    if (_streamSessionId != sessionId) {
+      _streamTextToBlock = false;
+      _streamTurn = null;
+      _streamRequestId = null;
+      _streamStep = null;
+      _streamSessionId = null;
+    }
     // 需求6 hydrate 优先:有 complete 缓存 → 先灌缓存再按缓存头部拉增量
     // (loading 语义为 delta,不显示全量转圈);无缓存/缓存不完整 → 现行全量
     // (订阅不带 sinceSeq)。
@@ -2539,6 +3700,8 @@ class WorkStore {
     // 真 payload 卡,但 answerable 只读镜像要靠 approval_state 富化帧;新
     // reqId、12 秒静默超时,unawaited 不阻塞 UI、不报错)
     unawaited(requestPendingInteractions());
+    // 同会话重订:队列快照仍在,拉一次权威值兜底(新 host 也会在订阅时推)。
+    if (sameQueueSession) unawaited(_queueRefreshIfSupported());
   }
 
   /// 需求6:显式重同步(UI 错误态的「重新加载」按钮)——无视「同会话 +
@@ -2939,9 +4102,18 @@ class WorkStore {
       // before its durable twin, adopted the optimistic row and appended it at
       // rows[0] — the message bubble visually "vanished" (it sat at the very
       // oldest end of the reversed list while the viewport follows the tail).
+      // 需求 A4 问题 7:回声记下所属会话,切会话时才能只清别的会话的——
+      // 进行中回合的 tool/call 回声是过程块的唯一来源,丢了就只剩空壳。
+      ev['_echoSessionId'] = subscribedId.value;
       _pendingEchoes.add(ev);
+      // 过程尾部预览:live tool/call 摘要行(durable 历史绝不进框)。
+      _noteProcessEcho(ev);
     }
   }
+
+  /// live 回声所属会话(见 [_mergeEvent] 写入的 `_echoSessionId`)。
+  String? _echoSessionId(Map<String, dynamic> ev) =>
+      ev['_echoSessionId']?.toString() ?? subscribedId.value;
 
   void _sortPendingEvents() {
     _pendingEvents.sort(
@@ -2958,6 +4130,20 @@ class WorkStore {
   int? _streamTurn;
   String? _streamRequestId;
   String? _streamStep;
+
+  /// 需求 A4 问题 7:当前 stream 状态(`_streamTurn` / `_streamRequestId` /
+  /// `_streamStep` / `_streamTextToBlock`)所属会话。subscribe 只有在**跨会话**
+  /// 时才复位它们;本会话重进必须原样保留,否则重进后的正文 delta 会跑回
+  /// 主输出气泡,而不是接着写该 step 的次级输出段(正在流的内容当场断流)。
+  String? _streamSessionId;
+
+  /// 需求 A4:live tool/call 之后,正文 delta 改写到该 step 的次级输出块
+  /// (不再进主输出 streamingText);stream `start` 与 subscribe 复位。
+  bool _streamTextToBlock = false;
+
+  /// 当前 stream 的 step(数字形态)。旧 host 的 start 帧可能不带 step,
+  /// 此时由 [_nextReasoningStep] 计数补出,同样是纯数字。
+  int? get _streamStepInt => int.tryParse(_streamStep ?? '');
 
   /// Associate a stream with the oldest local prompt that still has no host
   /// turn. Once turn/start claims the owner, later streams use that mapping.
@@ -3002,6 +4188,7 @@ class WorkStore {
       }
     }
     if (turn != null) _liveTurn[sid] = turn;
+    _streamSessionId = sid;
     _streamTurn = turn;
     _streamRequestId = requestId;
     _streamStep = frame['step']?.toString() ?? _nextReasoningStep(requestId);
@@ -3026,7 +4213,16 @@ class WorkStore {
         streamingReasoning.value = '';
         final newTurn = (frame['turn'] as num?)?.toInt();
         final prevTurn = _liveTurn[subscribedId.value ?? ''];
-        if (newTurn != null && prevTurn != newTurn) streamingText.value = '';
+        if (newTurn != null && prevTurn != newTurn) {
+          streamingText.value = '';
+          _clearProcessTail();
+        }
+        // 过程重新开始:新 step 的思考/工具重新进框(同 turn 多 step 保留
+        // 上一 step 的过程预览,不在这里清空)。
+        _processTailTextStarted = false;
+        // 需求 A4:新 step 的正文默认又是「主输出」;只有再出现 tool/call 才
+        // 转进该 step 的次级输出块。
+        _streamTextToBlock = false;
         _beginProcessStream(frame);
         break;
       case 'chunk':
@@ -3041,27 +4237,25 @@ class WorkStore {
       case 'end':
         _streamFlushTimer?.cancel();
         _streamFlushTimer = null;
-        if (_streamBufText.isNotEmpty) {
-          streamingText.value = streamingText.value + _streamBufText.toString();
-          _streamBufText.clear();
-        }
-        if (_streamBufReasoning.isNotEmpty) {
-          streamingReasoning.value =
-              streamingReasoning.value + _streamBufReasoning.toString();
-          _streamBufReasoning.clear();
-        }
+        // 尾巴一次性走同一个 flush:正文/思维链的块分流与 50ms tick 同款,
+        // 否则最后一段正文会漏回主输出气泡(需求 A4)。
+        _flushStreamBuffer();
         final outcome = frame['outcome'];
         final abandoned = outcome is Map<String, dynamic> &&
             outcome['kind'] == 'abandoned';
         if (abandoned) {
           streamingText.value = '';
           streamingReasoning.value = '';
+          _clearProcessTail();
           final requestId = _streamRequestId ??
               _resolveStreamRequest(_streamTurn, const {});
           if (requestId != null) {
             _discardPendingProcessGroup(requestId, reason: 'aborted');
           }
         }
+        // 回合正常结束:过程预览常驻到回合定稿(session_state running:false /
+        // session_tail_done 才清)——用户仍能看到刚跑完的过程尾部。
+        _processTailTextStarted = false;
         final outcomeSeq = outcome is Map ? outcome['seq'] : null;
         final expectSeq = outcomeSeq is num && outcomeSeq >= 0
             ? outcomeSeq.toInt()
@@ -3073,24 +4267,141 @@ class WorkStore {
     }
   }
 
+  void _appendProcessTail(String text) {
+    if (text.isEmpty) return;
+    final next = processTail.value + text;
+    processTail.value = _processTailTail(next);
+  }
+
+  void _appendProcessTailLine(String line) {
+    if (line.isEmpty) return;
+    _appendProcessTail(processTail.value.isEmpty ? line : '\n$line');
+  }
+
+  void _clearProcessTail() {
+    if (processTail.value.isEmpty) return;
+    processTail.value = '';
+  }
+
+  String _processTailTail(String text) {
+    if (text.length <= _processTailMaxChars) return text;
+    var cut = text.length - _processTailMaxChars;
+    if (cut > 0 && cut < text.length) {
+      final c = text.codeUnitAt(cut);
+      if (c >= 0xDC00 && c <= 0xDFFF) cut++;
+    }
+    return text.substring(cut);
+  }
+
+  void _appendMainStreamText(String text) {
+    if (!_processTailTextStarted) {
+      _clearProcessTail();
+      _processTailTextStarted = true;
+    }
+    streamingText.value = streamingText.value + text;
+  }
+
+  void _noteProcessEcho(Map<String, dynamic> ev) {
+    if (ev['type']?.toString() != 'tool/call') return;
+    final data = ev['data'];
+    final map = data is Map<String, dynamic> ? data : null;
+    final name = map?['name']?.toString() ?? '工具';
+    _appendProcessTailLine(_processToolLine(name, map?['arguments']));
+  }
+
+  String _processToolLine(String name, dynamic args) {
+    var decoded = args;
+    if (args is String && args.trim().isNotEmpty) {
+      try {
+        decoded = jsonDecode(args);
+      } catch (_) {
+        decoded = args;
+      }
+    }
+    var detail = '';
+    if (decoded is Map) {
+      for (final k in const [
+        'path',
+        'file',
+        'file_path',
+        'command',
+        'cmd',
+        'query',
+        'pattern',
+        'url',
+      ]) {
+        final v = decoded[k];
+        if (v is String && v.isNotEmpty) {
+          detail = v;
+          break;
+        }
+      }
+      if (detail.isEmpty) {
+        for (final v in decoded.values) {
+          if (v is String && v.isNotEmpty) {
+            detail = v;
+            break;
+          }
+        }
+      }
+    } else if (decoded is String) {
+      detail = decoded;
+    }
+    detail = detail.split('\n').first.trim();
+    if (detail.length > 60) detail = '${detail.substring(0, 60)}…';
+    return detail.isEmpty ? '→ $name' : '→ $name · $detail';
+  }
+
   void _flushStreamBuffer() {
     _streamFlushTimer = null;
+    final sid = subscribedId.value;
+    // 需求 A4:正文与思维链都要能落到「块」——owner 与 tool/call live 回声
+    // 同口径(本地发送优先,其次当前 turn),stream 没有待处理组时也不丢。
+    final owner =
+        _streamRequestId ??
+        _liveReasoningOwner(sid ?? '') ??
+        (_streamTurn != null ? 'turn:$_streamTurn' : null);
     if (_streamBufText.isNotEmpty) {
-      streamingText.value = streamingText.value + _streamBufText.toString();
+      final text = _streamBufText.toString();
       _streamBufText.clear();
+      if (_streamTextToBlock) {
+        // live tool/call 之后的正文属于该 step 的「次级输出」,写块 notifier;
+        // 该 step 已由 durable 正文定稿时丢弃 live delta(durable 为准)。
+        final step = _streamStepInt;
+        if (sid != null && owner != null && step != null) {
+          if (!_durableBlockSteps.contains('$sid:$owner:$step')) {
+            _liveBlockText
+                .putIfAbsent('$sid:$owner:t:$step', () => ValueNotifier(''))
+                .value += text;
+            if (!_processTailTextStarted) _appendProcessTail(text);
+          }
+        } else {
+          // 定不了块(旧 host 无 step / 无 owner)→ 退回主输出,宁可不分层也
+          // 不丢字(_enterBlockTextMode 的正常路径不会置位,这里兜底)。
+          _appendMainStreamText(text);
+        }
+      } else {
+        _appendMainStreamText(text);
+      }
     }
     if (_streamBufReasoning.isNotEmpty) {
-      final sid = subscribedId.value;
+      final delta = _streamBufReasoning.toString();
+      _streamBufReasoning.clear();
+      // 过程尾部预览:思考 delta 与 owner/step 是否可解析无关(旧 host 也
+      // 要进框);正文已开始后不再追加(框已关,过程段结束)。
+      if (!_processTailTextStarted) _appendProcessTail(delta);
       final requestId = _streamRequestId ?? _liveReasoningOwner(sid ?? '');
       final turn = _streamTurn ?? _liveTurn[sid ?? ''];
-      final step = _streamStep ??
-          _activeReasoningStep['$sid:$requestId']?.toString();
-      if (sid != null && requestId != null) {
-        final segmentKey = 'live-reasoning-step:$requestId:${step ?? 'current'}';
+      final step =
+          _streamStepInt ??
+          _activeReasoningStep[_reasoningStepKey(sid ?? '', requestId)];
+      if (sid != null && owner != null && step != null) {
+        final segmentKey = 'live-reasoning-step:$owner:$step';
         final segments = _liveReasoningSegments.putIfAbsent(
-          '$sid:$requestId',
+          '$sid:$owner',
           () => {},
         );
+        final first = !segments.containsKey(segmentKey);
         final row = segments.putIfAbsent(
           segmentKey,
           () => WorkItem(
@@ -3098,18 +4409,50 @@ class WorkStore {
             kind: 'reasoning',
             text: '',
             seq: -1,
-            step: step == null ? null : int.tryParse(step),
+            step: step,
             turn: turn,
           ),
         );
-        row.text += _streamBufReasoning.toString();
+        row.text += delta;
         row.turn = turn;
-        _refold();
+        // 需求 A4:文本先进块 notifier(渲染层自监听,块内独立流式);只有
+        // 新段首次出现才 refold 一次建块——每 50ms tick 全量重折会把长会话
+        // 的视口顶飞(旧实现每次 flush 都 _refold)。
+        if (!_durableBlockSteps.contains('$sid:$owner:$step')) {
+          _liveBlockText
+              .putIfAbsent('$sid:$owner:r:$step', () => ValueNotifier(''))
+              .value += delta;
+        }
+        if (first) _refold();
       }
-      streamingReasoning.value =
-          streamingReasoning.value + _streamBufReasoning.toString();
-      _streamBufReasoning.clear();
+      streamingReasoning.value = streamingReasoning.value + delta;
     }
+  }
+
+  /// live tool/call 之后进入「块内正文」模式(契约 A3/A4):已流出的正文
+  /// (含未 flush 的缓冲尾巴)搬进该 step 的次级输出块——不丢字;清空主输出
+  /// 流,后续 delta 由 [_flushStreamBuffer] 直接写块。stream `start` 复位。
+  void _enterBlockTextMode(String? owner, int? step) {
+    final sid = subscribedId.value;
+    // 定不了块(旧 host 无 step / 无 owner)就不改流:正文继续走主输出气泡,
+    // 定时器与缓冲原封不动——宁可少分层也不丢字。
+    if (sid == null || owner == null || step == null) return;
+    _streamFlushTimer?.cancel();
+    _streamFlushTimer = null;
+    final pending = streamingText.value + _streamBufText.toString();
+    _streamBufText.clear();
+    if (pending.isNotEmpty &&
+        !_durableBlockSteps.contains('$sid:$owner:$step')) {
+      _liveBlockText
+          .putIfAbsent('$sid:$owner:t:$step', () => ValueNotifier(''))
+          .value += pending;
+      // 过程尾部预览:被搬进次级输出块的正文也是过程输出,继续留在框里。
+      _appendProcessTail(pending);
+    }
+    streamingText.value = '';
+    _streamTextToBlock = true;
+    // 过程重新开始(后续正文属于次级输出,不再是主输出正文),框可重现。
+    _processTailTextStarted = false;
   }
 
   /// WS died mid-session (link loss, not a user detach): raise the in-chat
@@ -3360,6 +4703,9 @@ class WorkStore {
     // the durable row owns the identity, and get pruned at the end of the pass.
     final durableUserIdentities = <String>{};
     final durableToolCallIds = <String>{};
+    // tool/result 的 durable 配对（与 call 分开收：call 落盘不代表结果已
+    // 落盘，回声剪枝必须等结果本身到达，否则结果文本永久丢失）。
+    final durableToolResultIds = <String>{};
     // Catalog-derived skill names: the ONLY way a durable user row rebuilt
     // after an App restart (no local send metadata) can still read as a skill
     // bubble. Empty until the composer has fetched the catalog.
@@ -3421,7 +4767,18 @@ class WorkStore {
     // Durable events FIRST (seq order), echoes LAST: an echo that adopts its
     // optimistic row appends at the tail (newest), never at the head — the
     // bubble stays where the viewport can see it.
-    for (final ev in [..._pendingEvents, ..._pendingEchoes]) {
+    //
+    // 会话隔离(2026-12-07):回声按保留集跨会话存活([_retainLiveSession])，
+    // 但折叠只能吃当前订阅会话的回声。否则上一个会话残留的 tool/result
+    // (其 tool/call 回声已被 durable 剪枝、配不上对)会在本会话落成
+    // `(result)` 孤儿行，平铺在时间线尾部——冷会话里凭空多出一串工具结果。
+    // 无会话标记的回声(旧路径/测试注入)按当前会话放行，维持旧行为。
+    final echoSession = subscribedId.value;
+    final currentEchoes = <Map<String, dynamic>>[
+      for (final e in _pendingEchoes)
+        if (e['_echoSessionId'] == null || e['_echoSessionId'] == echoSession) e,
+    ];
+    for (final ev in [..._pendingEvents, ...currentEchoes]) {
       final type = ev['type']?.toString() ?? '';
       final data = ev['data'];
       final map = data is Map<String, dynamic> ? data : null;
@@ -3724,6 +5081,9 @@ class WorkStore {
                 kind: 'reasoning',
                 text: blocks.join('\n'),
                 seq: seq,
+                // 需求 A4:思维链行与正文同 step——块分层按 step 归并,缺了它
+                // durable 思考链就落不进对应的「次级思考链与工具链」块。
+                step: step,
                 turn: (map?['turn'] as num?)?.toInt(),
               );
               if (current != null) {
@@ -3779,6 +5139,12 @@ class WorkStore {
               callId: callId.isEmpty ? null : callId,
               argsText: _prettyJson(map?['arguments']),
               seq: seq,
+              // 需求 A4:工具行带 step 才能与同 step 的思考链归并成一个过程块。
+              // live 回声(seq<0)缺 step 时取当前 stream 的 step——start 帧没带
+              // step 的旧 host 也能落到正确的块。
+              step:
+                  (map?['step'] as num?)?.toInt() ??
+                  (seq < 0 ? _streamStepInt : null),
               turn:
                   (map?['turn'] as num?)?.toInt() ??
                   (seq < 0 && current != null ? current.turn : null),
@@ -3789,6 +5155,18 @@ class WorkStore {
             );
             toolRows[callId] = row;
             if (seq >= 0 && callId.isNotEmpty) durableToolCallIds.add(callId);
+            if (seq < 0) {
+              // Live tool echo: this step's narration is over — remember the
+              // step so the block layer can mint a synthetic secondary block,
+              // and move the text stream out of the main answer.
+              final owner = _liveOwnerForTool(current);
+              if (owner != null && row.step != null) {
+                _processStepKeys.add(
+                  '${subscribedId.value ?? ''}:$owner:${row.step}',
+                );
+              }
+              _enterBlockTextMode(owner, row.step);
+            }
             if (current != null) {
               current.toolRows.add(row);
               // 问题 4：组内最新一条是工具行——ask 工具以本次调用结尾即「提问
@@ -3816,6 +5194,19 @@ class WorkStore {
             if (callId == null || callId.isEmpty) {
               callId = msg is Map ? msg['toolCallId']?.toString() : null;
             }
+            if (seq >= 0 && callId != null && callId.isNotEmpty) {
+              durableToolResultIds.add(callId);
+            }
+            // Live echo whose durable twin folded THIS pass (durable events
+            // always precede echoes): the durable record is authoritative —
+            // letting the echo through would overwrite it with the live text
+            // until the next refold. Mirrors the tool/call skip above.
+            if (seq < 0 &&
+                callId != null &&
+                callId.isNotEmpty &&
+                durableToolResultIds.contains(callId)) {
+              break;
+            }
             final row = (callId != null && callId.isNotEmpty)
                 ? toolRows[callId]
                 : null;
@@ -3826,6 +5217,9 @@ class WorkStore {
             if (row != null) {
               row.toolOk = !failed;
               row.resultText = resultText;
+              // 需求 A4:结果帧带 step,回填调用行(调用帧缺 step 时补上,
+              // 已有非空 step 不覆盖——同一调用不会跨 step)。
+              row.step ??= (map?['step'] as num?)?.toInt();
               // 结果落到本回合已有的工具行 = 组内最新一条仍是工具行。只认
               // current 自己的行：上一回合（已闭合）的结果不得翻转本回合标记。
               if (current != null && current.toolRows.contains(row)) {
@@ -3843,6 +5237,7 @@ class WorkStore {
                   resultText: resultText,
                   toolOk: !failed,
                   seq: seq,
+                  step: (map?['step'] as num?)?.toInt(),
                   turn: (map?['turn'] as num?)?.toInt(),
                 ),
               );
@@ -3857,6 +5252,7 @@ class WorkStore {
                   resultText: resultText,
                   toolOk: !failed,
                   seq: seq,
+                  step: (map?['step'] as num?)?.toInt(),
                 ),
               );
             }
@@ -3950,6 +5346,9 @@ class WorkStore {
                 kind: 'reasoning',
                 text: blocks.join('\n'),
                 seq: seq,
+                // 与 assistant/message 同口径：attempt 的思维链也带 step,供
+                // 块分层归并(否则 durable attempt 思考链会退到无 step 块)。
+                step: step,
                 turn: (map?['turn'] as num?)?.toInt(),
               );
               if (current != null) {
@@ -4114,6 +5513,13 @@ class WorkStore {
           row.sessionKey != currentSid) {
         continue;
       }
+      // A queued optimistic row belongs to the pending-queue UI, not to the
+      // timeline — showing it here is exactly the "already sent" illusion the
+      // queue protocol fixes. A FAILED row stays visible (retry affordance).
+      if (_clientSends[row.requestId]?.placement == 'queued' &&
+          row.sendState != 'failed') {
+        continue;
+      }
       if (row.kind == 'command') {
         // command/run already placed this row in the durable timeline (same
         // object, same key) — folding it again at the tail would duplicate it.
@@ -4227,7 +5633,9 @@ class WorkStore {
     // every future refold (identity map hit → no-op) — pure fold cost that
     // grew linearly over a long session (lane-03 issue-4). The durable rows
     // own the timeline from here; prune the twins.
-    if (durableUserIdentities.isNotEmpty || durableToolCallIds.isNotEmpty) {
+    if (durableUserIdentities.isNotEmpty ||
+        durableToolCallIds.isNotEmpty ||
+        durableToolResultIds.isNotEmpty) {
       _pendingEchoes.removeWhere((e) {
         final type = e['type']?.toString() ?? '';
         if (type == 'user/message' || type == 'agent/inbox/inserted') {
@@ -4243,6 +5651,27 @@ class WorkStore {
               ? (d['callId']?.toString() ?? '')
               : '';
           return callId.isNotEmpty && durableToolCallIds.contains(callId);
+        }
+        if (type == 'tool/result') {
+          // durable 结果已折叠:回声只是重复文本。缺了这步,每个跑过工具的
+          // 会话都会把几百条 result 回声背到被挤出保留集为止,而且它们
+          // 跨会话存活时会以 `(result)` 孤儿行的形式漏进别的会话。
+          final d = e['data'];
+          String? callId;
+          if (d is Map) {
+            callId = d['callId']?.toString();
+            if (callId == null || callId.isEmpty) {
+              final msg = d['message'];
+              if (msg is Map) {
+                final src = msg['source'];
+                if (src is Map) callId = src['callId']?.toString();
+                callId ??= msg['toolCallId']?.toString();
+              }
+            }
+          }
+          return callId != null &&
+              callId.isNotEmpty &&
+              durableToolResultIds.contains(callId);
         }
         return false;
       });
@@ -4260,19 +5689,21 @@ class WorkStore {
       final owner = _processOwnerForGroup(group);
       if (owner != null) {
         handledProcess.add(owner);
-        _attachLiveReasoningInto(group, owner);
         final pending = _pendingProcessGroups[owner];
         if (pending != null) pending.placeholder = false;
       }
+      // 需求 A4:live 段/块 notifier 的 owner 与组 owner 同口径——没有本地
+      // 发送的 durable 回合(电脑端发起)用 `turn:<turn>` 也能挂上。
+      final liveOwner = _liveSegmentOwner(group);
+      if (liveOwner != null) _attachLiveReasoningInto(group, liveOwner);
       if (group.endReason != null) {
         // Durable turn has finalized; the local placeholder and its live
         // segment cache have handed off completely.
         if (owner != null) {
           _pendingProcessGroups.remove(owner);
-          _liveReasoningSegments.remove(
-            '${subscribedId.value ?? ''}:$owner',
-          );
-          _activeReasoningStep.remove('${subscribedId.value ?? ''}:$owner');
+        }
+        if (liveOwner != null) {
+          _clearLiveOwnerState(subscribedId.value, liveOwner);
         }
         _processRequestByTurn.removeWhere((_, rid) => rid == owner);
       }
@@ -4309,9 +5740,24 @@ class WorkStore {
         rows.add(wrapper);
       }
     }
+    // 需求 A4:每个回合组重建分层块(在发布 rows 之前,块随组同一帧可见)。
+    for (final row in rows) {
+      if (row.kind == 'turnGroup' && row.group != null) {
+        _rebuildBlocks(row.group!);
+      }
+    }
     // rows without seq (synthetic) keep their position; the list is already
     // seq-ordered because durable events fold first and echoes last
     items.value = rows;
+    // Stable busy signal: any turn group still open keeps the composer in
+    // stop/queue state even while `agentRunning` blinks false between stream
+    // attempts (the send-arrow flicker bug).
+    final anyOpen = rows.any(
+      (r) => r.kind == 'turnGroup' && (r.group?.open ?? false),
+    );
+    if (turnOpen.value != anyOpen) turnOpen.value = anyOpen;
+    // Keep the merged queue view in sync with optimistic-row bookkeeping.
+    _publishQueue();
   }
 
   /// 需求3:把 [streamingReasoning] 当前值归档进 [_liveReasoningByTurn]——
@@ -4336,7 +5782,7 @@ class WorkStore {
     final sid = subscribedId.value ?? '';
     // Per-step live segments are richer than the turn-level fallback below;
     // only use that fallback when no step segment was captured.
-    final owner = _processOwnerForGroup(g);
+    final owner = _liveSegmentOwner(g);
     if (owner != null &&
         (_liveReasoningSegments['$sid:$owner']?.isNotEmpty ?? false)) {
       return;
@@ -4409,6 +5855,162 @@ class WorkStore {
       );
     }
     if (g.reasoningRows.isNotEmpty) g.placeholder = false;
+  }
+
+  /// 块 liveKey 的统一构造:无 session / owner / step 时返回 null(旧 host、
+  /// 无主 turn),渲染层退化为只看 durable 行。
+  String? _blockKey(String sid, String? owner, String kind, int? step) {
+    if (sid.isEmpty || owner == null || step == null) return null;
+    return '$sid:$owner:$kind:$step';
+  }
+
+  /// 需求 A4:把回合组重排成分层内容段(契约 #1)。每次 _refold 尾部全量重建:
+  /// · reasoningRows + toolRows 按 step 归并为**过程块** [WorkProcessBlock]
+  ///   (同 step 内 durable 按 seq;seq<0 保持插入序且 reasoning 先于 tool);
+  /// · notes 全量进**次级输出段** [WorkSecondaryOutput](不排除 !hasToolCall
+  ///   ——open 期正文不消失);次级输出不可折叠,没有展开态;
+  /// · 有过程、无同 step note 且块 notifier 非空的 step 生成 synthetic 次级段;
+  /// · durable 文本定稿的 step 标记 durable,并把 notifier 单调提升到不短于
+  ///   durable(之后同 step 的 live delta 由 [_flushStreamBuffer] 丢弃);
+  /// · durable 行带 step 时回填同 owner 下 step==null 的 live 行(不覆盖非空);
+  /// · **相邻过程块合并**:两个过程块之间没有次级输出隔断时并成一个块(块内
+  ///   按 [WorkProcessBlockPart] 逐 step 保留 rows 与 live 键),块 id 固定为
+  ///   组内第一个 step——流式追加 step 时 id 不变,展开态稳定;
+  /// · 空段不生成;段 id `p<step>` / `s<step>`,顺序最旧→最新(step 升序)。
+  void _rebuildBlocks(WorkTurnGroup g) {
+    final sid = subscribedId.value ?? '';
+    final owner = _liveSegmentOwner(g);
+    // 1) durable → live 的 step 回填。live 行通常紧跟其 durable 兄弟之后,
+    //    顺序即上下文;只补 null,已有非空 step 一律不动。
+    int? lastDurableStep;
+    for (final r in [...g.reasoningRows, ...g.toolRows, ...g.notes]) {
+      if (r.seq != null && r.seq! >= 0) {
+        if (r.step != null) lastDurableStep = r.step;
+      } else if (r.step == null && lastDurableStep != null) {
+        r.step = lastDurableStep;
+      }
+    }
+    // 2) 过程块:reasoning 先于 tool 的插入序,durable 行再按 seq 排。
+    final process = <int?, List<WorkItem>>{};
+    final order = <WorkItem, int>{};
+    var seqOrder = 0;
+    for (final r in g.reasoningRows) {
+      order[r] = seqOrder++;
+      (process[r.step] ??= []).add(r);
+    }
+    for (final r in g.toolRows) {
+      order[r] = seqOrder++;
+      (process[r.step] ??= []).add(r);
+    }
+    for (final rows in process.values) {
+      rows.sort((a, b) {
+        final aDurable = a.seq != null && a.seq! >= 0;
+        final bDurable = b.seq != null && b.seq! >= 0;
+        if (aDurable != bDurable) return aDurable ? -1 : 1;
+        if (aDurable && bDurable && a.seq != b.seq) {
+          return a.seq!.compareTo(b.seq!);
+        }
+        return (order[a] ?? 0).compareTo(order[b] ?? 0);
+      });
+    }
+    // 3) 次级输出段:notes 全量按 step 归组,保持事件顺序。
+    final secondary = <int?, List<WorkItem>>{};
+    for (final n in g.notes) {
+      (secondary[n.step] ??= []).add(n);
+    }
+    // 4) synthetic 次级段:该 step 有 live 工具过程但 durable 正文还没到。
+    final syntheticSteps = <int>{};
+    if (owner != null) {
+      final prefix = '$sid:$owner:';
+      for (final key in _processStepKeys) {
+        if (!key.startsWith(prefix)) continue;
+        final step = int.tryParse(key.substring(prefix.length));
+        if (step == null || secondary.containsKey(step)) continue;
+        final notifier = _liveBlockText['$sid:$owner:t:$step'];
+        if (notifier == null || notifier.value.isEmpty) continue;
+        syntheticSteps.add(step);
+      }
+    }
+    // 5) durable 文本定稿:提升 notifier(只长不短)并标记 durable。
+    void settleDurable(int? step, String kind, Iterable<WorkItem> rows) {
+      final key = _blockKey(sid, owner, kind, step);
+      if (key == null) return;
+      final durable = rows
+          .where((r) => r.seq != null && r.seq! >= 0 && r.text.isNotEmpty)
+          .map((r) => r.text)
+          .join('\n');
+      if (durable.isEmpty) return;
+      // durable 非空即定稿:即便 live notifier 还没建立(durable 先于 live 的
+      // 顺序也要覆盖),先标记该 step——此后迟到的 live delta 一律丢弃,避免
+      // 「durable 行 + live notifier」两份文本同时渲染(契约 #1)。
+      _durableBlockSteps.add('$sid:$owner:$step');
+      final notifier = _liveBlockText[key];
+      if (notifier == null) return;
+      if (durable.length > notifier.value.length) notifier.value = durable;
+    }
+
+    for (final entry in process.entries) {
+      settleDurable(
+        entry.key,
+        'r',
+        entry.value.where((r) => r.kind == 'reasoning'),
+      );
+    }
+    for (final entry in secondary.entries) {
+      settleDurable(entry.key, 't', entry.value);
+    }
+    // 6) 按 step 升序交替装配:过程块在前、次级输出段在后。
+    final steps = <int?>{
+      ...process.keys,
+      ...secondary.keys,
+      ...syntheticSteps,
+    }.toList()..sort((a, b) => (a ?? -1).compareTo(b ?? -1));
+    final segments = <WorkSegment>[];
+    for (final step in steps) {
+      final processRows = process[step];
+      if (processRows != null && processRows.isNotEmpty) {
+        final hasReasoning = processRows.any((r) => r.kind == 'reasoning');
+        final part = WorkProcessBlockPart(
+          step: step,
+          rows: processRows,
+          liveKey: hasReasoning ? _blockKey(sid, owner, 'r', step) : null,
+        );
+        final prev = segments.isEmpty ? null : segments.last;
+        if (prev is WorkProcessBlock) {
+          // 7) 相邻过程块合并:次级输出是分隔符,不参与合并。合并块 id 固定
+          //    为组内第一个 step(`p<首个 step>`),流式过程中后续 step 追加
+          //    进 parts 不改变 id——展开态键 `<sid>:<groupKey>#<blockId>` 因此
+          //    在整条流里稳定,用户展开的块不会因新 step 到来而收起。
+          segments[segments.length - 1] = WorkProcessBlock(
+            id: prev.id,
+            step: prev.step,
+            parts: [...prev.parts, part],
+          );
+        } else {
+          segments.add(
+            WorkProcessBlock(
+              id: 'p${step ?? 'n'}',
+              step: step,
+              parts: [part],
+            ),
+          );
+        }
+      }
+      final secondaryRows = secondary[step];
+      final synthetic = syntheticSteps.contains(step);
+      if ((secondaryRows != null && secondaryRows.isNotEmpty) || synthetic) {
+        segments.add(
+          WorkSecondaryOutput(
+            id: 's${step ?? 'n'}',
+            step: step,
+            rows: secondaryRows ?? const [],
+            liveKey: _blockKey(sid, owner, 't', step),
+            synthetic: synthetic,
+          ),
+        );
+      }
+    }
+    g.segments = segments;
   }
 
   /// 需求3:归档 map 的测试观测口(私有字段无法被 test 直接引用)。
@@ -4602,8 +6204,60 @@ class WorkStore {
 
   bool isGroupExpanded(WorkTurnGroup g) => isTurnExpanded(g);
 
+  /// 需求 A4:块展开态(默认收起)。键 `<sid>:<groupKey>#<blockId>`;占位组
+  /// 交接成 `t<turn>` 后块展开态允许丢失(契约 #2,默认收起即可)。
+  ///
+  /// **只有过程块(思考链 + 工具调用,id 前缀 `p`)可折叠**——次级输出段
+  /// ([WorkSecondaryOutput],id 前缀 `s`)没有展开态,直接列在主折叠里面,
+  /// 只被主折叠收起隐藏(需求 A4 问题 2 修正)。传入次级输出段 id 一律
+  /// 返回 false / 写入被忽略,避免攒下永远不生效的僵尸展开态。
+  bool isBlockExpanded(String groupKey, String blockId) =>
+      _isProcessBlockId(blockId) &&
+      (_blockExpand['${subscribedId.value ?? ''}:$groupKey#$blockId'] ?? false);
+
+  /// 块头 tap:只写内存(组每次 refold 重建,展开态必须挂在 store 上)。
+  /// 次级输出段 id 被忽略(不可折叠)。
+  void setBlockExpanded(String groupKey, String blockId, bool expanded) {
+    if (!_isProcessBlockId(blockId)) return;
+    _blockExpand['${subscribedId.value ?? ''}:$groupKey#$blockId'] = expanded;
+    _publishItems();
+  }
+
+  /// 过程块 id 判定(`p<step>` / `pn`)。次级输出段 `s<step>` 不可折叠。
+  static bool _isProcessBlockId(String blockId) =>
+      blockId.startsWith('p');
+
+  /// 主折叠 tap(契约 #2 扩展):
+  /// · 写 `<sid>:<groupKey>`;本地发送占位组(`localRequestId != null`)且
+  ///   turn 已知时同时写 `<sid>:t<turn>`——占位组换键成 durable 回合后展开
+  ///   态不丢;
+  /// · 收起时按 `<sid>:<groupKey>#` 与 `<sid>:t<turn>#` 两个前缀清**过程块**
+  ///   展开态(主折叠收起 = 所有次级折叠自动重置为收起,需求 A5)。次级输出
+  ///   段不可折叠,没有展开态,随主折叠整体隐藏;
+  /// · 只 publish 一次。
   void setTurnExpanded(String groupKey, bool expanded) {
+    final sid = subscribedId.value ?? '';
     _turnExpand[_turnExpandKey(groupKey)] = expanded;
+    WorkTurnGroup? target;
+    for (final r in items.value) {
+      if (r.kind == 'turnGroup' && r.group?.key == groupKey) {
+        target = r.group;
+        break;
+      }
+    }
+    if (expanded &&
+        target != null &&
+        target.localRequestId != null &&
+        target.turn != null) {
+      _turnExpand['$sid:t${target.turn}'] = true;
+    }
+    if (!expanded) {
+      final prefixes = <String>['$sid:$groupKey#'];
+      if (target?.turn != null) prefixes.add('$sid:t${target!.turn}#');
+      _blockExpand.removeWhere(
+        (k, _) => prefixes.any((p) => k.startsWith(p)),
+      );
+    }
     _publishItems();
   }
 
@@ -5155,6 +6809,20 @@ class WorkStore {
     final groupable = isCommand || explicitKind == 'skill';
     final effectiveGroupId = explicitGroup ?? (groupable ? rid : null);
     final effectiveOrdinal = clientOrdinal ?? (groupable ? 0 : null);
+    // Where this send lands: while the agent runs (and the host speaks the
+    // pending-queue protocol) an ordinary prompt is queued after the current
+    // turn; an explicit steer is injected into it. Otherwise it is a normal
+    // transcript message. The host still decides what `mode:'queue'` means —
+    // this only governs the LOCAL presentation (no premature bubble).
+    // modelBusy (not agentRunning) is deliberate: the latter blinks false
+    // between tool steps, and a tap in that gap must still read as "running".
+    // Slash commands never enter the host queue (they execute immediately via
+    // CommandRuntime and produce no queue item) — keep them transcript-only.
+    final placement = !hostSupportsQueue || isCommand
+        ? 'transcript'
+        : modelBusy
+        ? (mode == 'steer' ? 'steering' : 'queued')
+        : 'transcript';
     // remember the local send order BEFORE any await: send() is called
     // sequentially by the composer and the order is what anchors a still-
     // pending block against durable rows from later sends. A repeated
@@ -5167,6 +6835,7 @@ class WorkStore {
         groupId: effectiveGroupId,
         ordinal: effectiveOrdinal,
         slashKind: explicitKind ?? (isCommand ? 'command' : null),
+        placement: placement,
       ),
     );
     if (_clientSends.length > _clientSendsCap) {
@@ -5206,8 +6875,9 @@ class WorkStore {
     // reasoning step (and the first tool call) folds into — without it the
     // first thought streamed unprotected and the first text delta put an
     // unattributed white bubble on screen. Commands never create one: they are
-    // not model turns.
-    if (!isCommand) {
+    // not model turns. Queued sends never create one either: they have no
+    // turn until the host actually starts running them.
+    if (!isCommand && placement != 'queued') {
       _pendingProcessGroups.putIfAbsent(
         rid,
         () => WorkTurnGroup(
@@ -5289,6 +6959,13 @@ class WorkStore {
           true, // surface the host's rejection reason (e.g. archived session)
     );
     if (data == null || data['ok'] != true) {
+      // A queued send whose ack got lost is NOT failed when the host already
+      // listed the item — the queue itself is the confirmation.
+      if (data == null &&
+          placement == 'queued' &&
+          _hostQueue.items.any((i) => i.requestId == rid)) {
+        return null;
+      }
       final r = _pendingRows[rid];
       if (r != null) r.sendState = 'failed';
       // A timeout is ambiguous: the host may already have persisted the prompt.
@@ -5369,7 +7046,26 @@ class WorkStore {
       return;
     }
     row.sendState = 'sending';
-    if (row.kind != 'command') {
+    // Same placement rule as send(): a failed queued row retried while the
+    // agent still runs stays queued (no bubble); retried while idle it goes
+    // back to a normal transcript send. Commands always stay transcript.
+    final placement = !hostSupportsQueue || row.kind == 'command'
+        ? 'transcript'
+        : modelBusy
+        ? 'queued'
+        : 'transcript';
+    final meta = _clientSends[rid];
+    if (meta != null) {
+      _clientSends[rid] = _ClientSendMeta(
+        sessionKey: meta.sessionKey,
+        seq: meta.seq,
+        groupId: meta.groupId,
+        ordinal: meta.ordinal,
+        slashKind: meta.slashKind,
+        placement: placement,
+      );
+    }
+    if (row.kind != 'command' && placement != 'queued') {
       _pendingProcessGroups.putIfAbsent(
         rid,
         () => WorkTurnGroup(
@@ -5464,12 +7160,73 @@ class WorkStore {
   Future<String?> cancel() async {
     final sid = subscribedId.value;
     if (sid == null) return '未进入会话';
-    final data = await _request({
-      'type': 'work_cancel',
+    cancelPending.value = true;
+    try {
+      final data = await _request({
+        'type': 'work_cancel',
+        'sessionId': sid,
+      }, timeout: const Duration(seconds: 15));
+      if (data == null) return '停止失败';
+      // An interrupt pauses the host queue: nothing queued fires while the
+      // user decides. Optimistically mirror it (the host also pushes
+      // queue_state, which is authoritative).
+      if (_hostQueue.queuedCount > 0) {
+        _hostQueue = _hostQueue.copyWith(paused: true, running: false);
+        _publishQueue();
+      }
+      return null;
+    } finally {
+      cancelPending.value = false;
+    }
+  }
+
+  // ── pending queue actions ─────────────────────────────────────────────────
+
+  /// Shared shell for the `queue_*` request frames: 15s timeout, host reason
+  /// surfaced as the returned error text (null = accepted).
+  Future<String?> _queueOp(
+    String type, {
+    String? itemId,
+    String? text,
+    String failText = '操作失败',
+  }) async {
+    if (!hostSupportsQueue) return '当前接收端不支持待发送队列';
+    final sid = subscribedId.value;
+    if (sid == null) return '未进入会话';
+    final res = await _request({
+      'type': type,
       'sessionId': sid,
-    }, timeout: const Duration(seconds: 15));
-    if (data == null) return '停止失败';
+      if (itemId != null) 'itemId': itemId,
+      if (text != null) 'text': text,
+    }, timeout: const Duration(seconds: 15), statusFrame: true);
+    if (res == null) return failText;
+    if (res['ok'] == false) return res['reason']?.toString() ?? failText;
     return null;
+  }
+
+  /// Ask the host for a fresh `queue_state` (also used on same-session
+  /// re-entry — multi-device changes are otherwise only broadcast-driven).
+  Future<String?> queueRefresh() =>
+      _queueOp('queue_req', failText: '刷新队列失败');
+
+  /// Replace the text of a queued item (attachments are host-retained; the
+  /// caller checks [hostSupportsQueueEditAttachments] first).
+  Future<String?> queueEdit(String itemId, String text) =>
+      _queueOp('queue_edit', itemId: itemId, text: text, failText: '编辑失败');
+
+  Future<String?> queueRemove(String itemId) =>
+      _queueOp('queue_remove', itemId: itemId, failText: '删除失败');
+
+  /// Send one queued item now: an explicit steer while the model runs, or an
+  /// ordinary send when the queue is paused/idle.
+  Future<String?> queueSendNow(String itemId) =>
+      _queueOp('queue_send_now', itemId: itemId, failText: '发送失败');
+
+  /// Resume a paused queue (explicit「继续」; a new ordinary send also resumes
+  /// it host-side).
+  Future<String?> queueResume() async {
+    if (!hostSupportsQueueResume) return '当前接收端不支持恢复队列';
+    return _queueOp('queue_resume', failText: '继续失败');
   }
 
   Future<String?> selectModel(
@@ -5596,6 +7353,150 @@ class WorkStore {
     if (parsed.isEmpty) return null;
     sessionStats.value = parsed;
     return parsed;
+  }
+
+  /// 需求5:子代理列表拉取(6 秒超时;入口 sheet 预取与二级弹层刷新复用同一
+  /// in-flight Future,同 [loadSessionStats] 规则)。旧 host 对未知类型静默丢
+  /// 弃 → 超时返回 null 且 [subagents] 保持原值(null 时 UI 走本地兜底);未
+  /// 进入会话同样返回 null。[force] 供二级弹层刷新按钮绕过复用。
+  ///
+  /// 帧名与 host 实现一致:`subagents_req`(ack data `{subagents,
+  /// parentAvailable?}`),广播是 `subagents`。
+  Future<List<WorkSubagent>?>? _subagentsInflight;
+  Future<List<WorkSubagent>?> loadSubagents({bool force = false}) {
+    if (force) _subagentsInflight = null;
+    return _subagentsInflight ??= _loadSubagentsNow().whenComplete(
+      () => _subagentsInflight = null,
+    );
+  }
+
+  Future<List<WorkSubagent>?> _loadSubagentsNow() async {
+    final sid = subscribedId.value;
+    if (sid == null) return null;
+    final data = await _request({
+      'type': 'subagents_req',
+      'sessionId': sid,
+    }, timeout: const Duration(seconds: 6));
+    if (data == null || data['ok'] == false) return null;
+    if (subscribedId.value != sid) return null; // 期间已切走会话
+    final parsed = _parseSubagents(data['subagents']);
+    if (parsed == null) return null; // 没带列表:保持原值,不误清空
+    subagents.value = parsed;
+    return parsed;
+  }
+
+  /// `subagents` 数组 → [WorkSubagent] 列表。非 List 返回 null(缺字段 ≠
+  /// 空列表);逐行防御:缺 id 跳过、重复 id 去重,其余字段容错。
+  List<WorkSubagent>? _parseSubagents(Object? raw) {
+    if (raw is! List) return null;
+    final out = <WorkSubagent>[];
+    final seen = <String>{};
+    for (final r in raw) {
+      final row = WorkSubagent.tryParse(r);
+      if (row == null || !seen.add(row.id)) continue;
+      out.add(row);
+    }
+    return WorkSubagent.sorted(out);
+  }
+
+  /// 需求5:标准子代理工具名 —— `subagent` / `subagent_fork`(dsh 没有叫
+  /// `task` 的模型工具;`task_board_*` 是待办板,不算)。`task` 保留为兼容名。
+  static bool isSubagentToolName(String name) {
+    final n = name.toLowerCase();
+    return n.contains('subagent') || n == 'task';
+  }
+
+  /// 需求5:旧 host 兜底 —— 从已折叠的 [WorkItem] 列表里抽子代理行。
+  ///
+  /// 数据来自两个形态:回合组行的 `group.toolRows`(带 `group.open` 判活)与
+  /// 平铺的 `kind == 'tool'` 行(无组可依,只能看 [agentRunning])。`tool/result`
+  /// 的文本是 `started subagent <id>` 时只算「已提交后台」——continuable 模式
+  /// 下工具立即返回,**绝不能当完成**。
+  static List<WorkSubagent> extractSubagents(
+    List<WorkItem> items, {
+    bool agentRunning = false,
+  }) {
+    final out = <WorkSubagent>[];
+    final seen = <String>{};
+
+    void consider(WorkItem t, {required bool groupOpen, required bool flat}) {
+      final name = t.toolName ?? '';
+      if (!isSubagentToolName(name)) return;
+      final callId = (t.callId ?? '').trim();
+      final id = callId.isNotEmpty ? callId : t.key;
+      if (!seen.add(id)) return;
+      final WorkSubagentState state;
+      if (t.toolOk == null) {
+        // 没有结果:回合组还开着 → 运行中;组已闭合/平铺行 → 已结束
+        // (平铺且 agent 还在跑 = 进行中)。
+        state = flat
+            ? (agentRunning
+                  ? WorkSubagentState.running
+                  : WorkSubagentState.ended)
+            : (groupOpen
+                  ? WorkSubagentState.running
+                  : WorkSubagentState.ended);
+      } else if (t.toolOk == true) {
+        final r = (t.resultText ?? '').trimLeft();
+        state =
+            (r.startsWith('started subagent ') ||
+                r.startsWith('started background subagent job '))
+            ? WorkSubagentState.started
+            : WorkSubagentState.done;
+      } else {
+        state = WorkSubagentState.failed;
+      }
+      out.add(
+        WorkSubagent(
+          id: id,
+          label: _subagentLabelFromCall(t, name, id),
+          state: state,
+          toolName: name,
+          seq: t.seq,
+        ),
+      );
+    }
+
+    for (final row in items) {
+      if (row.kind == 'turnGroup' && row.group != null) {
+        final open = row.group!.open;
+        for (final t in row.group!.toolRows) {
+          consider(t, groupOpen: open, flat: false);
+        }
+      } else if (row.kind == 'tool') {
+        consider(row, groupOpen: false, flat: true);
+      }
+    }
+    return WorkSubagent.sorted(out);
+  }
+
+  /// 本地兜底行的标题:arguments(JSON 字符串)依次取
+  /// description → name → prompt 首行,再退 toolName → callId 前 8 位。
+  static String _subagentLabelFromCall(
+    WorkItem row,
+    String toolName,
+    String id,
+  ) {
+    String? pick;
+    final args = row.argsText;
+    if (args != null && args.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(args);
+        if (decoded is Map) {
+          for (final key in const ['description', 'name', 'prompt']) {
+            final v = decoded[key];
+            if (v is String && v.trim().isNotEmpty) {
+              pick = v.split('\n').first;
+              break;
+            }
+          }
+        }
+      } catch (_) {
+        // arguments 不是合法 JSON:继续走 toolName 兜底,不抛。
+      }
+    }
+    final label = pick ?? (toolName.isEmpty ? null : toolName);
+    return WorkSubagent.cleanLabel(label, id);
   }
 
   /// PermissionSnapshot(ack data)→ [WorkPermissionState];缺 options 字段视为

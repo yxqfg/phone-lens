@@ -35,6 +35,12 @@ final ValueNotifier<void Function(Uint8List bytes, String name)?> pendingWorkCap
 /// websocket (settings page + work screen read it; WorkSocket writes it).
 final ValueNotifier<LensLinkState> globalWorkLink = ValueNotifier<LensLinkState>(LensLinkState.disconnected);
 
+/// 返回键把 App 挪到后台时递增。取景页监听它并立即挂起相机 + 停推流——不依赖
+/// AppLifecycleState 时序（moveTaskToBack 的 paused 事件在个别 ROM 上会晚到或
+/// 被吞），保证「退到桌面 = 摄像头关闭」。只有 main.dart 的 PopScope 后台分支
+/// 会写它；每次 +1 都是一次新请求（值本身没有语义）。
+final ValueNotifier<int> cameraSuspendRequests = ValueNotifier<int>(0);
+
 /// Result of the latest update check (startup or manual): a newer release is
 /// available. Drives the amber "有更新!" badge on Settings → 检查更新, which
 /// must flip live while the settings screen is open (the startup check lands

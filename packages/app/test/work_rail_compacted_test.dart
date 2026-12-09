@@ -87,8 +87,8 @@ void main() {
     });
   });
 
-  group('裁剪后接入刻度归组', () {
-    test('压缩前的回合不再产生刻度，压缩后的回合各自成颗', () {
+  group('裁剪后接入轮次列表(workRounds)', () {
+    test('压缩前的回合不再产生轮次,压缩后的 user 行各自成轮', () {
       final items = [
         _user('u1', seq: 1),
         _assistant('a1', seq: 2),
@@ -96,34 +96,47 @@ void main() {
         _assistant('a2', seq: 4),
         _user('u3', seq: 5),
       ];
-      double heightOf(String key) => 10;
 
-      final before = workRailTurnGroups(items, '', heightOf);
-      // u1(含 a1) + c1(含 a2) + u3 = 3 颗；这是关掉子设置时的全量基线
-      expect(before.length, 3, reason: '关掉子设置时的基线：全量归组');
-      expect(before.first.$2, 'u1');
+      final before = workRounds(items);
+      // u1 + u3 = 2 轮；这是关掉子设置时的全量基线
+      expect(before, hasLength(2), reason: '关掉子设置时的基线：全量轮次');
+      expect(before.first.key, 'u1');
+      expect(before.first.seq, 1);
+      expect(before.first.itemIndex, 0);
 
       final start = workRailCompactedStartIndex(items);
       expect(start, 2, reason: '压缩标记行下标');
-      final after = workRailTurnGroups(items.sublist(start), '', heightOf);
-      // c1(含 a2) + u3；压缩前的 u1/a1 不再占刻度
-      expect(after.length, 2, reason: '压缩标记 + 压缩后的新回合');
-      expect(after.first.$2, 'c1', reason: '首颗锚行是压缩标记本身');
-      expect(after.first.$1, 20, reason: '压缩标记 + a2 的高度都计入该颗');
-      expect(after.any((g) => g.$2 == 'u1' || g.$2 == 'a1'), isFalse,
-          reason: '压缩前的行不再出现在刻度序列里');
+      final after = workRounds(items, skipCompacted: true);
+      // 压缩后的 user 行只有 u3；压缩前的 u1 不再进轮次列表
+      expect(after, hasLength(1), reason: '压缩前的回合不再出现在轮次列表');
+      expect(after.single.key, 'u3', reason: '首轮锚行是压缩后的第一个 user 行');
+      expect(after.single.itemIndex, 4, reason: 'itemIndex 是全量 items 下标(跳转寻址用)');
+      expect(after.any((r) => r.key == 'u1' || r.key == 'a1'), isFalse,
+          reason: '压缩前的行不再出现在轮次序列里');
     });
 
-    test('压缩在同一回合内不重复切颗（连续命令合并且不丢流式高度）', () {
+    test('压缩标记后没有 user 行 → 空结果回退 turnGroup 行', () {
       final items = [
         _user('u1', seq: 1),
         _compact('c1', seq: 2, name: 'compact'),
+        WorkItem(key: 'w2', kind: 'turnGroup', seq: 3),
       ];
-      double heightOf(String key) => 10;
-      final start = workRailCompactedStartIndex(items);
-      final groups = workRailTurnGroups(items.sublist(start), 'streaming text', heightOf);
-      expect(groups.length, 1, reason: '压缩行与其后的流式行合并为一颗');
-      expect(groups.first.$1, 20, reason: '压缩行 + 流式行高度都计入');
+      final rounds = workRounds(items, skipCompacted: true);
+      expect(rounds, hasLength(1), reason: '无 user 行时回退 turnGroup');
+      expect(rounds.single.key, 'w2');
+      expect(rounds.single.itemIndex, 2);
+    });
+
+    test('连发用户消息各自成轮(不再合并);空文本轮次保留由 UI 显示「（空消息）」', () {
+      final items = [
+        _user('u1', seq: 1),
+        _user('u2', seq: 2),
+        WorkItem(key: 'u3', kind: 'user', seq: 3),
+      ];
+      final rounds = workRounds(items);
+      expect(rounds.map((r) => r.key), ['u1', 'u2', 'u3'],
+          reason: 'A1:每条 user 行都是一轮(旧刻度版的连发合并规则已删除)');
+      expect(rounds.last.text, isEmpty);
     });
   });
 }

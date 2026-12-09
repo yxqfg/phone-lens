@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/api.dart';
+import 'core/background_service.dart';
 import 'core/global_link.dart';
+import 'core/notification_service.dart';
 import 'core/routes.dart';
 import 'core/update_check.dart';
 import 'core/upload_queue.dart';
@@ -12,6 +16,7 @@ import 'features/history/history_screen.dart';
 import 'features/pair/pair_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/work/work_screen.dart';
+import 'features/work/work_store.dart';
 import 'ui/breakpoints.dart';
 import 'ui/focus.dart';
 import 'ui/theme_tokens.dart';
@@ -29,6 +34,14 @@ Future<void> main() async {
   // restore the on-disk upload queue and resume any shots a previous session
   // left behind — before the first frame, so the badge is correct immediately
   await UploadQueue.instance.init(store);
+  // 通知桥先就绪：冷启动点击通知的 sessionId 要在首帧后立刻能取走；
+  // 会话完成提醒服务同时订阅 WorkStore 的完成事件（A6）。
+  await NotificationBridge.instance.init();
+  WorkNotificationService.instance.init(
+    store: store,
+    events: WorkStore.instance.sessionDoneEvents,
+    subscribedId: WorkStore.instance.subscribedId,
+  );
   // periodic send-history wipe selected by the user (startup / daily / …)
   await store.maybeAutoCleanHistory();
   // Seed the theme-mode notifier from prefs BEFORE the first frame, so the
@@ -36,6 +49,12 @@ Future<void> main() async {
   // (the top-level notifier can't read the store by itself — see its doc).
   globalThemeMode.value = store.themeMode;
   runApp(LensApp(store: store));
+  // 首帧后再碰原生后台服务：此时 FlutterEngine 已可处理 MethodChannel，
+  // 也避免启动关键路径被系统弹窗/服务启动拖慢。
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    BackgroundService.instance.init(store);
+    NotificationBridge.instance.consumeInitialTap();
+  });
 }
 
 /// R6 theme mapping: persisted string ('system'/'light'/'dark') → ThemeMode.
@@ -109,7 +128,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tab = 0;
   bool _updateDialogShown = false;
 
@@ -138,11 +157,19 @@ class _HomeScreenState extends State<HomeScreen> {
     _updateDialogShown = false;
   }
 
-  void _refresh() => setState(() {});
+  void _refresh() {
+    // 设置页改了「后台活动」：把前台服务同步到新状态（启动/停止）。
+    // 走 BackgroundService.sync 自己的单飞去抖：设置子页已经调过一次，这里
+    // 再调会叠成两次原生往返（isRunning + start/stop），而两次调用之间
+    // 偏好可能又被改了——旧实现里第二个调用读到的已经是新值，纯粹是白跑。
+    unawaited(BackgroundService.instance.sync(widget.store));
+    setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _maybeAutoCheckUpdate();
     // Programmatic tab switches (e.g. the work composer arming a capture then
     // flipping to/from the viewfinder) drive homeTab directly — mirror it into
@@ -153,8 +180,20 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     homeTab.removeListener(_onHomeTab);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    // 每次回前台都再拉一次冷启动点击（原生取走即清空，幂等）：热启动时
+    // sessionTap 走 invokeMethod，但 Activity 重建/引擎未就绪的竞态下可能
+    // 漏掉——这里兜底（契约 #5）。顺便把前台服务状态对齐（被系统杀掉后
+    // 回前台能重新拉起）。
+    NotificationBridge.instance.consumeInitialTap();
+    BackgroundService.instance.sync(widget.store);
   }
 
   void _onHomeTab() {
@@ -165,6 +204,59 @@ class _HomeScreenState extends State<HomeScreen> {
       dismissKeyboard();
       setState(() => _tab = i);
     }
+  }
+
+  /// 返回键语义（A6）：后台活动开启且已配对时，系统返回不退出 App，而是把
+  /// 任务挪到后台——连接与会话继续跑，用户下次回来仍是原界面。关闭后台
+  /// 活动时保持系统默认（返回即退出）。
+  ///
+  /// 卡顿根因（2026-12-06 用户反馈"打开后台活动卡两秒"）：旧实现按条件
+  /// **整体替换** child（后台关 → `return child;`；后台开 → `return PopScope
+  /// (child: ...)`）。开关一拨，HomeScreen 下的 element 结构从
+  /// `Scaffold` 变成 `PopScope > Scaffold`，类型不匹配会让整棵子树被
+  /// deactivate + 重新 inflate——IndexedStack 里取景页、工作页的 State
+  /// 连同相机控制器、工作 WebSocket 全部销毁重建，相机重新 initialize
+  /// 正好是秒级耗时，用户看到的就是"卡两秒然后一切正常"。现在 PopScope
+  /// **常驻**，只让 `canPop` 跟着偏好取值：结构永远不变，行为与旧实现
+  /// 完全一致（后台关 → canPop=true，系统默认退出）。
+  ///
+  /// 问题 9（2026-12-07 用户反馈"从会话页按返回键，闪一下直接退出 App"）：
+  /// 工作页的会话切换**不是路由**——`WorkScreen.build` 按 `subscribedId`
+  /// 是否有值在 `_SessionList` / `_ChatView` 之间换 widget，全程没有
+  /// `Navigator.push`，路由栈上始终只有 HomeScreen 这一个路由。会话页自带
+  /// 一层 `PopScope(canPop: false)`（work_screen.dart），而 SDK 的
+  /// `ModalRoute.onPopInvokedWithResult` 会**遍历调用 `_popEntries` 里每一个
+  /// entry 的回调**、不区分是谁否决了 pop——于是按一次返回键，内外两层
+  /// 回调**同时触发**：内层 `_leaveSession()` 退回会话列表（用户看到的
+  /// "闪一下"），外层 `moveTaskToBack()` 把整个 App 挪到后台（"直接退出
+  /// App"）。所以外层在会话页开着时必须**让位**：该按键已被内层消费成
+  /// "退回会话列表"，外层再动就是把同一次按键用两遍。
+  ///
+  /// 让位依赖 `_popEntries` 的遍历顺序 = 注册顺序（`Set<PopEntry>` 为
+  /// LinkedHashSet）：外层 PopScope 在 widget 树更浅处，`didChangeDependencies`
+  /// 早于内层执行 → 外层注册在先、回调先跑 → 此刻内层的 `_leaveSession()`
+  /// 还没把 `subscribedId` 清成 null，让位成立。顺序一旦反过来（外层后跑）
+  /// 就会读到 null 而误退后台——该隐式依赖由 test/work_back_key_test.dart
+  /// 固定并断言，不可只靠推理。
+  Widget _wrapPopScope(Widget child) {
+    final keepAlive =
+        widget.store.backgroundActivityEnabled && widget.store.server != null;
+    return PopScope(
+      canPop: !keepAlive,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        // 会话页开着时：内层 PopScope 已把这次返回键消费为「退回会话列表」。
+        // 外层必须让位——否则同一个按键会同时触发 moveTaskToBack，表现成
+        // 「闪一下直接退出 App」。只读 notifier 当前值，不触发 rebuild。
+        if (WorkStore.instance.subscribedId.value != null) return;
+        // 返回键 = 把任务挪到后台：立刻让取景页关相机 + 停推流（requirement
+        // #2）。不等 AppLifecycleState.paused——个别 ROM 上它晚到甚至不派发，
+        // 摄像头会在后台继续开着。只有这条真正退后台的分支递增。
+        cameraSuspendRequests.value++;
+        BackgroundService.instance.moveTaskToBack();
+      },
+      child: child,
+    );
   }
 
   @override
@@ -223,7 +315,7 @@ class _HomeScreenState extends State<HomeScreen> {
       MediaQuery.sizeOf(context).width,
       MediaQuery.sizeOf(context).height,
     )) {
-      return Scaffold(
+      return _wrapPopScope(Scaffold(
         body: Row(
           children: [
             NavigationRail(
@@ -245,9 +337,9 @@ class _HomeScreenState extends State<HomeScreen> {
             Expanded(child: IndexedStack(index: _tab, children: pages)),
           ],
         ),
-      );
+      ));
     }
-    return Scaffold(
+    return _wrapPopScope(Scaffold(
       body: IndexedStack(index: _tab, children: pages),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
@@ -264,6 +356,6 @@ class _HomeScreenState extends State<HomeScreen> {
         },
         destinations: destinations,
       ),
-    );
+    ));
   }
 }

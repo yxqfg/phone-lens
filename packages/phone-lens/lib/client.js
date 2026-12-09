@@ -125,6 +125,28 @@ window.__ModuleLoader__.load({
 		const APP_GITHUB = "https://github.com/yxqfg/phone-lens/releases/latest/download/app-release.apk";
 		const h = react.createElement;
 
+		// ── version display (H2) ─────────────────────────────────────────────
+		// The HOST is the source of truth for the normalization rule (see
+		// src/server/update-check.ts normalizeVersion): trim, drop one leading
+		// v/V, cut "+build", keep the first three dotted segments, pad with 0,
+		// non-numeric = 0. Gitee release tags already carry a "v" (v1.2.3), so
+		// the old raw "v" + latest template rendered "vv1.2.3" — every version
+		// goes through these two helpers now, and equality compares verKey.
+		function verKey(v) {
+			const raw = String(v == null ? "" : v).trim().replace(/^[vV]/, "").split("+")[0];
+			if (!raw) return "";
+			const seg = raw
+				.split(".")
+				.slice(0, 3)
+				.map((s) => (/^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : "0"));
+			while (seg.length < 3) seg.push("0");
+			return seg.join(".");
+		}
+		function verLabel(v) {
+			const k = verKey(v);
+			return k ? "v" + k : "";
+		}
+
 		// ── styles ────────────────────────────────────────────────────────────
 		const styleSheet = document.createElement("style");
 		styleSheet.id = `${NS}/overlay.css`;
@@ -170,6 +192,7 @@ window.__ModuleLoader__.load({
 .lm-qr img { width: 148px; height: 148px; image-rendering: pixelated; background: #fff; border-radius: 6px; }
 .lm-qr .code { font-size: 16px; letter-spacing: .18em; }
 .lm-qr .hint { font-size: 10px; color: #7d8da0; text-align: center; line-height: 1.45; }
+.lm-qr-title { font-size: 13px; color: #dfe7ee; font-weight: 600; }
 .lm-qr a.lm-dl { display: block; margin-top: 4px; font-size: 11px; color: #3b7cb5; text-decoration: none; }
 .lm-qr a.lm-dl:hover { text-decoration: underline; }
 .lm-settings { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid #232c36; padding-top: 9px; }
@@ -414,6 +437,10 @@ window.__ModuleLoader__.load({
 				const [appQr, setAppQr] = useState(null); // app-download QR dialog payload (or {loading}/{fallback:true})
 				const [previewOff, setPreviewOff] = useState(false); // host says the phone's stream stopped (preview off on the phone)
 				const [previewOffline, setPreviewOffline] = useState(false); // host flagged the LINK itself dead (wifi drop, no frames AND no keepalive) — not a preview toggle
+				// 新增设备流程(H1):已连接时点「＋ 新增设备」进入扫码界面,仅暂停取景推流
+				const [addMode, setAddMode] = useState(false);
+				// host 广播:有窗口处于新增设备模式,取景帧已暂停(本窗口或其它窗口)
+				const [streamPaused, setStreamPaused] = useState(false);
 				const [settingsOpen, setSettingsOpen] = useState(false); // collapsible settings section under the main card
 				const [appSt, setAppSt] = useState(null); // {saveMode, saveDir, effectiveSaveDir} | null (null = host too old)
 				const [dirDraft, setDirDraft] = useState("");
@@ -428,6 +455,12 @@ window.__ModuleLoader__.load({
 				const dragRef = useRef(null); // active pointer drag { sx, sy, ox, oy, moved, id }
 				const clickGuard = useRef(false); // a finished drag must not toggle the panel via the trailing click
 			const lastQrCode = useRef(null); // last pairing code seen — detects auto rotation for the "已更新" flash
+			// 需求3: full payload of the last QR (host+port+code). A LAN address
+			// change keeps the same code but rewrites host/port, so compared for
+			// the "网络地址已变化" flash. lastQrFetchAt drives the stale re-fetch
+			// in the QR effect (panel reopened after Wi-Fi switch / sleep).
+			const lastQrPayload = useRef(null);
+			const lastQrFetchAt = useRef(0);
 			const wsRef = useRef(null);
 			const framesRef = useRef(0);
 			const rotRef = useRef(0);
@@ -436,6 +469,13 @@ window.__ModuleLoader__.load({
 			// `devices` STATE there read a stale first-render value and fired the
 			// QR-rotation flash on EVERY broadcast instead of only on growth
 			const lastDeviceCount = useRef(0);
+			// 新增设备流程:WS 回调只在 wsUrl 变化时重建,靠 ref 读取最新的 addMode
+			const addModeRef = useRef(false);
+			// 最近一次 devices 广播里的活动设备 id — addMode 下活动设备变化
+			// 即「新手机配对成功并接管」,自动退出扫码界面
+			const lastActiveId = useRef(null);
+			// 每次渲染同步 ref(onmessage/onopen 闭包不随渲染重建)
+			addModeRef.current = addMode;
 
 			const baseUrl = `http://127.0.0.1:${port}`;
 			const wsUrl = `ws://127.0.0.1:${port}/ws/view`;
@@ -484,7 +524,19 @@ window.__ModuleLoader__.load({
 					}
 					ws.binaryType = "arraybuffer";
 					wsRef.current = ws;
-					ws.onopen = () => setFlash("");
+					ws.onopen = () => {
+						setFlash("");
+						// 需求3: a reconnect (sleep wake / network blip) may have
+						// missed the network_changed broadcast while we were away.
+						// A read-only GET; never rotates the pairing code.
+						void refreshQr();
+						// 重连时若仍停留在新增设备界面:host 可能已随上一个 view 断开
+						// 复位了暂停/模式标志,这里重新声明一次
+						if (addModeRef.current) {
+							ws.send(JSON.stringify({ type: "set_view_paused", on: true }));
+							ws.send(JSON.stringify({ type: "set_add_device_mode", on: true }));
+						}
+					};
 					ws.onmessage = (ev) => {
 						if (ev.data instanceof ArrayBuffer) {
 							framesRef.current++;
@@ -528,6 +580,9 @@ window.__ModuleLoader__.load({
 							flashIsErr.current = false;
 							setFlash("");
 						}
+						} else if (m.type === "stream_paused") {
+							// host→view:取景帧推流被暂停(新增设备流程),手机连接与拍照注入不受影响
+							setStreamPaused(Boolean(m.on));
 						} else if (m.type === "upload_saved") {
 							// folder-only mode: the photo bypassed the composer; local hint
 							setFlashOk(`已保存至 ${m.dir || "指定文件夹"}`);
@@ -569,6 +624,11 @@ window.__ModuleLoader__.load({
 							// canvas visibility and the header/FAB link state from the
 							// device list (host no longer emits `device`)
 							const active = (m.devices || []).find((d) => d.active);
+							const activeId = active ? active.id : null;
+							// 新增设备模式:活动设备发生变化 = 新手机已连上并接管 →
+							// 配对成功,自动退出扫码界面并恢复推流(整合裁决①)
+							if (addModeRef.current && activeId && activeId !== lastActiveId.current) exitAddMode();
+							lastActiveId.current = activeId;
 							setCamOn(Boolean(active));
 							setLink((prev) => {
 								if (!active) return "disconnected";
@@ -582,6 +642,11 @@ window.__ModuleLoader__.load({
 							// path also rotates, but only once the uplink actually lands.
 							setFlashOk(`设备已配对${m.name ? ": " + m.name : ""},二维码已更换`);
 							void refreshQr(true);
+						} else if (m.type === "network_changed") {
+							// 需求3: LAN address changed (Wi-Fi switch / DHCP). Re-fetch
+							// /qr.json only — a read-only GET. Never rotate the code
+							// here: burning it is a user action.
+							void refreshQr(true);
 						} else if (m.type === "error") {
 							// human text first (all hub broadcasts carry Chinese messages
 							// now); the wire code is only a fallback for unknown/legacy types
@@ -592,6 +657,8 @@ window.__ModuleLoader__.load({
 							setCamOn(false);
 							setPreviewOff(false);
 							setPreviewOffline(false);
+							// 断线期间不再显示「暂停」占位;重连后 host 会补发 stream_paused
+							setStreamPaused(false);
 							if (!stopped) timer = setTimeout(connect, 2000);
 						};
 				};
@@ -671,7 +738,7 @@ window.__ModuleLoader__.load({
 				const rightRoom = window.innerWidth - r.right;
 				const horizontal = leftRoom > rightRoom ? "right" : "left";
 				setAnchor(`${vertical}-${horizontal}`);
-			}, [open, rename, appQr, dirPick, settingsOpen, camOn, previewOff, Boolean(qr), pending.length, fabSt]);
+			}, [open, rename, appQr, dirPick, settingsOpen, camOn, previewOff, addMode, streamPaused, Boolean(qr), pending.length, fabSt]);
 
 						function setFlashOk(t) {
 							flashIsErr.current = false;
@@ -687,9 +754,15 @@ window.__ModuleLoader__.load({
 					const r = await fetch(`${baseUrl}/qr.json`, { cache: "no-store" });
 					if (!r.ok) throw new Error(`HTTP ${r.status}`);
 					const data = await r.json();
-					// surfaced only on automatic rotation, so the user sees the code change
+					// surfaced only on automatic rotation, so the user sees the code change.
+					// 需求3: a LAN address change keeps the SAME code but rewrites
+					// host/port in the payload — flash the network notice only when
+					// the code did not rotate (the rotation flash keeps priority).
 					if (auto && lastQrCode.current && lastQrCode.current !== data.code) setFlashOk("二维码已更新,请扫描最新码");
+					else if (auto && lastQrPayload.current && lastQrPayload.current !== data.payload) setFlashOk("网络地址已变化,二维码已更新");
 					lastQrCode.current = data.code;
+					lastQrPayload.current = data.payload;
+					lastQrFetchAt.current = Date.now();
 					setQr(data);
 			} catch (e) {
 				// the cached port may be stale (host re-bound / another
@@ -705,6 +778,8 @@ window.__ModuleLoader__.load({
 						if (!r.ok) throw new Error(`HTTP ${r.status}`);
 						const data = await r.json();
 						lastQrCode.current = data.code;
+						lastQrPayload.current = data.payload;
+						lastQrFetchAt.current = Date.now();
 						setQr(data);
 						setFlashOk(`端口已自动切换为 ${found},二维码已恢复`);
 						return;
@@ -730,6 +805,32 @@ window.__ModuleLoader__.load({
 				} else {
 					void refreshQr(true);
 				}
+			}
+
+			// ── 新增设备流程(H1) ───────────────────────────────────────────────
+			// 已连接时点「＋ 新增设备」进入扫码界面:host 只暂停「取景帧推流」,
+			// 已连接手机的连接/会话/拍照注入完全不受影响;配对成功后 host 自动把
+			// 新手机切为活动设备,前端检测到活动设备变化即自动返回主页。
+			function sendView(msg) {
+				const ws = wsRef.current;
+				if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+			}
+			function enterAddMode() {
+				if (addModeRef.current) return;
+				addModeRef.current = true; // WS 回调要在下一次渲染前就读到
+				setAddMode(true);
+				// 记录当前活动设备:之后活动设备一变就是新手机接管了
+				lastActiveId.current = ((devices || []).find((d) => d.active) || {}).id || null;
+				sendView({ type: "set_view_paused", on: true });
+				sendView({ type: "set_add_device_mode", on: true });
+				manualRefreshQr(); // 作废旧码,立即生成一张可扫的新码
+			}
+			function exitAddMode() {
+				if (!addModeRef.current) return;
+				addModeRef.current = false;
+				setAddMode(false);
+				sendView({ type: "set_view_paused", on: false });
+				sendView({ type: "set_add_device_mode", on: false });
 			}
 
 			// ── settings (capture mode / folder / port) ───────────────────────────
@@ -784,9 +885,10 @@ window.__ModuleLoader__.load({
 			// pairing QR lifecycle: fetch on first show, then keep itself alive —
 			// refreshes right after expiry (one-time codes burn after 15min),
 			// every 30s as a drift/sleep safety net, and beats a 1s heart so the
-			// countdown stays honest.
+			// countdown stays honest. Visible in TWO cases: no phone connected
+			// (first pairing) OR add-device mode (pair a SECOND phone).
 			useEffect(() => {
-				if (!open || camOn) return;
+				if (!open || (camOn && !addMode)) return;
 				if (!qr) {
 					void refreshQr();
 					// First fetch failed (qr still null): backoff-retry so the
@@ -810,6 +912,12 @@ window.__ModuleLoader__.load({
 					scheduleRetry();
 					return () => clearTimeout(retryTimer);
 				}
+				// 需求3: the cached QR may be stale when the panel reopens after a
+				// Wi-Fi switch or sleep (the effect re-runs on [open,qr], and a
+				// network_changed broadcast can be missed while disconnected).
+				// refreshQr() updates lastQrFetchAt on success, so this fires at
+				// most once per effect run — no loop.
+				if (Date.now() - lastQrFetchAt.current > 10_000) void refreshQr();
 				const remainMs = qr.expiresAt - Date.now();
 				const expireTimer = setTimeout(() => void refreshQr(true), Math.max(remainMs, 0) + 800);
 				const driftTimer = setInterval(() => void refreshQr(true), 30_000);
@@ -819,7 +927,7 @@ window.__ModuleLoader__.load({
 					clearInterval(driftTimer);
 					clearInterval(heartbeat);
 				};
-			}, [open, camOn, qr]);
+			}, [open, camOn, addMode, qr]);
 
 			function shoot() {
 				const ws = wsRef.current;				if (ws && ws.readyState === 1) {
@@ -926,6 +1034,8 @@ window.__ModuleLoader__.load({
 					clickGuard.current = false;
 					return;
 				}
+				// 收起面板即离开新增设备界面:恢复取景推流
+				if (addModeRef.current) exitAddMode();
 				setOpen(!open);
 			}
 
@@ -974,7 +1084,7 @@ window.__ModuleLoader__.load({
 								{ className: "lm-head" },
 								h("b", null, "PhoneLens 直连取景"),
 								h("span", { className: link === "connected" ? "ok" : "warn", style: { fontSize: 11 } }, link === "connected" ? "已连接" : link === "connecting" ? "连接中…" : "未连接"),
-								h("button", { className: "x", onClick: () => setOpen(false), title: "收起" }, "✕"),
+								h("button", { className: "x", onClick: () => { if (addModeRef.current) exitAddMode(); setOpen(false); }, title: "收起" }, "✕"),
 							),
 							h(
 								"div",
@@ -983,42 +1093,59 @@ window.__ModuleLoader__.load({
 								// streaming; when the phone turned preview off, clear the last
 								// frame and say so instead of freezing on a stale picture.
 								// previewOffline = the host proved the LINK died (no frames AND
-								// no keepalive 25s): say "connection lost", never "preview off"
-								camOn && !previewOff
+								// no keepalive 25s): say "connection lost", never "preview off".
+								// addMode = THIS window is pairing a second phone; streamPaused
+								// = some window is (frames are paused host-side, capture stays live)
+								camOn && !previewOff && !addMode && !streamPaused
 									? h("canvas", { ref: canvasRef, className: "lm-canvas", width: 360, height: 640 })
-									: camOn && previewOff
-										? h("div", { className: "lm-preview-off" }, previewOffline ? "与手机的连接已中断(设备离线)" : "您在手机端已关闭预览功能")
-										: null,
+									: addMode
+										? h("div", { className: "lm-preview-off" }, "添加新设备中，取景已暂停")
+										: camOn && previewOff
+											? h("div", { className: "lm-preview-off" }, previewOffline ? "与手机的连接已中断(设备离线)" : "您在手机端已关闭预览功能")
+											: camOn && streamPaused
+												? h("div", { className: "lm-preview-off" }, "取景已暂停（另一窗口正在添加设备）")
+												: null,
 								h(
 									"div",
 									{ className: "lm-status" },
-									h("span", null, camOn && !previewOff && fps > 0 ? `${fps} fps` : "—"),
+									h("span", null, camOn && !previewOff && !addMode && !streamPaused && fps > 0 ? `${fps} fps` : "—"),
 									h(
 										"span",
-										{ className: !camOn || previewOffline ? "warn-big" : previewOff ? "warn" : "" },
-										!camOn
-											? "手机未连接！相同局域网下扫码添加配对设备；若已配对过的手机，请在设置内点击本电脑端，激活为活动设备"
-											: previewOffline
-												? "连接已断开(手机离线),请检查手机网络;网络恢复后将自动重连"
-												: previewOff
-													? "预览已关闭,在手机端重新开启后恢复"
-													: "预览中",
+										{ className: addMode || !camOn || previewOffline ? "warn-big" : previewOff || streamPaused ? "warn" : "" },
+										addMode
+											? camOn
+												? "添加新设备中，取景已暂停"
+												: "已连接手机已离线，配对成功后将以新设备为准"
+											: !camOn
+												? "手机未连接！相同局域网下扫码添加配对设备；若已配对过的手机，请在设置内点击本电脑端，激活为活动设备"
+												: previewOffline
+													? "连接已断开(手机离线),请检查手机网络;网络恢复后将自动重连"
+													: previewOff
+														? "预览已关闭,在手机端重新开启后恢复"
+														: streamPaused
+															? "取景已暂停（另一窗口正在添加设备）"
+															: "预览中",
 									),
 								),
 								// ── version hints (plain colored lines, never dialogs) ──
+								// every version goes through verLabel: the Gitee tag already
+								// carries a "v", so raw interpolation rendered "vv1.2.3" (H2)
 								upd && upd.updateAvailable
-									? h("div", { className: "lm-updwarn", key: "upd" }, `⬆ 电脑端有新版本 v${upd.latest} — 请在 设置 → 插件市场 更新`)
+									? h("div", { className: "lm-updwarn", key: "upd" }, `⬆ 电脑端有新版本 ${verLabel(upd.latest)} — 请在 设置 → 插件市场 更新`)
 									: null,
 								(() => {
 									// cross-end consistency: the phone reports its App version
-									// in hello; a mismatch (both ends known) warms the line
+									// in hello; a mismatch (both ends known) warms the line.
+									// Compare verKey (v-stripped), never the raw strings.
 									const app = (devices || []).find((d) => d.active)?.appVersion;
 									if (!app) return null;
 									const host = upd && upd.current;
-									if (host && app !== host) {
-										return h("div", { className: "lm-appver mismatch", key: "appver" }, `手机 App v${app} 与电脑端 v${host} 版本不一致,建议两端同时更新`);
+									const appV = verLabel(app);
+									const hostV = verLabel(host);
+									if (hostV && verKey(app) !== verKey(host)) {
+										return h("div", { className: "lm-appver mismatch", key: "appver" }, `手机 App ${appV} 与电脑端 ${hostV} 版本不一致,建议两端同时更新`);
 									}
-									return h("div", { className: "lm-appver", key: "appver" }, `手机 App v${app}`);
+									return h("div", { className: "lm-appver", key: "appver" }, hostV ? `手机 App ${appV} · 电脑端 ${hostV}` : `手机 App ${appV}`);
 								})(),
 								devices && devices.length > 0
 									? h(
@@ -1065,18 +1192,28 @@ window.__ModuleLoader__.load({
 									"div",
 									{ className: "lm-row" },
 									h("button", { className: "lm-btn primary", disabled: !camOn || previewOff, onClick: shoot }, "◉ 拍照并注入"),
-									h("button", { className: "lm-btn", onClick: manualRefreshQr, title: "作废当前配对码并生成新码" }, "↻ 二维码"),
+									// 三态:未连接→刷新配对码;已连接→新增设备;新增设备中→刷新新码
+									h(
+										"button",
+										{
+											className: "lm-btn",
+											onClick: camOn && !addMode ? enterAddMode : manualRefreshQr,
+											title: !camOn ? "作废当前配对码并生成新码" : addMode ? "作废当前配对码并生成新码" : "连接状态下添加第二台手机",
+										},
+										!camOn ? "↻ 二维码" : addMode ? "↻ 刷新二维码" : "＋ 新增设备",
+									),
 								),
-								!camOn
+								!camOn || addMode
 									? h(
 											"div",
 											{ className: "lm-qr" },
+											addMode ? h("div", { className: "lm-qr-title" }, "添加新设备") : null,
 											qr && qr.pngDataUrl ? h("img", { src: qr.pngDataUrl, alt: "配对二维码" }) : h("div", { className: "hint" }, "二维码加载中…"),
 											qr ? h("div", { className: "code" }, qr.code) : null,
 											h(
 												"div",
 												{ className: "hint" },
-												"手机 App 扫码配对;或在 App 内手动输入",
+												addMode ? "用新手机扫码配对；配对成功后自动切换为活动设备" : "手机 App 扫码配对;或在 App 内手动输入",
 												h("br", null),
 												qr && qr.urls && qr.urls[0] ? `${qr.urls[0].replace("http://", "")}:${qr.code}` : "",
 												h("br", null),
@@ -1090,6 +1227,8 @@ window.__ModuleLoader__.load({
 													: "",
 											),
 									h("a", { className: "lm-dl", href: "#", onClick: (e) => { e.preventDefault(); void openAppQr(); }, title: "弹出二维码,手机扫码下载" }, "手机还没装 App？点此扫码下载"),
+									// 扫码界面底部:退出新增设备模式,恢复当前活动设备的推流
+									addMode ? h("button", { className: "lm-btn", style: { width: "100%" }, onClick: exitAddMode }, "← 返回主页") : null,
 										)
 									: null,
 								// kind-flag styling, not string sniffing: "照片已注入输入框…"

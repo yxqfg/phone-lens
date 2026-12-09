@@ -55,7 +55,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已是最新版本 v${info.latestVersion}')),
+        SnackBar(
+          content: Text(
+            '已是最新版本 ${formatVersionLabel(info.latestVersion)}',
+          ),
+        ),
       );
     } else {
       await widget.store.setUpdateAvailable(true);
@@ -134,6 +138,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
             onTap: () => _pushSub(WorkBetaSettingsPage(store: widget.store, onChanged: widget.onChanged)),
           ),
+          // 提醒与后台已收进「工作」子设置(2026-12 用户要求:后台保活与
+          // 会话完成提醒都服务于工作页,不再占一级入口)。
           // 存储管理提升为主设置一级入口(清理对象含缓存/下载/历史/队列),
           // 不再只属于工作设置。紧跟「工作」之下(2026-12-02 用户要求)。
           ListTile(
@@ -157,7 +163,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   )
                 : const Icon(Icons.system_update_alt),
             title: const Text('检查更新'),
-            subtitle: Text(_currentVersion.isEmpty ? '查询应用最新版本' : '当前版本 v$_currentVersion'),
+            subtitle: Text(_currentVersion.isEmpty
+                ? '查询应用最新版本'
+                : '当前版本 ${formatVersionLabel(_currentVersion)}'),
             trailing: ValueListenableBuilder<bool>(
               valueListenable: globalUpdateAvailable,
               builder: (context, hasUpdate, __) => hasUpdate

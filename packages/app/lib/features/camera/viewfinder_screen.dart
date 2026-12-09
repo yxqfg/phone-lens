@@ -106,6 +106,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   int _lastSendAt = 0;
 
   CameraSocket? _socket;
+  /// 后台活动关闭时退后台会主动关闭 socket（契约 #4）；记下来以便 resumed
+  /// 时只重连"被我们关掉的那次"，不影响正常的断线重连逻辑。
+  bool _socketClosedForBackground = false;
   LensLinkState _link = LensLinkState.disconnected;
   StreamSubscription? _cmdSub;
   // R3-01: socket.states 的订阅必须可取消 — 不存引用则 rebind/dispose 后
@@ -177,7 +180,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         _socket?.updateAppVersion(p.version);
       } catch (_) {}
     }();
-    _initCamera();
+    // Cold-start open. This State can also be (re)created while the user is on
+    // another tab (pairing a different receiver rebuilds it under the settings
+    // tab), so gate the very first open too — requirement #2 applies to it.
+    if (_viewfinderVisible) _initCamera();
     _connectSocket();
     _initOrientation();
     _idleTimer = Timer.periodic(const Duration(seconds: 10), (_) => _idleCheck());
@@ -185,6 +191,15 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // restore the camera (a covering route may have released it), but the
     // re-open itself is deferred to exactly that moment
     homeTab.addListener(_onHomeTabChanged);
+    // back-key → "move task to background" (main.dart PopScope): suspend the
+    // camera the moment the intent is known instead of waiting for the late
+    // AppLifecycleState.paused signal (requirement #2)
+    cameraSuspendRequests.addListener(_onCameraSuspendRequested);
+  }
+
+  void _onCameraSuspendRequested() {
+    if (!mounted) return;
+    _suspendCamera();
   }
 
   /// IndexedStack fires no route/lifecycle events on tab switches, so this
@@ -194,7 +209,18 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   void _onHomeTabChanged() {
     if (!mounted) return;
     if (homeTab.value == 0) {
-      if (cameraReadyCheck) return;
+      // a covering route (crop / settings subpage / ...) is still up: the pop
+      // handler reopens the camera, doing it now would fight the transition
+      if (_routeCovered) return;
+      if (cameraReadyCheck) {
+        // Back on an already-open camera (e.g. a remote shutter woke it while
+        // we were on another tab): restart the preview stream the suspend
+        // turned off — nothing else re-arms it on this path.
+        if (!_streaming && !_hostPaused && !_userStopped) {
+          unawaited(_startStream());
+        }
+        return;
+      }
       _scheduleInitCamera();
       return;
     }
@@ -206,14 +232,13 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // callback survived the tab switch and silently hijacked the NEXT local
     // shutter into a work draft (never reaching the upload queue).
     pendingWorkCapture.value = null;
-    // Leaving for the WORK tab (slot tracked by global_link.workTabIndex —
-    // NOT a hard-coded number, the work tab moved to slot 1 in 2026-11):
-    // the RouteAware release above never fires on IndexedStack tab switches,
-    // so without this the camera + preview encoding/upload keep grinding while
-    // the user scrolls the work session list (jank). Remote shutters are
-    // covered — _reviveFromAutoClose's non-autoClosed branch reopens the
-    // camera on demand. Other tabs keep the old always-on behavior.
-    if (homeTab.value == workTabIndex && cameraReadyCheck) _releaseCamera();
+    // Requirement #2: NO camera and NO preview stream may survive outside the
+    // viewfinder. This is unconditional (the old code only released for the
+    // WORK tab and only when the camera was already initialized, which let an
+    // in-flight/queued open commit and auto-start streaming behind another
+    // tab). _suspendCamera also invalidates the in-flight init via _cameraGen,
+    // clears the queued rerun and cancels the reopen timers.
+    _suspendCamera();
   }
 
   /// Track physical device orientation via the accelerometer, so the rotation
@@ -250,37 +275,93 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   void didChangeDependencies() {
     super.didChangeDependencies();
     final route = ModalRoute.of(context);
-    if (route is PageRoute) routeObserver.subscribe(this, route);
+    if (route is PageRoute) {
+      routeObserver.subscribe(this, route);
+      // Resync the covered flag on every dependency change: if a covering
+      // route was replaced (pushReplacement never pairs didPopNext with our
+      // didPushNext) a stale true would keep the camera parked forever.
+      _routeCovered = !route.isCurrent;
+    }
   }
 
   @override
-  void didPushNext() => _releaseCamera();
+  void didPushNext() {
+    // Requirement #2: a covering route means the viewfinder is not visible —
+    // the camera + preview stream are parked for as long as it is on top.
+    _routeCovered = true;
+    _suspendCamera();
+  }
 
   @override
   void didPopNext() {
     // back from a covering route (pair scanner, cropper, …): nudge the socket
     // right away (it may have gone stale behind our back), but reopen the
-    // camera ONLY when the viewfinder is the visible tab — spinning up
-    // CameraX + the preview stream while the user pops back into the
-    // SETTINGS tab is invisible work that stuttered the pop transition
-    // (the "ghost frame" jank), on fast phones too.
+    // camera ONLY when the viewfinder is actually the visible tab — spinning up
+    // CameraX + the preview stream while the user pops back into the SETTINGS
+    // tab is invisible work that stuttered the pop transition (the "ghost
+    // frame" jank), on fast phones too.
+    _routeCovered = false;
     _socket?.kick();
-    if (homeTab.value == 0) _scheduleInitCamera();
+    if (_viewfinderVisible) _scheduleInitCamera();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Free the camera when backgrounded; reacquire on resume.
+    // Requirement #2: the camera + preview stream are torn down the moment the
+    // App is not in the foreground — inactive (permission dialog, shade),
+    // paused, hidden (multi-window), detached. _suspendCamera is idempotent,
+    // so the sequence inactive → paused → hidden is one release, not four.
     if (state == AppLifecycleState.inactive) {
-      _releaseCamera();
+      _suspendCamera();
+    } else if (state == AppLifecycleState.paused) {
+      _suspendCamera();
+      // A6/契约 #4：后台活动关闭时，退后台即断开相机 socket（不再偷偷
+      // 保活）；开启时保留连接，只依赖上面的 inactive 释放相机——不在这里
+      // 动 _hostPaused/_userStopped，回前台后推流状态机保持原样。
+      if (!widget.store.backgroundActivityEnabled) {
+        final socket = _socket;
+        if (socket != null) {
+          socket.close();
+          _socket = null;
+          _socketClosedForBackground = true;
+        }
+        // 关闭后的 socket 必须连同订阅一起摘掉：states/commands 两个订阅都
+        // 闭在旧 socket 的 StreamController 上，而 close() 只是异步关流——
+        // 订阅不取消就会挂到 _connectSocket 换新 socket 为止（中间这段时间
+        // 里旧 socket 的收尾事件仍会打进 setState，identity guard 又让它
+        // 静默丢弃）。注意：不能顺手 _encoder.stop()——PreviewEncoder 是
+        // 一次性生命周期（stop 置 _closed=true 且 _port 是 final），停了
+        // 回前台 _connectSocket 再 start() 会静默失效，推流再也起不来。
+        // 编码器在相机 release 后自然没有输入帧，空转无害。
+        _stateSub?.cancel();
+        _stateSub = null;
+        _cmdSub?.cancel();
+        _cmdSub = null;
+        // 全局连接态也要如实置灰：socket.close() 的 disconnected 事件走
+        // states 流，而订阅刚被摘掉——不手动写这一笔，设置页的连接指示会
+        // 一直停在"已连接"，用户看到的是"关了后台活动却还显示连着"。
+        if (globalLink.value != LensLinkState.disconnected) {
+          globalLink.value = LensLinkState.disconnected;
+        }
+      }
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      // multi-window / task removed: same teardown as paused (idempotent)
+      _suspendCamera();
     } else if (state == AppLifecycleState.resumed) {
+      // 被后台策略关掉的 socket 在回前台时补建（其余情况交给 socket 自身
+      // 的断线重连，不在这里重复 _connectSocket）。
+      if (_socketClosedForBackground) {
+        _socketClosedForBackground = false;
+        _connectSocket();
+      }
       // OS-frozen timers may have stalled the retry loop or left a half-open
       // link undetected while we were away — nudge the socket right away
       // instead of waiting out the backoff. The camera only comes back when
       // the viewfinder is actually the visible tab (same gating as
       // didPopNext); returning to the tab later reopens it.
       _socket?.kick();
-      if (homeTab.value == 0) _scheduleInitCamera();
+      if (_viewfinderVisible) _scheduleInitCamera();
     }
   }
 
@@ -315,6 +396,31 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   // while initialize() was in flight" — camera under a covering route).
   int _cameraGen = 0;
   Future<void>? _cameraDisposing;
+  // ── viewfinder visibility (requirement #2) ────────────────────────────────
+  // The camera must be CLOSED and the preview stream stopped whenever the
+  // user is not looking at the viewfinder: another tab, a covering PageRoute
+  // (crop / settings subpage / upload queue / pairing), or the App in the
+  // background. These two flags plus [homeTab] are the single source of truth
+  // every (re)open path is gated on — see [_suspendCamera].
+  /// True while a covering PageRoute (pushed by us or from the home shell) is
+  /// on top: RouteAware didPushNext/didPopNext flip it.
+  bool _routeCovered = false;
+  /// Whether the requests queued behind the init busy-lock include an EXPLICIT
+  /// open (shutter / 启动预览 / host resume). Passive requests are dropped when
+  /// the viewfinder is not visible; explicit ones must survive a tab switch.
+  bool _cameraInitPendingExplicit = false;
+  /// takePicture is in flight — disposing the controller right now would kill
+  /// the photo, so a suspend request is deferred until the capture settles.
+  bool _capturingPhoto = false;
+  /// A suspend request arrived mid-capture: release as soon as the shot ends.
+  bool _releaseWhenShootEnds = false;
+  /// Hard bound on the deferred release (a hung takePicture must not keep the
+  /// camera + stream alive forever).
+  Timer? _releaseFallback;
+
+  /// The camera may only be up while ALL of these hold. Passive (re)opens and
+  /// the watchdog consult this before doing any work.
+  bool get _viewfinderVisible => mounted && homeTab.value == 0 && !_routeCovered;
   /// Bounds on EVERY camera-platform await. The Camera2 plugin can leave
   /// these Futures pending FOREVER: on a failed open (camera in use,
   /// disconnected, configure failed) the native side sends only an ERROR
@@ -336,16 +442,25 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// (color-correct by construction — no hand-rolled YUV assembly).
   bool _jpegStreamMode = false;
 
-  Future<void> _initCamera() async {
+  Future<void> _initCamera({bool passive = false}) async {
     // R3-03: delayed retries / queued microtasks can land after unmount —
     // never open the camera (or setState) from a disposed State.
     if (!mounted) return;
+    // Requirement #2: a PASSIVE reopen (tab return, route pop, app resume,
+    // watchdog, retry) may only run while the viewfinder is actually visible.
+    // Explicit opens (shutter / 启动预览 / host resume / remote shutter) skip
+    // this gate — a remote shutter is allowed to wake the camera from any tab.
+    if (passive && !_viewfinderVisible) return;
     // Idle auto-off fired earlier: every PASSIVE path lands here (crop-screen
     // return, app foreground, tab return) and must NOT re-open the camera.
     // Only the explicit user taps clear _autoClosed first.
     if (_autoClosed) return;
     if (_cameraInitBusy) {
-      _cameraInitPending = true; // re-run after the in-flight one settles
+      // re-run after the in-flight one settles; remember whether ANY queued
+      // request was explicit — a passive rerun must not resurrect the camera
+      // after the user left the viewfinder, an explicit one must.
+      _cameraInitPending = true;
+      _cameraInitPendingExplicit = _cameraInitPendingExplicit || !passive;
       return;
     }
     final token = ++_cameraInitToken;
@@ -422,6 +537,13 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
           _abandonController(controller);
           return;
         }
+        // Requirement #2: the user left the viewfinder while initialize() was
+        // in flight — never commit (a committed controller would keep the
+        // camera bound behind another tab) and never start streaming.
+        if (passive && !_viewfinderVisible) {
+          _abandonController(controller);
+          return;
+        }
         // Commit the controller BEFORE touching the stream or zoom/flash: the
         // local preview only needs the controller, so a failed stream restore
         // must not leave the viewfinder blank while the camera is actually up.
@@ -461,15 +583,32 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // (re-applies the remembered ratio so release/init cycles keep zoom)
         await _applyZoomAfterInit(controller).timeout(_cameraDisposeTimeout, onTimeout: () {});
         await _applyFlash(controller).timeout(_cameraDisposeTimeout, onTimeout: () {});
+        // Requirement #2: last gate before the auto-start below. A passive
+        // open that found the viewfinder already hidden (user switched tabs
+        // during the awaits above) is rolled back completely — no camera, no
+        // stream. An explicit open (remote shutter) is allowed to proceed.
+        if (passive && !_viewfinderVisible) {
+          await _releaseCamera();
+          return;
+        }
         // preview streaming defaults ON — it's a framing aid, not a video
         // upload; users turn it off explicitly when they want to.
         // A host-paused phone must NOT resume by itself (multi-device rule),
         // and neither may a user-stopped one: returning from the cropper or
         // the app foreground used to silently re-open the stream here.
-        if (!_streaming && !_hostPaused && !_userStopped) _toggleStream();
+        // Requirement #2: never start pushing frames off the viewfinder — an
+        // explicit remote-shutter open is allowed to wake the camera, but the
+        // preview stream only resumes when the user is actually looking at it
+        // (_onHomeTabChanged restarts it on tab return).
+        if (!_streaming && !_hostPaused && !_userStopped && _viewfinderVisible) {
+          _toggleStream();
+        }
       } catch (e) {
         debugPrint('[lens-mate] camera init failed: $e');
         if (!mounted) return;
+        // Left the viewfinder mid-open: the failure is our own teardown racing
+        // the open, not a device problem — never count it or paint an error.
+        if (passive && !_viewfinderVisible) return;
         _cameraOpenAttempts++;
         final givingUp = _cameraOpenAttempts >= 3;
         setState(() => _cameraError = givingUp
@@ -482,12 +621,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         if (!givingUp &&
             !_autoClosed &&
             !_userStopped &&
-            homeTab.value == 0 &&
+            _viewfinderVisible &&
             WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
           final delayMs = _cameraOpenAttempts == 1 ? 300 : 800;
           _cameraOpenRetry?.cancel();
           _cameraOpenRetry = Timer(Duration(milliseconds: delayMs), () {
-            if (mounted && !cameraReadyCheck && !_autoClosed) _initCamera();
+            if (mounted && !cameraReadyCheck && !_autoClosed && _viewfinderVisible) {
+              _initCamera(passive: true);
+            }
           });
         }
       }
@@ -499,9 +640,16 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         _cameraInitStartedAt = null;
         if (_cameraInitPending) {
           _cameraInitPending = false;
+          final explicit = _cameraInitPendingExplicit;
+          _cameraInitPendingExplicit = false;
           // R3-03: the microtask runs after this frame — an unmounted State
-          // must not re-enter _initCamera (its setState would throw)
-          if (mounted) scheduleMicrotask(_initCamera);
+          // must not re-enter _initCamera (its setState would throw).
+          // Requirement #2: a PASSIVE queued rerun (retry/tab return/watchdog)
+          // is dropped once the viewfinder is hidden — only an explicit queued
+          // request (shutter / host resume) is allowed to reopen off-tab.
+          if (mounted && (explicit || _viewfinderVisible)) {
+            scheduleMicrotask(() => _initCamera(passive: !explicit));
+          }
         }
       }
     }
@@ -550,6 +698,72 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     }
   }
 
+  /// Requirement #2: leaving the viewfinder for ANY reason (tab switch,
+  /// covering route, background, back-to-launcher) parks the camera and stops
+  /// the preview. This is the ONLY suspend entry point — every trigger
+  /// (homeTab listener / RouteAware / AppLifecycle / back-key) funnels here.
+  ///
+  /// What it deliberately does NOT do:
+  ///  * touch [_cameraInitToken] / [_cameraInitBusy] — bumping the token here
+  ///    would leave the busy lock owned by nobody and the page could only be
+  ///    rescued by the 20s watchdog. An in-flight init is orphaned by
+  ///    [_releaseCamera]'s `_cameraGen++` instead (checked before commit).
+  ///  * call [_stopStream] before [_releaseCamera] — the release already
+  ///    stopImageStream()s; a second stop on the same stream slot is the
+  ///    known Camera2 race (flutter/flutter#114862).
+  ///  * clear [_userStopped] / [_hostPaused] — those are user/host intent and
+  ///    survive a tab switch untouched.
+  void _suspendCamera() {
+    _cameraOpenDebounce?.cancel();
+    _cameraOpenDebounce = null;
+    _cameraOpenRetry?.cancel();
+    _cameraOpenRetry = null;
+    _cameraInitPending = false;
+    _cameraInitPendingExplicit = false;
+    // Frames stop being encoded/pushed immediately (_onCameraImage bails on
+    // !_streaming), whatever happens to the controller below.
+    if (_streaming && mounted) setState(() => _streaming = false);
+    if (_capturingPhoto) {
+      // A shot is in flight: disposing now would fail takePicture. Defer to
+      // _shoot's finally (bounded by _releaseFallback in case it never lands).
+      _releaseWhenShootEnds = true;
+      _releaseFallback?.cancel();
+      _releaseFallback = Timer(const Duration(seconds: 3), () {
+        _releaseFallback = null;
+        if (!_releaseWhenShootEnds) return;
+        _capturingPhoto = false; // a 3s takePicture is unrecoverable anyway
+        _finishDeferredRelease();
+      });
+      return;
+    }
+    // No capture in flight: any earlier deferred request is superseded by
+    // this (stronger) one — the immediate release below covers it.
+    _releaseWhenShootEnds = false;
+    _releaseFallback?.cancel();
+    _releaseFallback = null;
+    unawaited(_releaseCamera());
+  }
+
+  /// Settles a suspend that arrived while a photo was being taken. Called from
+  /// [_shoot]'s finally; reopens nothing — if the user came back before the
+  /// capture ended, the camera simply stays up and the stream resumes.
+  void _finishDeferredRelease() {
+    if (!_releaseWhenShootEnds) return;
+    _releaseFallback?.cancel();
+    _releaseFallback = null;
+    if (_capturingPhoto) return; // a newer capture still owns the controller
+    _releaseWhenShootEnds = false;
+    if (_viewfinderVisible) {
+      // Back on the viewfinder before the shot finished: the suspend no
+      // longer applies. Restore the stream this suspend turned off.
+      if (!_streaming && cameraReadyCheck && !_hostPaused && !_userStopped) {
+        unawaited(_startStream());
+      }
+      return;
+    }
+    unawaited(_releaseCamera());
+  }
+
   /// Passive reopen, coalesced. Leaving the viewfinder releases the camera
   /// fire-and-forget; reopening immediately can race the Camera2 unbind into
   /// ERROR_CAMERA_IN_USE, whose error-only report makes initialize() hang
@@ -560,7 +774,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (!mounted) return;
     _cameraOpenDebounce?.cancel();
     _cameraOpenDebounce = Timer(const Duration(milliseconds: 350), () {
-      if (mounted) _initCamera();
+      // re-check visibility at FIRE time: the user may have left during the
+      // 350ms coalescing window (requirement #2)
+      if (mounted && _viewfinderVisible) _initCamera(passive: true);
     });
   }
 
@@ -587,7 +803,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _cameraInitPending = false;
     _cameraInitStartedAt = null;
     _cameraGen++;
-    _initCamera();
+    // Requirement #2: off the viewfinder there is nothing to heal TOWARD — the
+    // orphan above is enough (it frees the busy lock so the next tab return
+    // can open). Reopening here would resurrect the camera behind a tab.
+    if (!_viewfinderVisible) return;
+    _initCamera(passive: true);
   }
 
   // ── idle auto-off ──────────────────────────────────────────────────────────
@@ -670,6 +890,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (s == null) return;
     _authProbeDone = false;
     _authFailed = false;
+    _socketClosedForBackground = false;
     final socket = CameraSocket(
       'ws://${s.host}:${s.port}/ws/camera?deviceId=${s.deviceId}&token=${s.token}',
       appVersion: _appVersion,
@@ -957,6 +1178,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       return;
     }
     if (type == 'camera_resume') {
+      if (!_viewfinderVisible) {
+        // 手机不在取景页：绝不为了电脑端预览在后台开相机。resume 会持续
+        // 推流，若放行就回到了"离开取景页相机还开着"的老问题。回 idle，
+        // 电脑端显示预览关闭；用户回到取景页后由被动 init 正常恢复。
+        debugPrint('[lens-mate] camera resume ignored: viewfinder not visible');
+        _socket?.reportCameraState(reqId, 'idle');
+        return;
+      }
       final wasAutoClosed = _autoClosed;
       // snapshot ALL three: a failed resume must not silently clear the
       // user's explicit stop intent (the stream would auto-resume on the
@@ -1307,7 +1536,16 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     setState(() => _sending = true);
     _touchCamera(); // a capture — local or remote — is the idle-reset event
     try {
-      final file = await camera.takePicture();
+      // Requirement #2: a suspend arriving while takePicture is in flight must
+      // not dispose the controller under it (that fails the shot) — the flag
+      // makes _suspendCamera defer the release to this shoot's finally.
+      _capturingPhoto = true;
+      XFile file;
+      try {
+        file = await camera.takePicture();
+      } finally {
+        _capturingPhoto = false;
+      }
       var bytes = await File(file.path).readAsBytes();
       // the plugin's temp copy is no longer needed once we hold the bytes
       try {
@@ -1387,6 +1625,16 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       if (_pendingHostIdle) {
         _pendingHostIdle = false;
         unawaited(_onHostCameraControl('camera_idle', null));
+      }
+      // Requirement #2: if the user left the viewfinder while this capture was
+      // in flight, the suspend that was deferred in _suspendCamera acts now —
+      // takePicture is done, so releasing can no longer kill the photo. A shot
+      // whose camera was woken OFF-tab (remote shutter / work handoff) also
+      // closes here: the camera only exists for the capture itself.
+      if (!_viewfinderVisible) {
+        _suspendCamera();
+      } else {
+        _finishDeferredRelease();
       }
     }
   }
@@ -1601,6 +1849,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     WidgetsBinding.instance.removeObserver(this);
     routeObserver.unsubscribe(this);
     homeTab.removeListener(_onHomeTabChanged);
+    cameraSuspendRequests.removeListener(_onCameraSuspendRequested);
     _accelSub?.cancel();
     _stateSub?.cancel();
     _cmdSub?.cancel();
@@ -1615,6 +1864,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _zoom.dispose();
     _cameraOpenRetry?.cancel();
     _cameraOpenDebounce?.cancel();
+    _releaseFallback?.cancel();
     final cam = _camera;
     _camera = null;
     if (cam != null) _abandonController(cam);
@@ -2097,6 +2347,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (mounted) setState(() => _lensPref = dir);
     try {
       await _releaseCamera();
+      // Requirement #2: a host-initiated lens switch can land while the user
+      // sits on another tab. The preference is already committed above, so
+      // just answer — the next explicit open (or the tab return) picks the
+      // new direction up. Never reopen the camera off the viewfinder.
+      if (!mounted || !_viewfinderVisible) {
+        _socket?.reportLens(reqId, ok: true, lens: _lensPref.name, available: _lensNames());
+        return true;
+      }
       await _initCamera();
       // the init may be swallowed by the busy lock (a pending re-run picks
       // the new preference up within moments) — the direction is committed

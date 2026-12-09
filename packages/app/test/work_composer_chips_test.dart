@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:lens_mate/core/api.dart' show LensStore;
+import 'package:lens_mate/core/global_link.dart' show homeTab, pendingWorkCapture;
 import 'package:lens_mate/features/work/work_screen.dart';
 import 'package:lens_mate/features/work/work_store.dart';
 
@@ -73,6 +74,8 @@ void main() {
     hostSkillsError = null;
     mentionDegraded = false;
     mentionFails = false;
+    pendingWorkCapture.value = null;
+    homeTab.value = 0;
     work.detach();
   });
 
@@ -441,9 +444,35 @@ void main() {
 
     expect(find.widgetWithText(ListTile, '添加图片'), findsOneWidget);
     expect(find.widgetWithText(ListTile, '添加文件'), findsOneWidget);
+    // 需求1:弹层上方提示长按 1.5 秒可直达取景拍照。
+    expect(find.text('长按 + 1.5 秒，直接进入取景页拍照'), findsOneWidget);
     // 图片的两个来源不该出现在第一层(避免三类来源混在一张列表里)
     expect(find.widgetWithText(ListTile, '从相册选图'), findsNothing);
     expect(find.widgetWithText(ListTile, '取景拍一张'), findsNothing);
+  });
+
+  testWidgets('⑫-a 长按「+」1.5 秒直拍:未到阈值不触发,到 1.5s 直接 arm 取景回调', (tester) async {
+    await pumpChat(tester);
+    homeTab.value = 99; // 任意非取景页签,验证长按会切到取景 tab
+    pendingWorkCapture.value = null;
+
+    final g = await tester.startGesture(tester.getCenter(plusButton()));
+    await tester.pump(const Duration(milliseconds: 1400));
+    expect(pendingWorkCapture.value, isNull, reason: '未到 1.5s 阈值不能 arm 取景回调');
+    expect(homeTab.value, 99, reason: '未到阈值不应切 tab');
+    expect(find.widgetWithText(ListTile, '添加图片'), findsNothing,
+        reason: '长按不能弹出附件菜单');
+
+    await tester.pump(const Duration(milliseconds: 100)); // 累计 1.5s
+    expect(pendingWorkCapture.value, isNotNull, reason: '1.5s 长按应直接 arm 取景拍照');
+    expect(homeTab.value, 0, reason: '长按应直接切到取景页');
+    expect(find.widgetWithText(ListTile, '添加图片'), findsNothing,
+        reason: '长按直达取景,不经过附件弹层');
+
+    await g.up();
+    await tester.pumpAndSettle();
+    pendingWorkCapture.value = null;
+    homeTab.value = 0;
   });
 
   testWidgets('⑬ 「添加图片」进第二层:相册 / 取景两个来源都还在', (tester) async {

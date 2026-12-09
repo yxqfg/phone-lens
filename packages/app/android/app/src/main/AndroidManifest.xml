@@ -2,6 +2,16 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- 后台活动(A6)：前台服务保活工作页连接；CONNECTED_DEVICE 是 Android 14+
+         对"维持与外部设备/局域网连接"类前台服务的类型要求。通知权限用于会话
+         完成提醒(Android 13+ 需运行时授予)。CHANGE_NETWORK_STATE 让保活期间
+         网络切换后能重新建链。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+    <!-- 设置页「电池优化」一键申请；本 App 不经过 Play 商店(侧载)，可用。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <!-- 保存图片到相册：Android 10 及以下走 WRITE_EXTERNAL_STORAGE（Gal 插件
          在 API<=29 需要），Android 11+ 用 MediaStore 免权限。 -->
     <uses-permission
@@ -53,6 +63,14 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 后台活动(A6)前台服务：低重要性静音常驻通知，只负责把进程留在
+             后台，工作页 WebSocket 与上传队列继续跑。stopWithTask=true:
+             用户从最近任务划掉 App 时服务随之停止，不在"已退出"后偷偷运行。 -->
+        <service
+            android:name=".WorkForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="true"/>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

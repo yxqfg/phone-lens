@@ -131,28 +131,42 @@ void main() {
     Finder railColumn() => find.byWidgetPredicate(
         (w) => w.runtimeType.toString() == '_WorkRailColumn');
 
+    /// 2026-12-12:三钮常驻挂载（只切 opacity），用 opacity 表示显隐。
+    double railOpacity(WidgetTester tester) {
+      final col = railColumn();
+      if (col.evaluate().isEmpty) return -1;
+      final op =
+          find.ancestor(of: col.first, matching: find.byType(Opacity)).first;
+      return tester.widget<Opacity>(op).opacity;
+    }
+
     State chatState(WidgetTester tester) =>
         tester.state<State>(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'));
 
     /// 上滑列表(反向列表 +dy = 向更旧内容)→ 用户滚动信号 → 定位条浮出。
-    Future<void> scrollToShowRail(WidgetTester tester) async {
-      await tester.drag(find.byType(ListView), const Offset(0, 120));
+    ///
+    /// 2026-12-11 全局毛玻璃:列表视口向上延伸 kToolbarHeight(顶栏玻璃),
+    /// 同样 120px 上滑在新视口里会看到更旧一轮的轮头;需要「仍停在最新轮」
+    /// 前提的用例改传更小的 dy。
+    Future<void> scrollToShowRail(WidgetTester tester, {double dy = 120}) async {
+      await tester.drag(find.byType(ListView), Offset(0, dy));
       await tester.pump();
     }
 
     testWidgets('A1-1 平时隐藏;用户滑动出现;停止 2 秒后隐藏', (tester) async {
       await pumpWork(tester);
-      expect(railColumn(), findsNothing, reason: 'A1:平时隐藏');
+      expect(railColumn(), findsOneWidget, reason: '常驻挂载，不随显隐卸载');
+      expect(railOpacity(tester), 0, reason: 'A1:平时隐藏 = opacity 0');
 
       await scrollToShowRail(tester);
-      expect(railColumn(), findsOneWidget, reason: '用户上下滑动 → 定位条出现');
+      expect(railOpacity(tester), 1, reason: '用户上下滑动 → 定位条出现');
 
       // 未到 2s 仍可见
       await tester.pump(const Duration(milliseconds: 1500));
-      expect(railColumn(), findsOneWidget);
+      expect(railOpacity(tester), 1);
       // 超过 2s → 自动隐藏
       await tester.pump(const Duration(milliseconds: 700));
-      expect(railColumn(), findsNothing, reason: '停止滑动超过 2 秒后隐藏');
+      expect(railOpacity(tester), 0, reason: '停止滑动超过 2 秒后隐藏');
     });
 
     testWidgets('A1-2 三颗 36×36 圆钮紧凑一列(总高 132),垂直居中', (tester) async {
@@ -187,7 +201,8 @@ void main() {
       // 初始贴底 = 最新轮(第 5 轮,user i=5 → rounds[5])
       expect((chat as dynamic).debugRoundIndexForTest(), 5);
 
-      await scrollToShowRail(tester);
+      // 40px 上滑(视口增高后 120px 会跨到上一轮轮头;40px 仍停在最新轮)。
+      await scrollToShowRail(tester, dy: 40);
       final scrollable = tester
           .state<ScrollableState>(find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first);
       final px0 = scrollable.position.pixels;
@@ -198,7 +213,7 @@ void main() {
       expect(scrollable.position.pixels, closeTo(px0, 1.0),
           reason: '「下一轮」在最新轮时 no-op');
 
-      // 上一轮:已滚过当前轮头 120px > 16 → 先回当前轮头(仍是第 5 轮)
+      // 上一轮:已滚过当前轮头 40px > 16 → 先回当前轮头(仍是第 5 轮)
       await tester.tap(find.byIcon(Icons.keyboard_arrow_up));
       await tester.pumpAndSettle();
       expect((chat as dynamic).debugRoundIndexForTest(), 5,
@@ -230,7 +245,7 @@ void main() {
       expect(tester.takeException(), isNull, reason: 'A1:连点不抛');
     });
 
-    testWidgets('A1-5 轮次列表:最新在上、两行省略、当前轮标记、点选跳转', (tester) async {
+    testWidgets('A1-5 轮次列表:聊天同向(旧上→新下)、打开置底、两行省略、当前轮标记、点选跳转', (tester) async {
       await pumpWork(tester);
       final chat = chatState(tester);
       await scrollToShowRail(tester);
@@ -245,8 +260,17 @@ void main() {
       final t0 = find.descendant(of: sheet, matching: find.textContaining('第0轮用户提问'));
       expect(t5, findsOneWidget);
       expect(t0, findsOneWidget);
-      expect(tester.getTopLeft(t5).dy, lessThan(tester.getTopLeft(t0).dy),
-          reason: '列表最新轮在上');
+      expect(tester.getTopLeft(t5).dy, greaterThan(tester.getTopLeft(t0).dy),
+          reason: '聊天同向:最新轮(第5轮)在最下面,第一轮在最上面');
+
+      // 打开即置底:reverse 列表的底部端 = offset 0(最新一轮所在端)
+      final sheetScroll = find.descendant(
+          of: sheet, matching: find.byType(Scrollable)).first;
+      final sheetList = tester.widget<ListView>(
+          find.descendant(of: sheet, matching: find.byType(ListView)));
+      expect(sheetList.reverse, isTrue, reason: 'reverse 从底部起排 → 初始停在最新一轮');
+      expect(tester.state<ScrollableState>(sheetScroll).position.pixels, 0.0,
+          reason: '打开弹出卡时停在底部(最新端),不回到顶部');
 
       // 标题最多两行 + 省略号
       final title = tester.widget<Text>(

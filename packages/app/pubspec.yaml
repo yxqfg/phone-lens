@@ -1,7 +1,7 @@
 name: lens_mate
 description: "PhoneLens — phone camera → dsh session over LAN/USB."
 publish_to: 'none'
-version: 1.2.4+40
+version: 1.2.5+41
 
 environment:
   sdk: ^3.13.0
@@ -29,6 +29,7 @@ dependencies:
   gpt_markdown: ^1.4.1
   open_filex: ^5.0.0
   mime: ^2.0.0
+  liquid_glass_widgets: ^1.27.0
 
 dev_dependencies:
   flutter_test:

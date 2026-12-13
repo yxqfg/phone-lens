@@ -469,6 +469,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "5.1.1"
+  liquid_glass_widgets:
+    dependency: "direct main"
+    description:
+      name: liquid_glass_widgets
+      sha256: fce55a2f08df500a27e253023f53a860f22fd4cfaaabb103a238a598ce8aceee
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "1.27.0"
   logging:
     dependency: transitive
     description:

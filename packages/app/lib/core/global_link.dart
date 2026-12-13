@@ -55,3 +55,16 @@ final ValueNotifier<bool> globalUpdateAvailable = ValueNotifier<bool>(false);
 /// same convention as globalUpdateAvailable). Seeded from prefs in main()
 /// before runApp; a notifier alone can't read the store at top level.
 final ValueNotifier<String> globalThemeMode = ValueNotifier<String>(LensStore.themeSystem);
+
+/// 全局壁纸（B 批）：已安装壁纸 JPEG 的绝对路径，null = 未设置。
+///
+/// 壁纸设置页在落盘后 dual-write（`await store.setWallpaperPath(p);
+/// globalWallpaperPath.value = p;`）；main() 启动时从 prefs seed（路径不存在
+/// 按 null）。只有工作会话页的 AppBackdrop 监听它画背景（其他页面不受影响）。
+final ValueNotifier<String?> globalWallpaperPath = ValueNotifier<String?>(null);
+
+/// 壁纸遮罩强度 0..0.7（默认 0.50，同 `LensStore.wallpaperDimDefault`），与
+/// [globalWallpaperPath] 同一套 dual-write 约定；拖动滑条时实时写本值即可
+/// 看到 AppBackdrop 的变化。初值只是 runApp 前的占位，main() 会用 store 覆盖。
+final ValueNotifier<double> globalWallpaperDim =
+    ValueNotifier<double>(LensStore.wallpaperDimDefault);

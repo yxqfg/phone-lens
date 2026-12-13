@@ -386,16 +386,35 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// Consecutive failed opens — drives the bounded backoff retry.
   int _cameraOpenAttempts = 0;
   Timer? _cameraOpenRetry;
-  /// Coalesces PASSIVE reopens (tab return / route pop / app resume): the
-  /// camera is released without awaiting, and reopening inside that window
-  /// races the Camera2 teardown into ERROR_CAMERA_IN_USE — the exact hang
-  /// this screen used to require an App restart for.
-  Timer? _cameraOpenDebounce;
+  /// Coalesces PASSIVE reopens (tab return / route pop / app resume) within
+  /// one event-loop turn: the camera is released without awaiting, and a
+  /// reopen issued at the same moment would race the Camera2 unbind into
+  /// ERROR_CAMERA_IN_USE — the exact hang this screen used to require an App
+  /// restart for. The reopen itself no longer waits a fixed delay: the next
+  /// open is gated on [_cameraTeardown], i.e. the REAL end of the unbind.
+  bool _cameraInitScheduled = false;
+  /// Suspend epoch at the time of the last [_scheduleInitCamera]. Read at
+  /// FIRE time (not captured) so a later schedule in the same turn wins.
+  int _cameraInitScheduledEpoch = 0;
+  /// Bumped by every [_suspendCamera]. A passive reopen queued for the next
+  /// microtask must not fire once the viewfinder was parked in the meantime —
+  /// the old debounce Timer was simply cancelled, but a microtask cannot be,
+  /// so the epoch is the cancel signal.
+  int _cameraSuspendEpoch = 0;
   // Camera epoch: bumped by every release; an init whose epoch is superseded
   // must dispose its controller instead of assigning it (covers "release ran
   // while initialize() was in flight" — camera under a covering route).
   int _cameraGen = 0;
   Future<void>? _cameraDisposing;
+  /// The FULL in-flight teardown (stopImageStream + dispose), recorded the
+  /// moment [_releaseCamera] starts. Tracking the whole pipeline (not just
+  /// the dispose Future) is what lets a reopen wait for the true end of the
+  /// unbind instead of guessing with a fixed delay.
+  Future<void>? _cameraTeardown;
+  /// Camera hardware inventory, enumerated once per process (a platform
+  /// round-trip on every open otherwise). Dropped only on a REAL inventory
+  /// failure — enumeration threw / cameraNotFound / lens switch failed.
+  List<CameraDescription>? _availableCamerasCache;
   // ── viewfinder visibility (requirement #2) ────────────────────────────────
   // The camera must be CLOSED and the preview stream stopped whenever the
   // user is not looking at the viewfinder: another tab, a covering PageRoute
@@ -434,9 +453,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   static const _cameraStreamRestoreTimeout = Duration(seconds: 3);
   static const _cameraStopStreamTimeout = Duration(seconds: 1);
   static const _cameraDisposeTimeout = Duration(seconds: 2);
+  /// Bound on awaiting an already-in-flight release before an open (its own
+  /// worst case is stop 1s + dispose 2s = 3s).
+  static const _cameraTeardownTimeout = Duration(seconds: 3);
   // 20s = the worst-case total of the bounded waits above before commit
-  // (dispose 2s + release 3s + availableCameras 4s + initialize 6s) plus
-  // margin, so the watchdog only fires on a really unexpected hang.
+  // (teardown 3s + availableCameras 4s + initialize 6s + stream restore 3s)
+  // plus margin, so the watchdog only fires on a really unexpected hang.
   static const _cameraInitStuckAfter = Duration(seconds: 20);
   /// True when the stream delivers plugin-encoded JPEG frames directly
   /// (color-correct by construction — no hand-rolled YUV assembly).
@@ -472,24 +494,27 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // spinner is the honest state while this open is in flight
     if (_cameraError != null) setState(() => _cameraError = null);
     try {
-      // let any dispose from a previous release finish BEFORE opening the
-      // next controller — parallel open/close can raise CAMERA_IN_USE. That
-      // dispose can itself be the hung one (the plugin awaits the same
-      // initialize future), so bound the wait and then DROP the reference:
-      // keeping a poisoned future would block every later open for the rest
-      // of the page's life.
-      final disposing = _cameraDisposing;
-      if (disposing != null) {
+      // Let any release already in flight — including one _suspendCamera just
+      // started — finish BEFORE opening the next controller: a parallel
+      // open/close raises CAMERA_IN_USE, whose error-only report leaves
+      // initialize() pending forever. Await the REAL teardown Future (stop +
+      // dispose, recorded from the moment the release started) instead of a
+      // fixed guess at its duration. That teardown can itself be the hung one
+      // (the plugin awaits the same initialize future), so bound the wait and
+      // then DROP the reference: keeping a poisoned future would block every
+      // later open for the rest of the page's life.
+      final teardown = _cameraTeardown;
+      if (teardown != null) {
         try {
-          await disposing.timeout(_cameraDisposeTimeout);
+          await teardown.timeout(_cameraTeardownTimeout);
         } catch (_) {}
-        if (identical(_cameraDisposing, disposing)) _cameraDisposing = null;
+        if (identical(_cameraTeardown, teardown)) _cameraTeardown = null;
       }
       await _releaseCamera();
       if (!mounted || token != _cameraInitToken) return;
       final gen = _cameraGen;
       try {
-        final cameras = await availableCameras().timeout(_availableCamerasTimeout);
+        final cameras = await _availableCamerasCached();
         // cache the directions for the toggle's visibility + the host lens
         // query; prefer the user/host-chosen direction, fall back to anything
         final dirs = cameras.map((c) => c.lensDirection).toSet();
@@ -605,6 +630,13 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         }
       } catch (e) {
         debugPrint('[lens-mate] camera init failed: $e');
+        // A missing/broken inventory is the one failure that makes the cached
+        // list harmful — drop it so the retry re-enumerates. Plain open
+        // failures (timeout / in use) keep the cache: the hardware is still
+        // what it was.
+        if (e is CameraException && e.code == 'cameraNotFound') {
+          _availableCamerasCache = null;
+        }
         if (!mounted) return;
         // Left the viewfinder mid-open: the failure is our own teardown racing
         // the open, not a device problem — never count it or paint an error.
@@ -655,6 +687,29 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     }
   }
 
+  /// `availableCameras()` behind a process-lifetime cache. Enumeration is a
+  /// platform round-trip paid on EVERY open; the camera inventory does not
+  /// change within this app's scenarios. The cache is dropped only on a REAL
+  /// inventory failure: a thrown enumeration (camera service down / permission
+  /// pulled) or an empty list (cameraNotFound). A normal failed *initialize*
+  /// keeps it — the hardware list is still valid then.
+  Future<List<CameraDescription>> _availableCamerasCached() async {
+    final cached = _availableCamerasCache;
+    if (cached != null && cached.isNotEmpty) return cached;
+    try {
+      final cameras = await availableCameras().timeout(_availableCamerasTimeout);
+      if (cameras.isEmpty) {
+        throw CameraException('cameraNotFound', '未找到可用的摄像头');
+      }
+      _availableCamerasCache = cameras;
+      return cameras;
+    } catch (_) {
+      // Never keep serving an inventory we could not obtain.
+      _availableCamerasCache = null;
+      rethrow;
+    }
+  }
+
   /// Drop a controller we never committed. Its [CameraController.dispose]
   /// awaits the plugin's initialize future — exactly the future that may be
   /// pending forever — so awaiting it here would hang the caller a SECOND
@@ -666,7 +721,20 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   /// Dispose the controller (stops any image stream); `_streaming` survives
   /// as the desired state and is restored by the next [_initCamera].
-  Future<void> _releaseCamera() async {
+  ///
+  /// The returned Future covers the WHOLE teardown (stop + dispose). The raw
+  /// Future is recorded in [_cameraTeardown] synchronously at call time, so a
+  /// caller that releases fire-and-forget still lets the next open await the
+  /// real end of the unbind rather than a fixed delay.
+  Future<void> _releaseCamera() {
+    final teardown = _releaseCameraImpl();
+    _cameraTeardown = teardown;
+    return teardown.whenComplete(() {
+      if (identical(_cameraTeardown, teardown)) _cameraTeardown = null;
+    });
+  }
+
+  Future<void> _releaseCameraImpl() async {
     _cameraGen++;
     final cam = _camera;
     _camera = null;
@@ -714,8 +782,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   ///  * clear [_userStopped] / [_hostPaused] — those are user/host intent and
   ///    survive a tab switch untouched.
   void _suspendCamera() {
-    _cameraOpenDebounce?.cancel();
-    _cameraOpenDebounce = null;
+    _cameraSuspendEpoch++; // cancels a reopen queued for the next microtask
     _cameraOpenRetry?.cancel();
     _cameraOpenRetry = null;
     _cameraInitPending = false;
@@ -741,6 +808,8 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _releaseWhenShootEnds = false;
     _releaseFallback?.cancel();
     _releaseFallback = null;
+    // Fire-and-forget, but the Future is captured synchronously inside
+    // _releaseCamera: a reopen queued this very turn awaits the real teardown.
     unawaited(_releaseCamera());
   }
 
@@ -764,19 +833,35 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     unawaited(_releaseCamera());
   }
 
-  /// Passive reopen, coalesced. Leaving the viewfinder releases the camera
-  /// fire-and-forget; reopening immediately can race the Camera2 unbind into
-  /// ERROR_CAMERA_IN_USE, whose error-only report makes initialize() hang
-  /// forever. A short delay lets the unbind settle and collapses bursts of
-  /// tab flips into one open. Explicit actions (shutter / 启动预览 / host
-  /// resume) still call [_initCamera] directly.
+  /// Passive reopen, coalesced within the current event-loop turn. Leaving the
+  /// viewfinder releases the camera fire-and-forget; reopening immediately
+  /// would race the Camera2 unbind into ERROR_CAMERA_IN_USE, whose error-only
+  /// report makes initialize() hang forever. The old fixed 350 ms timer kept
+  /// the camera idle well past a teardown that had already settled (and could
+  /// still expire mid-unbind). Now the reopen is queued for the next microtask
+  /// and [_initCamera] awaits the REAL [_cameraTeardown] before opening; the
+  /// queued flag collapses bursts of tab flips / route pops into one open.
+  /// Explicit actions (shutter / 启动预览 / host resume) still call
+  /// [_initCamera] directly.
   void _scheduleInitCamera() {
     if (!mounted) return;
-    _cameraOpenDebounce?.cancel();
-    _cameraOpenDebounce = Timer(const Duration(milliseconds: 350), () {
-      // re-check visibility at FIRE time: the user may have left during the
-      // 350ms coalescing window (requirement #2)
-      if (mounted && _viewfinderVisible) _initCamera(passive: true);
+    // Latest request wins: a second schedule in the same turn may follow a
+    // suspend, so record the epoch it was issued at and let the queued
+    // microtask read it at fire time.
+    _cameraInitScheduledEpoch = _cameraSuspendEpoch;
+    if (_cameraInitScheduled) return;
+    _cameraInitScheduled = true;
+    // The old debounce Timer doubled as the "a suspend cancels the queued
+    // reopen" latch (it was cancelled in _suspendCamera). A microtask cannot
+    // be cancelled, so compare the suspend epoch instead: _suspendCamera bumps
+    // it synchronously on every path, including the deferred-release one.
+    scheduleMicrotask(() {
+      _cameraInitScheduled = false;
+      // re-check visibility AND the suspend epoch at FIRE time: the user may
+      // have left meanwhile (requirement #2)
+      if (mounted && _cameraInitScheduledEpoch == _cameraSuspendEpoch && _viewfinderVisible) {
+        _initCamera(passive: true);
+      }
     });
   }
 
@@ -860,6 +945,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       _touchCamera();
     }
     if (!cameraReadyCheck && mounted) {
+      // Still opening/initialising: the 2s wait above is only a bound, not the
+      // real duration. The spinner (with its 相机启动中… caption) is the honest
+      // state — writing _cameraError here used to hide the whole shutter bar
+      // behind a false "相机暂时无法打开" veil while the camera was in fact
+      // coming up fine. A REAL failure is surfaced by _initCamera's own catch.
+      if (_cameraInitBusy) return false;
       // Never strand the user on a silent spinner: revive failed. An
       // idle-parked camera keeps its black veil (truthful, and the veil says
       // how to retry); anything else gets the error UI + its 重试 button.
@@ -1863,7 +1954,6 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _encoder.stop();
     _zoom.dispose();
     _cameraOpenRetry?.cancel();
-    _cameraOpenDebounce?.cancel();
     _releaseFallback?.cancel();
     final cam = _camera;
     _camera = null;
@@ -2079,11 +2169,23 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (cameraReadyCheck && _camera != null) {
       return _previewArea(_camera!, wide);
     }
-    // connected but camera still initialising
+    // connected but camera still initialising (open / restart / lens switch)
     return Stack(
       children: [
         const BackgroundArt(widthFactor: 0.4),
-        const Center(child: CircularProgressIndicator(color: Colors.white54)),
+        Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(color: Colors.white54),
+              const SizedBox(height: 12),
+              Text(
+                '相机启动中…',
+                style: TextStyle(fontSize: 12, color: PLColors.of(context).textTertiary),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -2317,7 +2419,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   Future<void> _ensureDirections() async {
     if (_availableDirections.isNotEmpty) return;
     try {
-      final dirs = (await availableCameras()).map((c) => c.lensDirection).toSet();
+      final dirs = (await _availableCamerasCached()).map((c) => c.lensDirection).toSet();
       if (mounted) setState(() => _availableDirections = dirs);
     } catch (_) {}
   }
@@ -2361,6 +2463,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       _socket?.reportLens(reqId, ok: true, lens: _lensPref.name, available: _lensNames());
       return true;
     } catch (_) {
+      // The switch failed against the enumerated device: the inventory may be
+      // stale (camera unplugged / module swap) — re-enumerate next time.
+      _availableCamerasCache = null;
       _socket?.reportLens(reqId, ok: false, reason: '镜头切换失败(相机被占用或初始化出错)');
       return false;
     } finally {

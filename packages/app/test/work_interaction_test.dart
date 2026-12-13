@@ -318,19 +318,26 @@ void main() {
       injectScrollableContent();
       await tester.pumpAndSettle();
 
-      bool railShown() => tester
-          .widgetList(
-            find.byWidgetPredicate((w) => w.runtimeType.toString() == '_WorkRailColumn'),
-          )
-          .isNotEmpty;
-      expect(railShown(), isFalse, reason: 'A1:平时隐藏');
+      // 2026-12-12:三钮常驻挂载（只切 opacity），用 opacity 表示显隐；
+      // 滚动首帧不再新建 BackdropFilter。
+      double railOpacity() {
+        final col = find.byWidgetPredicate(
+          (w) => w.runtimeType.toString() == '_WorkRailColumn',
+        );
+        if (col.evaluate().isEmpty) return -1;
+        final op =
+            find.ancestor(of: col.first, matching: find.byType(Opacity)).first;
+        return tester.widget<Opacity>(op).opacity;
+      }
+
+      expect(railOpacity(), 0, reason: 'A1:平时隐藏（opacity 0）');
 
       // 滑动列表(用户滚动信号)→ 浮出;松手 ScrollEnd 后 2s 续计时
       await tester.drag(find.byType(ListView), const Offset(0, 120));
       await tester.pump();
-      expect(railShown(), isTrue, reason: 'A1:用户滑动 → 定位条出现');
+      expect(railOpacity(), 1, reason: 'A1:用户滑动 → 定位条出现');
       await tester.pump(const Duration(milliseconds: 2100));
-      expect(railShown(), isFalse, reason: 'A1:停止滑动超过 2 秒后隐藏');
+      expect(railOpacity(), 0, reason: 'A1:停止滑动超过 2 秒后隐藏');
     });
 
     testWidgets('⑰-b 右侧偏好:三钮按钮列贴列表区右缘', (tester) async {

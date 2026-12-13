@@ -4948,6 +4948,32 @@ class WorkStore {
                 if (fresh.length == 1) twin = fresh.single;
               }
             }
+            if (twin == null) {
+              // 第四级兜底(2026-12-12 别名修复):上面的同名匹配对别名必然
+              // 失败——用户手输 /压缩 时乐观行 commandName='压缩',而 journal
+              // 的 command/run 记的是规范名 'compact'(host 内置命令 token 映射);
+              // 这条 durable 事件不带 requestId,ack 又还没到(没有 commandId)。
+              // 压缩期间回前台(kick → 增量订阅)就会把它带回来,旧逻辑因此
+              // 另起一行,时间线上出现两条命令气泡(一条 /compact、一条
+              // /压缩 发送中)。
+              //
+              // 手机侧命令目录不一定带别名(旧 host / 冷会话),所以不靠别名表,
+              // 改用唯一性:同会话、仍在发送中、尚未被任何 run 收养过的命令
+              // 乐观行**恰好一条**时,认定就是它。有多条时不猜——退回新建一行,
+              // 至多保留「少合并一次」的旧表现,绝不会把两个不同的命令并成一条。
+              final unfolded = _pendingRows.values
+                  .where(
+                    (p) =>
+                        p.kind == 'command' &&
+                        p.sendState == 'sending' &&
+                        (p.sessionKey == null ||
+                            p.sessionKey == subscribedId.value) &&
+                        (p.requestId == null ||
+                            !_clientCommandFolded.contains(p.requestId)),
+                  )
+                  .toList();
+              if (unfolded.length == 1) twin = unfolded.single;
+            }
             WorkItem row;
             if (twin != null) {
               // adopt IN PLACE: keep the optimistic key (row identity is stable)
@@ -5017,7 +5043,13 @@ class WorkStore {
             // done-without-run 时退而探测 done 事件的 name（形状未实测，缺了
             // 就维持原样，绝不 throw）。
             final name = row?.commandName ?? map?['name']?.toString() ?? '';
-            final suffix = name == 'compact' ? '已压缩对话' : null;
+            // 只有成功结束的 /compact 才是压缩边界:失败的 compact（参数错误、
+            // 摘要失败）同样走 command/done，若也追加「已压缩对话」，定位条
+            // 的压缩起点会把根本未压缩的历史裁掉。
+            final suffix =
+                name == 'compact' && map?['kind']?.toString() == 'success'
+                ? '已压缩对话'
+                : null;
             String withSuffix(String? base) {
               if (suffix == null) return base ?? '';
               if (base == null || base.isEmpty) return suffix;
@@ -5299,6 +5331,13 @@ class WorkStore {
           }
         case 'agent/error':
           {
+            // 回声归属(2026-12-11):agent/error 只有 live 回声(seq<0),host
+            // 以 data.turn 标记所属回合,没有 durable 双胞胎——每趟 refold 都
+            // 会重放它。必须把它折回自己的回合组:回合进行中进 current,已
+            // 闭合去 closedGroups 找;组已不在分页窗口就直接丢弃,绝不落
+            // looseNotes,否则每轮结束后它都会平铺到时间线尾部,在输入框
+            // 上方显示成一条「错误」工具行。
+            final errTurn = (map?['turn'] as num?)?.toInt();
             final row = WorkItem(
               key: nk(),
               kind: 'tool',
@@ -5306,14 +5345,41 @@ class WorkStore {
               toolOk: false,
               resultText: map?['error']?.toString() ?? '模型调用出错',
               seq: seq,
+              turn: errTurn,
             );
-            if (current != null) {
+            if (current != null &&
+                (errTurn == null ||
+                    current.turn == null ||
+                    current.turn == errTurn)) {
               current.notes.add(row..text = row.resultText ?? '');
               // 错误行按正文 note 渲染（不是工具行）→ 不构成工具结尾
               current.trailerIsTool = false;
+            } else if (errTurn != null) {
+              WorkTurnGroup? closed;
+              for (final cg in closedGroups) {
+                if (cg.turn == errTurn) {
+                  closed = cg;
+                  break;
+                }
+              }
+              if (closed != null) {
+                // 回合已在本趟 refold 内闭合:错误明细仍折进该回合组,
+                // 收起态不可见,展开可见。
+                closed.notes.add(row..text = row.resultText ?? '');
+                closed.trailerIsTool = false;
+              } else if (errTurn == _liveTurn[subscribedId.value ?? '']) {
+                // 本回合 live、durable turn/start 尚未折进来:沿用旧行为,
+                // 由尾部合成组(按 turn 标记)接住。
+                looseNotes.add(row..text = row.resultText ?? '');
+              }
+              // else:该回合的 turn/start 已不在分页窗口——丢弃。宁可丢失
+              // 细节,也不让历史错误平铺到时间线尾部(组头/lastTurnEnd 仍
+              // 能表达该回合异常)。
             } else {
-              // text is filled: loose rows join a group whose notes render
-              // item.text (flat _ToolRow rendering reads resultText, unaffected)
+              // 老 host 不带 turn:无法归属,保持旧行为(looseNotes),
+              // 避免误丢 live 错误。text is filled: loose rows join a group
+              // whose notes render item.text (flat _ToolRow rendering reads
+              // resultText, unaffected).
               looseNotes.add(row..text = row.resultText ?? '');
             }
             break;

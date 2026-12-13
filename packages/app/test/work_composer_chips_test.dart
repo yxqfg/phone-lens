@@ -11,12 +11,34 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
+// 相册超选兜底测试要替换 ImagePickerPlatform 单例;它是 image_picker 的
+// 传递依赖,这里只为测试替身直接 import,不新增运行时依赖。
+// ignore: depend_on_referenced_packages
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:lens_mate/core/api.dart' show LensStore;
 import 'package:lens_mate/core/global_link.dart' show homeTab, pendingWorkCapture;
+import 'package:lens_mate/features/camera/crop_screen.dart' show CropScreen;
 import 'package:lens_mate/features/work/work_screen.dart';
 import 'package:lens_mate/features/work/work_store.dart';
+
+/// 假相册:无视 `limit` 返回预置张数(模拟 iOS/部分 ROM 的真实行为),
+/// 用来验证 [_ChatViewState._pickFromGallery] 的循环硬截断。
+class _GalleryPicker extends ImagePickerPlatform {
+  _GalleryPicker(this.files);
+  final List<XFile> files;
+  MultiImagePickerOptions? lastOptions;
+
+  @override
+  Future<List<XFile>> getMultiImageWithOptions({
+    MultiImagePickerOptions options = const MultiImagePickerOptions(),
+  }) async {
+    lastOptions = options;
+    return files;
+  }
+}
 
 void main() {
   final work = WorkStore.instance;
@@ -154,7 +176,16 @@ void main() {
     }
   }
 
-  Future<void> pumpChat(WidgetTester tester) async {
+  Future<void> pumpChat(
+    WidgetTester tester, {
+    Size? surfaceSize,
+    EdgeInsets viewInsets = EdgeInsets.zero,
+  }) async {
+    if (surfaceSize != null) {
+      tester.view.physicalSize = surfaceSize;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+    }
     late LensStore store;
     String? subReq;
     await tester.runAsync(() async {
@@ -196,7 +227,10 @@ void main() {
       home: Builder(
         builder: (c) => MediaQuery(
           // 光标无限 repeat 动画会让 pumpAndSettle 不收敛(同 iteration_ui_test)
-          data: MediaQuery.of(c).copyWith(disableAnimations: true),
+          data: MediaQuery.of(c).copyWith(
+            disableAnimations: true,
+            viewInsets: viewInsets,
+          ),
           child: WorkScreen(store: store),
         ),
       ),
@@ -444,27 +478,27 @@ void main() {
 
     expect(find.widgetWithText(ListTile, '添加图片'), findsOneWidget);
     expect(find.widgetWithText(ListTile, '添加文件'), findsOneWidget);
-    // 需求1:弹层上方提示长按 1.5 秒可直达取景拍照。
-    expect(find.text('长按 + 1.5 秒，直接进入取景页拍照'), findsOneWidget);
+    // 需求1:弹层上方提示长按 1 秒可直达取景拍照。
+    expect(find.text('长按 + 1 秒，直接进入取景页拍照'), findsOneWidget);
     // 图片的两个来源不该出现在第一层(避免三类来源混在一张列表里)
     expect(find.widgetWithText(ListTile, '从相册选图'), findsNothing);
     expect(find.widgetWithText(ListTile, '取景拍一张'), findsNothing);
   });
 
-  testWidgets('⑫-a 长按「+」1.5 秒直拍:未到阈值不触发,到 1.5s 直接 arm 取景回调', (tester) async {
+  testWidgets('⑫-a 长按「+」1 秒直拍:未到阈值不触发,到 1s 直接 arm 取景回调', (tester) async {
     await pumpChat(tester);
     homeTab.value = 99; // 任意非取景页签,验证长按会切到取景 tab
     pendingWorkCapture.value = null;
 
     final g = await tester.startGesture(tester.getCenter(plusButton()));
-    await tester.pump(const Duration(milliseconds: 1400));
-    expect(pendingWorkCapture.value, isNull, reason: '未到 1.5s 阈值不能 arm 取景回调');
+    await tester.pump(const Duration(milliseconds: 900));
+    expect(pendingWorkCapture.value, isNull, reason: '未到 1s 阈值不能 arm 取景回调');
     expect(homeTab.value, 99, reason: '未到阈值不应切 tab');
     expect(find.widgetWithText(ListTile, '添加图片'), findsNothing,
         reason: '长按不能弹出附件菜单');
 
-    await tester.pump(const Duration(milliseconds: 100)); // 累计 1.5s
-    expect(pendingWorkCapture.value, isNotNull, reason: '1.5s 长按应直接 arm 取景拍照');
+    await tester.pump(const Duration(milliseconds: 100)); // 累计 1s
+    expect(pendingWorkCapture.value, isNotNull, reason: '1s 长按应直接 arm 取景拍照');
     expect(homeTab.value, 0, reason: '长按应直接切到取景页');
     expect(find.widgetWithText(ListTile, '添加图片'), findsNothing,
         reason: '长按直达取景,不经过附件弹层');
@@ -924,5 +958,414 @@ void main() {
     expect(find.descendant(of: bubble, matching: find.text('compact')), findsOneWidget,
         reason: 'store 已剥一层 + 气泡再规范化一次 → compact');
     expect(find.text('//compact'), findsNothing);
+  });
+
+  // ── 1.2.x:/ @ 面板改浮层 + 图片上限 10 的验收 ────────────────────────────
+  testWidgets('㉚ 命令面板是浮层:开合不改变列表尺寸,点面板外空白收起', (tester) async {
+    await pumpChat(tester);
+    // 空态不渲染时间线;注入一条 durable 用户消息,让列表真的存在。
+    work.debugIngestEventForTest({
+      'type': 'user/message',
+      'seq': 1,
+      'time': 1700000000001,
+      'data': {
+        'content': [
+          {'type': 'text', 'text': '你好'}
+        ],
+        'source': {'kind': 'user', 'rpcId': 'rpc-seed'},
+        'role': 'user',
+        'id': 'm-seed',
+      },
+    });
+    await tester.pump();
+    // 时间线是唯一 reverse 的 ListView(附件条/面板都是正向列表)。
+    Finder timeline() =>
+        find.byWidgetPredicate((w) => w is ListView && w.reverse);
+    expect(timeline(), findsOneWidget, reason: '空会话只有时间线一个 reverse ListView');
+    final listSizeBefore = tester.getSize(timeline());
+    final composerTopBefore = tester.getTopLeft(find.byType(TextField).first).dy;
+
+    await tester.enterText(field(), '/');
+    await tester.pump(); // controller listener → show overlay
+    await tester.pump(); // commands_list ack → 面板内容
+
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget, reason: '命令目录应渲染');
+    expect(find.byType(ListView), findsNWidgets(2), reason: '时间线 + 面板各一个 ListView');
+    expect(tester.getSize(timeline()), listSizeBefore,
+        reason: '面板必须不占布局:开面板前后列表尺寸一致');
+    expect(tester.getTopLeft(find.byType(TextField).first).dy, composerTopBefore,
+        reason: '面板不能顶起输入框/composer');
+
+    final panel = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SuggestPanel');
+    expect(panel, findsOneWidget);
+    final panelRect = tester.getRect(panel);
+    expect(panelRect.bottom, lessThanOrEqualTo(composerTopBefore),
+        reason: '面板底边锚定在 composer 顶部上方');
+    // 输入区圆角卡左右各 6 margin → 卡宽 = 屏宽 - 12;composer 内容宽再减
+    // 边框 0.5×2(decoration 的 padding)。可见卡片宽 = composer 实测宽 - 20
+    // (面板自身左右各 10 留白),不再沿用旧的 800 - 20。
+    final dockFinder = find.byKey(const ValueKey('work-composer-dock'));
+    expect(dockFinder, findsOneWidget, reason: '底部输入区应包在圆角卡里');
+    final composerFinder =
+        find.byWidgetPredicate((w) => w.runtimeType.toString() == '_Composer');
+    final composerWidth = tester.getSize(composerFinder).width;
+    expect(composerWidth, lessThanOrEqualTo(800 - 12),
+        reason: '卡左右各 6 margin 后 composer 不得占满屏宽');
+    expect(composerWidth, greaterThan(800 - 15),
+        reason: '只允许 0.5×2 边框内缩,不能额外变窄');
+    final card = find.descendant(of: panel, matching: find.byType(Material)).first;
+    expect(tester.getSize(card).width,
+        moreOrLessEquals(composerWidth - 20, epsilon: 0.5),
+        reason: '面板左右各留 10,不能贴边');
+
+    // 点面板外空白(列表区)→ 面板收起,列表尺寸仍不变
+    await tester.tapAt(const Offset(400, 120));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ListTile, '/compact'), findsNothing, reason: '点空白应收起面板');
+    expect(find.byType(ListView), findsOneWidget, reason: '浮层已移除');
+    expect(tester.getSize(timeline()), listSizeBefore, reason: '收起后列表尺寸仍不变');
+  });
+
+  testWidgets('㉛ 相册超选:硬截断到 10 张,只 toast 一次「已忽略 N 张」', (tester) async {
+    await pumpChat(tester);
+    final original = ImagePickerPlatform.instance;
+    final png = Uint8List.fromList(
+      img.encodePng(img.Image(width: 2, height: 2)),
+    );
+    final fake = _GalleryPicker([
+      for (var i = 0; i < 12; i++)
+        XFile.fromData(png, name: 'p$i.png', mimeType: 'image/png'),
+    ]);
+    ImagePickerPlatform.instance = fake;
+    addTearDown(() => ImagePickerPlatform.instance = original);
+
+    await tester.tap(plusButton());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加图片'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从相册选图'));
+    await tester.pump(); // 关闭来源弹层,_pickFromGallery 启动
+
+    // 每张图的压缩走 compute(isolate):fake async 下 pump(刷微任务)与
+    // runAsync(让 isolate 真正跑完)交替推进。
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+    }
+    await tester.pumpAndSettle();
+
+    expect(fake.lastOptions?.limit, 10, reason: '相册选择器应收到剩余额度 10');
+    expect(find.text('最多 10 张，已忽略 2 张'), findsOneWidget,
+        reason: '超出的 2 张只提示一次,不能逐张弹');
+    final barFinder =
+        find.byWidgetPredicate((w) => w.runtimeType.toString() == '_AttachmentBar');
+    expect(barFinder, findsOneWidget);
+    final dynamic bar = tester.widget(barFinder);
+    expect((bar.attachments as List).length, 10,
+        reason: '选 12 张只能进 10 张,绝不能 12 张全部进 _attachments');
+  });
+
+  // ── 1.2.5:输入区圆角卡 + 附件内嵌 + 点击编辑 + 图片总预算 ─────────────────
+
+  State chatState(WidgetTester tester) => tester.state<State>(
+        find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'),
+      );
+
+  Uint8List testPng({int w = 18, int h = 12}) =>
+      Uint8List.fromList(img.encodePng(img.Image(width: w, height: h)));
+
+  void addDraftImage(WidgetTester tester, Uint8List bytes, String name) {
+    (chatState(tester) as dynamic).debugAddDraftImageForTest(bytes, name);
+  }
+
+  Finder composerDock() => find.byKey(const ValueKey('work-composer-dock'));
+
+  Finder attachmentBar() => find.byKey(const ValueKey('work-attachment-bar'));
+
+  /// 私有 widget 本体(读 attachments 字段;byKey 命中的是它内部的 SizedBox)。
+  Finder attachmentBarWidget() => find.byWidgetPredicate(
+        (w) => w.runtimeType.toString() == '_AttachmentBar',
+      );
+
+  /// compute(isolate) 走真实时间:fake async 的 pump 与 runAsync 交替推进。
+  Future<void> settleAsyncWork(WidgetTester tester, {int rounds = 40}) async {
+    for (var i = 0; i < rounds; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+    }
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('㉜ 输入区圆角卡:四块都在 dock 内;附件条 64 高、48×48 缩略图、文件名可见', (tester) async {
+    await pumpChat(tester);
+    expect(composerDock(), findsOneWidget, reason: '输入区应有圆角卡容器');
+    final composerFinder =
+        find.byWidgetPredicate((w) => w.runtimeType.toString() == '_Composer');
+    expect(
+      find.ancestor(
+        of: composerFinder,
+        matching: find.byType(OverlayPortal),
+      ),
+      findsOneWidget,
+      reason: 'OverlayPortal 必须仍是 composer 的祖先(锚点不变)',
+    );
+    expect(
+      find.descendant(
+        of: composerDock(),
+        matching:
+            find.byWidgetPredicate((w) => w.runtimeType.toString() == '_QueueDock'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: composerDock(),
+        matching:
+            find.byWidgetPredicate((w) => w.runtimeType.toString() == '_Composer'),
+      ),
+      findsOneWidget,
+    );
+
+    addDraftImage(tester, testPng(), 'p.png');
+    await tester.pump();
+
+    expect(attachmentBar(), findsOneWidget);
+    expect(find.descendant(of: composerDock(), matching: attachmentBar()),
+        findsOneWidget);
+    expect(tester.getSize(attachmentBar()).height, 64,
+        reason: '附件条内嵌后总高 64');
+    final thumb =
+        find.descendant(of: attachmentBar(), matching: find.byType(Image));
+    expect(thumb, findsOneWidget);
+    expect(tester.getSize(thumb).width, 48);
+    expect(tester.getSize(thumb).height, 48);
+    expect(
+      find.descendant(of: attachmentBar(), matching: find.text('p.png')),
+      findsOneWidget,
+      reason: '48 缩略图旁必须能看到文件名',
+    );
+
+    await pickCommand(tester);
+    expect(
+      find.descendant(
+        of: composerDock(),
+        matching: find.byWidgetPredicate(
+          (w) => w.runtimeType.toString() == '_ComposerTokenBar',
+        ),
+      ),
+      findsOneWidget,
+      reason: 'chip 条也应在卡内',
+    );
+  });
+
+  testWidgets('㉝ 附件条 X 删除草稿,不触发编辑页', (tester) async {
+    await pumpChat(tester);
+    addDraftImage(tester, testPng(), 'x.png');
+    await tester.pump();
+
+    final close = find.descendant(
+      of: attachmentBar(),
+      matching: find.byIcon(Icons.close),
+    );
+    expect(close, findsOneWidget);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+
+    expect(attachmentBar(), findsNothing, reason: 'X 删除整张草稿');
+    expect(find.byType(CropScreen), findsNothing, reason: '删除不能顺手打开编辑页');
+  });
+
+  testWidgets('㉞ 点图片 chip 进 CropScreen;完成后替换 bytes/mediaType,name 与数量不变', (tester) async {
+    await pumpChat(tester);
+    final png = testPng();
+    addDraftImage(tester, png, 'pic.png');
+    await tester.pump();
+
+    await tester.tap(
+      find.descendant(of: attachmentBar(), matching: find.byType(Image)),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(CropScreen), findsOneWidget, reason: '点缩略图应进编辑页');
+
+    await settleAsyncWork(tester, rounds: 10); // 等 CropScreen 解出图片
+    expect(find.text('加载图片失败', skipOffstage: false), findsNothing);
+    await tester.tap(find.text('完成'));
+    await settleAsyncWork(tester);
+
+    expect(find.byType(CropScreen), findsNothing);
+    final dynamic bar = tester.widget(attachmentBarWidget());
+    final List atts = bar.attachments as List;
+    expect(atts.length, 1, reason: '编辑只替换,不能增减数量');
+    expect(atts.single.name, 'pic.png', reason: '文件名保持不变');
+    expect(atts.single.mediaType, 'image/jpeg', reason: 'CropScreen 导出 JPEG');
+    expect(atts.single.bytes, isNot(equals(png)), reason: '裁剪/重压后 bytes 必须变化');
+  });
+
+  testWidgets('㉟ 编辑期间草稿被清空:返回后不复活', (tester) async {
+    await pumpChat(tester);
+    addDraftImage(tester, testPng(), 'gone.png');
+    await tester.pump();
+
+    await tester.tap(
+      find.descendant(of: attachmentBar(), matching: find.byType(Image)),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(CropScreen), findsOneWidget);
+
+    // 模拟编辑期间发送/清空(附件列表对象已换)
+    (chatState(tester) as dynamic).debugClearDraftAttachmentsForTest();
+    await tester.pump();
+
+    await settleAsyncWork(tester, rounds: 10);
+    await tester.tap(find.text('完成'));
+    await settleAsyncWork(tester);
+
+    expect(find.byType(CropScreen), findsNothing);
+    expect(attachmentBarWidget(), findsNothing,
+        reason: '编辑结果必须按对象身份丢弃,不能复活已清空的草稿');
+  });
+
+  testWidgets('㊱ 10 张图片横向滚动可到最后一张,无 overflow', (tester) async {
+    await pumpChat(tester);
+    for (var i = 0; i < 10; i++) {
+      addDraftImage(tester, testPng(w: 4 + i), 'img$i.png');
+    }
+    await tester.pump();
+
+    final dynamic bar = tester.widget(attachmentBarWidget());
+    expect((bar.attachments as List).length, 10);
+    expect(find.text('img9.png'), findsNothing, reason: '初始视口装不下第 10 张');
+    await tester.drag(attachmentBar(), const Offset(-2200, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('img9.png'), findsOneWidget, reason: '横向滚动应能到最后一张');
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(
+        of: attachmentBar(),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(scrollable.position.pixels, greaterThan(0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('㊲ 360×640 + 键盘 300 + 10 图 + 5 行文本 + 暂停队列:无 overflow', (tester) async {
+    await pumpChat(
+      tester,
+      surfaceSize: const Size(360, 640),
+      viewInsets: const EdgeInsets.only(bottom: 300),
+    );
+    for (var i = 0; i < 10; i++) {
+      addDraftImage(tester, testPng(w: 4 + i), 'n$i.png');
+    }
+    await tester.enterText(field(), '第一行\n第二行\n第三行\n第四行\n第五行');
+    await tester.pump();
+    work.feedFrameForTest({
+      'type': 'queue_state',
+      'sessionId': 'S',
+      'items': [
+        {
+          'id': 'h1',
+          'placement': 'queued',
+          'text': '排队消息',
+          'preview': '排队消息',
+          'requestId': 'rid1',
+          'images': <Map<String, dynamic>>[],
+          'files': <Map<String, dynamic>>[],
+          'editable': true,
+        },
+      ],
+      'paused': true,
+      'running': false,
+      'revision': 1,
+    });
+    await tester.pump();
+
+    expect(find.text('由于你中断了当前响应，队列已暂停'), findsOneWidget,
+        reason: '前置:暂停队列卡确实在场');
+    expect(composerDock(), findsOneWidget);
+    expect(attachmentBar(), findsOneWidget);
+    expect(tester.widget<TextField>(field()).maxLines, 3,
+        reason: '矮视口 + 键盘时输入框降为 3 行,避免顶破 body Column');
+    expect(tester.takeException(), isNull,
+        reason: '键盘 + 10 图 + 多行 + 暂停队列不得溢出');
+  });
+
+  testWidgets('㊳ 面板与附件条共存:时间线尺寸与 composer 位置不变', (tester) async {
+    await pumpChat(tester);
+    work.debugIngestEventForTest({
+      'type': 'user/message',
+      'seq': 1,
+      'time': 1700000000002,
+      'data': {
+        'content': [
+          {'type': 'text', 'text': '你好'}
+        ],
+        'source': {'kind': 'user', 'rpcId': 'rpc-seed-2'},
+        'role': 'user',
+        'id': 'm-seed-2',
+      },
+    });
+    await tester.pump();
+    addDraftImage(tester, testPng(), 'panel.png');
+    await tester.pump();
+
+    Finder timeline() =>
+        find.byWidgetPredicate((w) => w is ListView && w.reverse);
+    expect(timeline(), findsOneWidget);
+    final listSizeBefore = tester.getSize(timeline());
+    final composerTopBefore = tester.getTopLeft(find.byType(TextField).first).dy;
+
+    await tester.enterText(field(), '/');
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget);
+    expect(tester.getSize(timeline()), listSizeBefore,
+        reason: '面板是浮层,附件条在场时开面板不能改变时间线尺寸');
+    expect(tester.getTopLeft(find.byType(TextField).first).dy, composerTopBefore,
+        reason: '输入框位置也不能被面板顶起');
+    final panel = find.byWidgetPredicate((w) => w.runtimeType.toString() == '_SuggestPanel');
+    expect(panel, findsOneWidget);
+    final card = find.descendant(of: panel, matching: find.byType(Material)).first;
+    final composerWidth = tester
+        .getSize(find.byWidgetPredicate((w) => w.runtimeType.toString() == '_Composer'))
+        .width;
+    expect(tester.getSize(card).width,
+        moreOrLessEquals(composerWidth - 20, epsilon: 0.5));
+  });
+
+  testWidgets('㊴ 时间线整体 ExcludeFocus:正文选区不会把焦点还给 composer 弹键盘', (tester) async {
+    await pumpChat(tester);
+    work.debugIngestEventForTest({
+      'type': 'user/message',
+      'seq': 1,
+      'time': 1700000000003,
+      'data': {
+        'content': [
+          {'type': 'text', 'text': '你好'}
+        ],
+        'source': {'kind': 'user', 'rpcId': 'rpc-seed-3'},
+        'role': 'user',
+        'id': 'm-seed-3',
+      },
+    });
+    await tester.pump();
+    final timeline = find.byWidgetPredicate((w) => w is ListView && w.reverse);
+    expect(timeline, findsOneWidget);
+    // SelectionArea/SelectableText 在触摸时会 requestFocus;流式行在输出结束
+    // 被卸载时 FocusScope 会把 composer 作为 previousFocusedChild 恢复并带
+    // keyboard token → Android 自动弹 IME。时间线整体 ExcludeFocus 后,
+    // SelectableRegion 的 requestFocus 直接 no-op,根断这条链。
+    expect(
+      find.ancestor(of: timeline, matching: find.byType(ExcludeFocus)),
+      findsOneWidget,
+      reason: '消息时间线必须被 ExcludeFocus 包住(见 work_screen 注释)',
+    );
   });
 }

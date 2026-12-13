@@ -11,12 +11,13 @@ WorkItem _user(String key, {int? seq}) =>
 WorkItem _assistant(String key, {int? seq}) =>
     WorkItem(key: key, kind: 'assistant', text: 'a:$key', seq: seq);
 
-WorkItem _compact(String key, {int? seq, String? name, String? text}) => WorkItem(
+WorkItem _compact(String key, {int? seq, String? name, String? text, String? kind}) => WorkItem(
       key: key,
       kind: 'command',
       text: '/compact',
       seq: seq,
       commandName: name,
+      commandKind: kind,
       commandText: text,
     );
 
@@ -47,6 +48,16 @@ void main() {
 
     test('commandText 为 null 不抛', () {
       expect(workRailIsCompactionRow(_compact('c4')), isFalse);
+    });
+
+    test('commandKind=="error" 的失败 /compact 不命中（不是压缩边界）', () {
+      expect(
+        workRailIsCompactionRow(
+          _compact('c5', name: 'compact', kind: 'error', text: 'Usage: /compact'),
+        ),
+        isFalse,
+        reason: '失败 compact 未压缩任何历史,不能裁掉压缩前的刻度',
+      );
     });
   });
 

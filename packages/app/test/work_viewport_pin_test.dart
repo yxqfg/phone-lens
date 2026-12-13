@@ -123,19 +123,29 @@ void main() {
   /// 把 target 滚进外层列表视口(以 ListView 的真实 rect 判定,不用魔法数:
   /// 内嵌滚动窗口被 ConstrainedBox 封顶后,目标可能只能落在视口下半部)。
   /// 从最旧端往最新端扫,命中「完整落在列表可视区内」即停。
+  /// 底部浮层(输入卡等)盖住列表最后 [dockH] dp,测试的「可见区」必须扣掉
+  /// 这一截,否则目标停在浮层后面、点击会落到浮层上。
+  double listBottomPad(WidgetTester tester) {
+    final chat = tester.state<State>(
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'),
+    );
+    return (chat as dynamic).debugListBottomPadForTest() as double;
+  }
+
   Future<bool> bringIntoView(
     WidgetTester tester,
     ScrollableState s,
     Finder target,
   ) async {
     final listRect = tester.getRect(find.byType(ListView));
+    final visibleBottom = listRect.bottom - listBottomPad(tester);
     for (var round = 0; round < 6; round++) {
       s.position.jumpTo(s.position.maxScrollExtent);
       await tester.pump();
       for (var k = 0; k < 300; k++) {
         if (target.evaluate().isNotEmpty) {
           final r = tester.getRect(target);
-          if (r.top >= listRect.top + 8 && r.bottom <= listRect.bottom - 8) {
+          if (r.top >= listRect.top + 8 && r.bottom <= visibleBottom) {
             return true;
           }
         }
@@ -149,7 +159,7 @@ void main() {
     await tester.pump();
     if (target.evaluate().isEmpty) return false;
     final r = tester.getRect(target);
-    return r.top >= listRect.top + 8 && r.bottom <= listRect.bottom - 8;
+    return r.top >= listRect.top + 8 && r.bottom <= visibleBottom;
   }
 
   /// 长历史铺底(让 maxScrollExtent 足够大,"跳到最顶"可观测)。

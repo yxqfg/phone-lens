@@ -139,6 +139,9 @@ void main() {
       );
       // 页面比一屏长：滚到底再断言最后一条。
       await tester.scrollUntilVisible(find.text('发送测试提醒'), 200);
+      // 玻璃卡分组后页面更高，ensureVisible 的跳转要再泵一帧才落到
+      // RenderObject 上（否则随后的 tap 仍按旧坐标命中屏幕外）。
+      await tester.pumpAndSettle();
       expect(find.text('发送测试提醒'), findsOneWidget);
       expect(store.backgroundActivityEnabled, isFalse);
       expect(store.notifySessionDone, isTrue);
@@ -282,6 +285,7 @@ void main() {
       await pumpPage(tester, store);
 
       await tester.scrollUntilVisible(find.text('发送测试提醒'), 200);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('发送测试提醒'));
       await tester.pumpAndSettle();
 

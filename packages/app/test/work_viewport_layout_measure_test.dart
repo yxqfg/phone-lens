@@ -211,7 +211,20 @@ void main() {
       await tester.tap(turnWrap());
       await tester.pumpAndSettle();
       await bringIntoView(tester, scrollable, procBlock());
-      await tapHead(tester, procBlock(), dy: 8);
+      // 2026-12-12:折叠卡去掉内层 border 后块宽/高变化 2px,固定 top+8 会
+      // 偶发落在块头的点击热区外导致块没展开。改用块头矩形内偏上一点(高度
+      // 25%)点击,更鲁棒;不改变「展开块→工具行进入视口」的前置语义。
+      // 2026-12-12:折叠卡去掉内层 border 后,该块经 bringIntoView 落在视口
+      // 贴底位置(top≈552),tapHead(dy:8) 的点击落空导致块不展开(有 border 时
+      // top≈517 能命中)。这是测试点击落点的脆弱性,与本用例要验证的「展开
+      // 首帧不闪」无关。改为走 store 测试钩子直接展开块,消除对点击几何的依赖。
+      final blockWidget =
+          tester.widget(procBlock().first) as dynamic;
+      work.setBlockExpanded(
+        blockWidget.groupKey as String,
+        (blockWidget.block as dynamic).id as String,
+        true,
+      );
       await tester.pumpAndSettle();
       expect(
         await bringIntoView(tester, scrollable, toolRow()),

@@ -696,6 +696,74 @@ class LensStore {
   Future<void> setWorkRailSkipCompacted(bool v) =>
       _prefs.setBool(_kWorkRailSkipCompacted, v);
 
+  // ── 工作页输入区毛玻璃(2026-12-11)──────────────────────────────────────
+  static const _kWorkGlassDock = 'lens.workGlassDock';
+
+  /// 输入区毛玻璃：默认开。玻璃走 lightweight shader（standard 档），比
+  /// BackdropFilter 便宜；仍嫌费电/掉帧的机器可在设置里关掉，退回 1.2.4 的
+  /// 不透明圆角卡。
+  bool get workGlassDock => _prefs.getBool(_kWorkGlassDock) ?? true;
+  Future<void> setWorkGlassDock(bool v) => _prefs.setBool(_kWorkGlassDock, v);
+
+  // 玻璃外观参数(工作 → 输入区外观):透明度 / 底色档位 / 旧明暗数值。
+  // 透明度存 0..1 原始值，getter 带默认——偏冷、略暗的灰白，不是纯白
+  // (纯白在深色背景上会显得"发飘")。
+  static const _kWorkGlassTintAlpha = 'lens.workGlassTintAlpha';
+  static const _kWorkGlassTintLightness = 'lens.workGlassTintLightness';
+  static const _kWorkGlassTintMode = 'lens.workGlassTintMode';
+
+  double get workGlassTintAlpha =>
+      _prefs.getDouble(_kWorkGlassTintAlpha) ?? 0.14;
+  Future<void> setWorkGlassTintAlpha(double v) =>
+      _prefs.setDouble(_kWorkGlassTintAlpha, v.clamp(0.02, 0.60));
+
+  /// 底色档位三态：白 / 黑 / 自动。自动 = 跟随主题亮度（浅色模式用白、
+  /// 深色模式用黑）；主设置「跟随系统」时主题亮度本身随系统走，所以自动
+  /// 档天然跟随系统，无需额外监听。
+  static const workGlassTintAuto = 'auto';
+  static const workGlassTintWhite = 'white';
+  static const workGlassTintBlack = 'black';
+  static const _workGlassTintModes = {
+    workGlassTintAuto,
+    workGlassTintWhite,
+    workGlassTintBlack,
+  };
+
+  /// 底色档位，默认自动。
+  ///
+  /// 兼容迁移（2026-12-11 加第三档「自动」之前只有白/黑两档，落盘的是
+  /// lightness 数值而不是档位字符串）：
+  /// 1. prefs 有显式且合法的 mode → 用它；
+  /// 2. 没有 mode、但存过旧 lightness（用户以前明确点过白/黑）→ 按
+  ///    0.88 = 白、0.10 = 黑反推；
+  /// 3. 两者都没有（新装 / 从未选过）→ 自动。
+  String get workGlassTintMode {
+    final stored = _prefs.getString(_kWorkGlassTintMode);
+    if (stored != null && _workGlassTintModes.contains(stored)) {
+      return stored;
+    }
+    final lightness = _prefs.getDouble(_kWorkGlassTintLightness);
+    if (lightness != null) {
+      return lightness >= 0.5 ? workGlassTintWhite : workGlassTintBlack;
+    }
+    return workGlassTintAuto;
+  }
+
+  /// 写入底色档位。只接受三个合法值，非法值静默降级为自动（不抛异常，
+  /// 脏数据不能让设置页崩掉）。
+  Future<void> setWorkGlassTintMode(String v) => _prefs.setString(
+    _kWorkGlassTintMode,
+    _workGlassTintModes.contains(v) ? v : workGlassTintAuto,
+  );
+
+  /// 旧字段，仅兼容：白/黑两档时代的 lightness 数值（0.88 = 白，0.10 = 黑）。
+  /// 新版以 [workGlassTintMode] 为准；本字段只在设置页点白/黑时双写，
+  /// 供旧版 App 降级运行时仍显示原来的白/黑。
+  double get workGlassTintLightness =>
+      _prefs.getDouble(_kWorkGlassTintLightness) ?? 0.88;
+  Future<void> setWorkGlassTintLightness(double v) =>
+      _prefs.setDouble(_kWorkGlassTintLightness, v.clamp(0.0, 1.0));
+
   // ── 提醒与后台 (Settings → 提醒与后台; A6) ─────────────────────────────────
   // 四个偏好各管一件事：
   //   backgroundActivityEnabled — 离开 App 是否保持连接（Android 前台服务）；
@@ -788,6 +856,42 @@ class LensStore {
   }
 
   Future<void> setThemeMode(String v) => _prefs.setString(_kThemeMode, v);
+
+  // ── global wallpaper (Settings → 壁纸; B 批基础设施) ──────────────────────
+  // The cropped/encoded JPEG lives in a fixed file under the app documents
+  // dir (`wallpaper/wallpaper.jpg`, see core/wallpaper.dart); prefs only
+  // remembers its absolute path. A null path = no wallpaper. MaterialApp's
+  // AppBackdrop (ui/app_backdrop.dart) reads the live value through
+  // globalWallpaperPath, seeded in main() and dual-written on every change.
+  static const _kWallpaperPath = 'lens.wallpaperPath';
+  static const _kWallpaperDim = 'lens.wallpaperDim';
+
+  /// Absolute path of the installed wallpaper JPEG, or null when unset.
+  /// Callers that paint the wallpaper should still verify the file exists —
+  /// a stale path (user cleared app data / file deleted) must degrade to the
+  /// plain theme background.
+  String? get wallpaperPath {
+    final v = _prefs.getString(_kWallpaperPath);
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  Future<void> setWallpaperPath(String? v) => v == null
+      ? _prefs.remove(_kWallpaperPath)
+      : _prefs.setString(_kWallpaperPath, v);
+
+  /// Black scrim over the wallpaper, 0..0.7. Default 0.50 keeps text legible
+  /// on busy photos (2026-12-12 用户要求从 0.25 调到 50%); 0 = raw image,
+  /// 0.7 = nearly dark. 只影响从没动过滑条的用户——已存的值原样保留。
+  static const double wallpaperDimDefault = 0.50;
+
+  double get wallpaperDim {
+    final v = _prefs.getDouble(_kWallpaperDim);
+    if (v == null || v.isNaN) return wallpaperDimDefault;
+    return v.clamp(0.0, 0.7);
+  }
+
+  Future<void> setWallpaperDim(double v) =>
+      _prefs.setDouble(_kWallpaperDim, v.clamp(0.0, 0.7));
 
   /// Default crop frame = a box of this fraction of the image, centered
   /// (1.0 → the whole image; 1.2.3 起手柄贴边也能拖，不再需要留边)。

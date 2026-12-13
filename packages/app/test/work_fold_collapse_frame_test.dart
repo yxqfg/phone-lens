@@ -151,12 +151,22 @@ void main() {
     }
   }
 
+  /// 底部浮层(输入卡等)盖住列表最后 [dockH] dp,测试的「可见区」必须扣掉
+  /// 这一截,否则目标停在浮层后面、点击会落到浮层上。
+  double listBottomPad(WidgetTester tester) {
+    final chat = tester.state<State>(
+      find.byWidgetPredicate((w) => w.runtimeType.toString() == '_ChatView'),
+    );
+    return (chat as dynamic).debugListBottomPadForTest() as double;
+  }
+
   Future<bool> bringIntoView(
     WidgetTester tester,
     ScrollableState s,
     Finder target,
   ) async {
     final listRect = tester.getRect(find.byType(ListView));
+    final visibleBottom = listRect.bottom - listBottomPad(tester);
     for (var round = 0; round < 6; round++) {
       s.position.jumpTo(s.position.maxScrollExtent);
       await tester.pump();
@@ -165,7 +175,7 @@ void main() {
           final r = tester.getRect(
             target.evaluate().length == 1 ? target : target.first,
           );
-          if (r.top >= listRect.top + 8 && r.bottom <= listRect.bottom - 8) {
+          if (r.top >= listRect.top + 8 && r.bottom <= visibleBottom) {
             return true;
           }
         }

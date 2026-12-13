@@ -13,7 +13,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:lens_mate/core/api.dart' show LensStore;
 import 'package:lens_mate/features/work/work_screen.dart';
 import 'package:lens_mate/features/work/work_store.dart';
 
@@ -47,6 +49,12 @@ WorkModelCatalog _catalog() => WorkModelCatalog(
       failures: [kLongFailure],
     );
 
+/// 毛玻璃关闭的真实 store(与其它测试同一套 mock prefs 方式)。
+Future<LensStore> _store() async {
+  SharedPreferences.setMockInitialValues({'lens.workGlassDock': false});
+  return LensStore(await SharedPreferences.getInstance());
+}
+
 /// 与生产弹层相同的 _ModelSheet,按给定逻辑视口/字号缩放 pump。
 /// MaterialApp 提供 Theme(PLColors.of 依赖)+ Directionality;Scaffold 提供
 /// Material(ListTile/IconButton 的 InkWell 依赖);内层 MediaQuery copyWith
@@ -55,13 +63,16 @@ Future<void> _pumpSheet(WidgetTester tester, {Size size = const Size(411, 891), 
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
+  final store = await _store();
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
         body: Builder(
           builder: (context) => MediaQuery(
             data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(textScale)),
-            child: modelSheetForTest(WorkStore.instance),
+            // 毛玻璃关闭的实色样式(改造前的断言口径;磨砂嵌套层见
+            // work_glass_overlays_test)。
+            child: modelSheetForTest(WorkStore.instance, store: store),
           ),
         ),
       ),

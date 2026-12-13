@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import 'core/api.dart';
 import 'core/background_service.dart';
 import 'core/global_link.dart';
 import 'core/notification_service.dart';
+import 'core/perf_log.dart';
 import 'core/routes.dart';
 import 'core/update_check.dart';
 import 'core/upload_queue.dart';
@@ -23,6 +25,8 @@ import 'ui/theme_tokens.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 仅 `--dart-define=PERF_LOG=true` 的实测包生效;正式包里是空操作。
+  PerfLog.install();
   // keep the app UI always portrait (it doesn't follow the system auto-rotate);
   // the PC orientation is driven by the phone's SENSOR, not this lock.
   await SystemChrome.setPreferredOrientations([
@@ -48,6 +52,16 @@ Future<void> main() async {
   // MaterialApp the user sees on launch already matches the stored choice
   // (the top-level notifier can't read the store by itself — see its doc).
   globalThemeMode.value = store.themeMode;
+  // Seed the wallpaper notifiers before the first frame: the work session
+  // view paints the stored image from frame one (壁纸只在会话页生效). A path
+  // whose file vanished (app data cleared by some cleaner, manual delete)
+  // degrades to "no wallpaper" instead of painting a broken image.
+  final storedWallpaper = store.wallpaperPath;
+  globalWallpaperPath.value = (storedWallpaper != null &&
+          File(storedWallpaper).existsSync())
+      ? storedWallpaper
+      : null;
+  globalWallpaperDim.value = store.wallpaperDim;
   runApp(LensApp(store: store));
   // 首帧后再碰原生后台服务：此时 FlutterEngine 已可处理 MethodChannel，
   // 也避免启动关键路径被系统弹窗/服务启动拖慢。
@@ -85,6 +99,7 @@ final ThemeData _lightTheme = ThemeData(
     outlineVariant: PLColors.light().divider,
     error: PLColors.light().danger,
   ),
+  // 壁纸（B 批）不再全局铺底：Theme 保持原样，壁纸只在工作会话流内绘制。
   scaffoldBackgroundColor: PLColors.light().scaffoldBg,
 );
 
@@ -120,6 +135,21 @@ class LensApp extends StatelessWidget {
   }
 }
 
+/// Whether the narrow-layout bottom NavigationBar must step aside: on the work
+/// tab, a conversation is open, and the work tab actually exists (Beta on).
+/// Hiding it hands the 60dp back to the conversation viewport / composer.
+///
+/// Only the narrow Scaffold consults this — wide layouts use a NavigationRail
+/// and keep it regardless. `workTab` is -1 when the work tab isn't mounted, so
+/// every `tab == workTab` comparison fails then; the explicit check just makes
+/// that contract readable (and testable).
+bool shouldHideHomeNav({
+  required int tab,
+  required int workTab,
+  required String? subscribedId,
+}) =>
+    workTab >= 0 && tab == workTab && subscribedId != null;
+
 class HomeScreen extends StatefulWidget {
   final LensStore store;
   const HomeScreen({super.key, required this.store});
@@ -131,6 +161,28 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _tab = 0;
   bool _updateDialogShown = false;
+
+  /// Last verdict of [shouldHideHomeNav] rendered by [build]. The
+  /// `subscribedId` listener compares against it so entering/leaving a
+  /// conversation costs exactly one rebuild (the flip), not one per value
+  /// change. Tab changes already rebuild through `_onHomeTab`, so build keeps
+  /// this mirror in sync for both layouts.
+  bool _hideBottomNav = false;
+
+  bool get _shouldHideBottomNav => shouldHideHomeNav(
+        tab: _tab,
+        workTab: workTabIndex,
+        subscribedId: WorkStore.instance.subscribedId.value,
+      );
+
+  void _onSubscribedIdChanged() {
+    if (!mounted) return;
+    // Only a flip matters: a rebuild while the verdict is already correct
+    // would be wasted work (and WorkScreen rebuilds itself off the same
+    // notifier anyway).
+    if (_shouldHideBottomNav == _hideBottomNav) return;
+    setState(() {});
+  }
 
   /// Startup update check: EVERY launch (user request — no daily throttle).
   /// Silent on failure; a newer release pops the dialog AND lights the amber
@@ -176,12 +228,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // _tab so IndexedStack actually follows. Assignment from the nav bar sets
     // homeTab first, so this listener also fires there (idempotent).
     homeTab.addListener(_onHomeTab);
+    // 进入/退出工作会话只翻 subscribedId（不是路由）：底栏的显隐必须跟着它走。
+    WorkStore.instance.subscribedId.addListener(_onSubscribedIdChanged);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     homeTab.removeListener(_onHomeTab);
+    WorkStore.instance.subscribedId.removeListener(_onSubscribedIdChanged);
     super.dispose();
   }
 
@@ -307,6 +362,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _tab = 0;
       homeTab.value = _tab;
     }
+    // 会话内隐藏窄屏底栏（+60dp 给会话），宽屏 NavigationRail 不受影响。
+    // build 里取最新判定并镜像给 subscribedId 监听器做翻转比较。
+    final hideBottomNav = _shouldHideBottomNav;
+    _hideBottomNav = hideBottomNav;
     // Wide layouts (PC / landscape window, isWideLayout): side NavigationRail
     // instead of the bottom NavigationBar. Publishes through the same
     // homeTab channel as the bar below, so tab-aware listeners (viewfinder
@@ -341,21 +400,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     return _wrapPopScope(Scaffold(
       body: IndexedStack(index: _tab, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        // 导航栏只保留图标:标签仍留在 NavigationDestination 里供无障碍
-        // 语义使用,但视觉上隐藏;高度同步压缩,减少底部占位。
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
-        height: 60,
-        onDestinationSelected: (i) {
-          // publish ONLY through homeTab: the mirror listener sets _tab (one
-          // setState per tap instead of two), and tab-aware listeners
-          // (viewfinder camera gating) still see the new tab before this
-          // frame's rebuild because listeners run synchronously.
-          homeTab.value = i;
-        },
-        destinations: destinations,
-      ),
+      // 会话内直接摘掉底栏（不做动画）：退出会话时同一处重建回原布局。
+      bottomNavigationBar: hideBottomNav
+          ? null
+          : NavigationBar(
+              selectedIndex: _tab,
+              // 导航栏只保留图标:标签仍留在 NavigationDestination 里供无障碍
+              // 语义使用,但视觉上隐藏;高度同步压缩,减少底部占位。
+              labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
+              height: 60,
+              onDestinationSelected: (i) {
+                // publish ONLY through homeTab: the mirror listener sets _tab (one
+                // setState per tap instead of two), and tab-aware listeners
+                // (viewfinder camera gating) still see the new tab before this
+                // frame's rebuild because listeners run synchronously.
+                homeTab.value = i;
+              },
+              destinations: destinations,
+            ),
     ));
   }
 }

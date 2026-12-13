@@ -9,11 +9,13 @@ import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
 import '../../core/notification_service.dart';
 import '../pair/pair_screen.dart';
+import '../work/work_glass.dart';
 import '../work/work_presets.dart';
 import '../work/work_screen.dart' show showNewSessionModeSheet;
 import '../work/work_store.dart';
 import '../../ui/theme_tokens.dart';
 import 'settings_screen.dart' show SectionHeader;
+import 'wallpaper_settings_page.dart';
 
 /// The settings screen collapsed into a few entry points; each page here
 /// keeps the original tiles and behaviour verbatim, just regrouped.
@@ -813,7 +815,15 @@ String themeModeLabel(String mode) => switch (mode) {
 /// 显示 — app-wide theme mode (system / light / dark; R6).
 class DisplaySettingsPage extends StatefulWidget {
   final LensStore store;
-  const DisplaySettingsPage({super.key, required this.store});
+
+  /// 玻璃开关这类「读 store 的对话框 UI」需要一个显式重建信号：设置页
+  /// pop 回工作页时 IndexedStack 不会重建，只能由 HomeScreen._refresh 兜。
+  final VoidCallback onChanged;
+  const DisplaySettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
 
   @override
   State<DisplaySettingsPage> createState() => _DisplaySettingsPageState();
@@ -894,6 +904,238 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
   }
 }
 
+/// 输入区外观（工作子设置）：毛玻璃开关 + 透明度滑条 + 壁纸入口。
+///
+/// 滑条拖动时只写 store（内存/SharedPreferences 缓存）并重建本页，
+/// `onChangeEnd` 才回调 HomeScreen 刷新工作页——避免拖动过程中整树重建。
+class GlassDockSettingsPage extends StatefulWidget {
+  final LensStore store;
+  final VoidCallback onChanged;
+  const GlassDockSettingsPage({
+    super.key,
+    required this.store,
+    required this.onChanged,
+  });
+
+  @override
+  State<GlassDockSettingsPage> createState() => _GlassDockSettingsPageState();
+}
+
+class _GlassDockSettingsPageState extends State<GlassDockSettingsPage> {
+  Widget _slider({
+    required String title,
+    required String hint,
+    required double value,
+    required double min,
+    required double max,
+    required String label,
+    required Future<void> Function(double) persist,
+  }) {
+    final c = PLColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Text(
+                label,
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+            ],
+          ),
+          Slider(
+            value: value,
+            min: min,
+            max: max,
+            onChanged: (v) async {
+              await persist(v);
+              if (mounted) setState(() {});
+            },
+            onChangeEnd: (_) => widget.onChanged(),
+          ),
+          Text(hint, style: TextStyle(fontSize: 11, color: c.textDisabled)),
+          const SizedBox(height: 4),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.store;
+    return Scaffold(
+      appBar: AppBar(title: const Text('输入区外观')),
+      body: ListView(
+        children: [
+          SwitchListTile(
+            secondary: const Icon(Icons.blur_on),
+            title: const Text('毛玻璃'),
+            // 2026-12-12:作用范围从输入栏扩到对话页的顶栏、跳转/回底按钮和
+            // 所有弹出卡片(含命令面板),副标题如实写出来。
+            subtitle: const Text('作用于对话页的输入栏、顶部栏、跳转按钮与弹出卡片；关闭后退回普通卡片'),
+            value: s.workGlassDock,
+            onChanged: (v) async {
+              await s.setWorkGlassDock(v);
+              if (mounted) setState(() {});
+              widget.onChanged();
+            },
+          ),
+          Divider(color: PLColors.of(context).divider, height: 1),
+          _slider(
+            title: '透明度',
+            hint: '越高越遮，越低越透',
+            value: s.workGlassTintAlpha,
+            min: 0.02,
+            max: 0.60,
+            label: '${(s.workGlassTintAlpha * 100).round()}%',
+            persist: s.setWorkGlassTintAlpha,
+          ),
+          Divider(color: PLColors.of(context).divider, height: 1),
+          // 壁纸与毛玻璃是同一套外观:背景图放在这页,不再单独占工作设置
+          // 一级入口(2026-12-11 用户要求)。
+          ListTile(
+            leading: const Icon(Icons.wallpaper),
+            title: const Text('壁纸'),
+            subtitle: ValueListenableBuilder<String?>(
+              valueListenable: globalWallpaperPath,
+              builder: (context, path, __) => Text(
+                path == null || path.isEmpty
+                    ? '设置工作会话页背景图，自动裁切'
+                    : '已设置 · 点击更换或移除',
+              ),
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => WallpaperSettingsPage(store: widget.store),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          const SectionHeader('预览'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 18),
+            child: _preview(context),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 示例内容：一个彩色渐变块（模拟图片）+ 两行文字。上下各放一份，
+  /// 上半是原样、下半盖玻璃，方便直接对比「遮挡前 / 遮挡后」。
+  Widget _sampleContent(BuildContext context) {
+    final c = PLColors.of(context);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF4EA1D3), Color(0xFF7ED957)],
+            ),
+            borderRadius: BorderRadius.circular(8),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '这是一段示例对话内容，用来观察玻璃的透光与底色效果。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.5,
+                  color: c.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '拖动上面的滑条，这块玻璃会实时变化。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.5,
+                  color: c.textTertiary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 实时预览：上半原样内容，下半同一份内容 + 玻璃覆盖，直接对比遮挡效果。
+  Widget _preview(BuildContext context) {
+    final c = PLColors.of(context);
+    return Container(
+      height: 236,
+      decoration: BoxDecoration(
+        // 预览块直接用工作页背景色当底衬，玻璃覆盖在上面。
+        color: c.scaffoldBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: c.divider.withValues(alpha: .4)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          // 上半：原样内容（无玻璃）
+          Positioned(
+            top: 10,
+            left: 12,
+            right: 12,
+            child: _sampleContent(context),
+          ),
+          Positioned(
+            top: 108,
+            left: 12,
+            right: 12,
+            child: Divider(height: 1, color: c.divider.withValues(alpha: .5)),
+          ),
+          // 下半：同一份内容 + 与工作页共用的玻璃壳覆盖在上面
+          Positioned(
+            top: 118,
+            left: 10,
+            right: 10,
+            bottom: 10,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: _sampleContent(context),
+                ),
+                Positioned.fill(
+                  child: workGlassShell(
+                    context: context,
+                    store: widget.store,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 工作 设置子页面
 class WorkBetaSettingsPage extends StatefulWidget {
   final LensStore store;
@@ -923,7 +1165,9 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
     final side = widget.store.workRailSide == LensStore.workRailSideLeft
         ? '左侧'
         : '右侧';
-    final compact = widget.store.workRailSkipCompacted ? '压缩前不进轮次列表' : '全部历史进轮次列表';
+    final compact = widget.store.workRailSkipCompacted
+        ? '压缩前不进轮次列表'
+        : '全部历史进轮次列表';
     return '$side · $compact';
   }
 
@@ -1020,6 +1264,20 @@ class _WorkBetaSettingsPageState extends State<WorkBetaSettingsPage> {
               style: TextStyle(color: PLColors.of(context).textSecondary),
             ),
             onTap: _pickFontSize,
+          ),
+          ListTile(
+            leading: const Icon(Icons.blur_on),
+            title: const Text('输入区外观'),
+            subtitle: const Text('毛玻璃开关、透明度与壁纸'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => GlassDockSettingsPage(
+                  store: widget.store,
+                  onChanged: widget.onChanged,
+                ),
+              ),
+            ),
           ),
           ListTile(
             leading: const Icon(Icons.add_circle_outline),
@@ -1315,10 +1573,12 @@ class ReminderBackgroundSettingsPage extends StatefulWidget {
 }
 
 class _ReminderBackgroundSettingsPageState
-    extends State<ReminderBackgroundSettingsPage> with WidgetsBindingObserver {
+    extends State<ReminderBackgroundSettingsPage>
+    with WidgetsBindingObserver {
   /// 原生查询结果：null = 尚未查到（显示"查询中"式文案，不阻塞操作）。
   bool? _ignoringBattery;
   bool? _notificationsEnabled;
+
   /// 铃声副标题：先用本地退化文案，原生返回系统铃声名后替换。
   String _ringtoneTitle = '系统默认';
 
@@ -1326,6 +1586,7 @@ class _ReminderBackgroundSettingsPageState
   /// 且并发时复用同一个 Future——原来的实现是三发原生查询串行 await，
   /// 每次开关回调都排在后面，开关一拨就要等整串跑完。
   Future<void>? _refreshInFlight;
+
   /// 查询完成后只提交一次 setState（三个字段一起写，避免三次整页 rebuild）。
   Timer? _refreshDebounce;
 
@@ -1346,8 +1607,9 @@ class _ReminderBackgroundSettingsPageState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _ringtoneTitle =
-        NotificationBridge.fallbackRingtoneTitle(widget.store.notifySoundUri);
+    _ringtoneTitle = NotificationBridge.fallbackRingtoneTitle(
+      widget.store.notifySoundUri,
+    );
     _scheduleRefresh();
   }
 
@@ -1428,12 +1690,14 @@ class _ReminderBackgroundSettingsPageState
   void _setBackgroundActivity(bool v) {
     if (mounted) setState(() => _optimisticBackground = v);
     widget.onChanged();
-    unawaited(_persist(
-      () => widget.store.setBackgroundActivityEnabled(v),
-      () => widget.store.backgroundActivityEnabled,
-      () => _optimisticBackground = null,
-      v,
-    ));
+    unawaited(
+      _persist(
+        () => widget.store.setBackgroundActivityEnabled(v),
+        () => widget.store.backgroundActivityEnabled,
+        () => _optimisticBackground = null,
+        v,
+      ),
+    );
     if (v && _notify) {
       // Android 13+ 通知需要运行时权限：用户刚表达"我要后台提醒"，此刻
       // 申请最自然；低版本/已授予直接返回 true。系统弹窗本来就异步，
@@ -1449,12 +1713,14 @@ class _ReminderBackgroundSettingsPageState
   void _setNotifySessionDone(bool v) {
     if (mounted) setState(() => _optimisticNotify = v);
     widget.onChanged();
-    unawaited(_persist(
-      () => widget.store.setNotifySessionDone(v),
-      () => widget.store.notifySessionDone,
-      () => _optimisticNotify = null,
-      v,
-    ));
+    unawaited(
+      _persist(
+        () => widget.store.setNotifySessionDone(v),
+        () => widget.store.notifySessionDone,
+        () => _optimisticNotify = null,
+        v,
+      ),
+    );
     if (v) {
       unawaited(NotificationBridge.instance.requestNotificationPermission());
     }
@@ -1464,12 +1730,14 @@ class _ReminderBackgroundSettingsPageState
   void _setNotifySilentInForeground(bool v) {
     if (mounted) setState(() => _optimisticSilent = v);
     widget.onChanged();
-    unawaited(_persist(
-      () => widget.store.setNotifySilentInForeground(v),
-      () => widget.store.notifySilentInForeground,
-      () => _optimisticSilent = null,
-      v,
-    ));
+    unawaited(
+      _persist(
+        () => widget.store.setNotifySilentInForeground(v),
+        () => widget.store.notifySilentInForeground,
+        () => _optimisticSilent = null,
+        v,
+      ),
+    );
   }
 
   /// 落盘后交回 store 的权威值：乐观字段清掉，若与预期不同再补一次 rebuild。
@@ -1498,8 +1766,9 @@ class _ReminderBackgroundSettingsPageState
   }
 
   Future<void> _pickRingtone() async {
-    final pick =
-        await NotificationBridge.instance.pickRingtone(widget.store.notifySoundUri);
+    final pick = await NotificationBridge.instance.pickRingtone(
+      widget.store.notifySoundUri,
+    );
     if (pick == null) return; // 用户取消
     // uri == '' 是"静音"，必须原样落盘（null 才表示系统默认）。
     await widget.store.setNotifySoundUri(pick.uri);
@@ -1509,17 +1778,17 @@ class _ReminderBackgroundSettingsPageState
   }
 
   Future<void> _previewRingtone() async {
-    await NotificationBridge.instance
-        .previewRingtone(widget.store.notifySoundUri);
+    await NotificationBridge.instance.previewRingtone(
+      widget.store.notifySoundUri,
+    );
   }
 
   Future<void> _requestIgnoreBattery() async {
-    final ok = await BackgroundService.instance.requestIgnoreBatteryOptimizations();
+    final ok = await BackgroundService.instance
+        .requestIgnoreBatteryOptimizations();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(ok ? '已打开电池优化设置' : '无法打开电池优化设置,请在系统设置中手动允许'),
-      ),
+      SnackBar(content: Text(ok ? '已打开电池优化设置' : '无法打开电池优化设置,请在系统设置中手动允许')),
     );
     await _refreshNativeState();
   }
@@ -1540,9 +1809,8 @@ class _ReminderBackgroundSettingsPageState
       soundUri: widget.store.notifySoundUri,
     );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已发送测试提醒')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('已发送测试提醒')));
   }
 
   @override
@@ -1575,7 +1843,9 @@ class _ReminderBackgroundSettingsPageState
             title: const Text('电池优化'),
             subtitle: Text(batteryText),
             trailing: Icon(
-              _ignoringBattery == true ? Icons.check_circle : Icons.chevron_right,
+              _ignoringBattery == true
+                  ? Icons.check_circle
+                  : Icons.chevron_right,
               color: _ignoringBattery == true ? colors.success : null,
             ),
             onTap: background ? _requestIgnoreBattery : null,
@@ -1601,9 +1871,7 @@ class _ReminderBackgroundSettingsPageState
             title: const Text('消息提醒'),
             subtitle: Text(
               notify
-                  ? (background
-                      ? '会话完成时通知，只显示工作区与会话名'
-                      : '后台提醒需开启后台活动')
+                  ? (background ? '会话完成时通知，只显示工作区与会话名' : '后台提醒需开启后台活动')
                   : '不发送提醒',
             ),
             value: notify,

@@ -8287,15 +8287,36 @@ var WorkBridge = class WorkBridge {
 			}
 		}
 	}
+	/**
+	
+	* Model-catalog sources in preference order, spanning both host generations:
+	
+	* dsh 0.3.0 moved the catalog from `sessionController.modelCatalog` to the
+	
+	* `modelController` service (`catalog()`), while 0.2.x only has the former.
+	
+	* Trying the new service first keeps one build valid on both.
+	
+	*/
+	modelCatalogAttempts(sc) {
+		const attempts = [];
+		try {
+			const ctx = this.ctx;
+			const mc = typeof ctx.get === "function" ? ctx.get("modelController") : void 0;
+			if (mc && typeof mc.catalog === "function") attempts.push(() => mc.catalog());
+		} catch {}
+		if (sc && typeof sc.modelCatalog === "function") attempts.push(() => sc.modelCatalog(), () => sc.modelCatalog({}));
+		return attempts;
+	}
 	async handleModelCatalog(client, msg) {
 		const sc = await this.awaitController();
-		if (!sc || typeof sc.modelCatalog !== "function") return this.ack(client, msg.reqId, false, "宿主模型服务不可用");
-		const attempts = [() => sc.modelCatalog(), () => sc.modelCatalog({})];
+		const attempts = this.modelCatalogAttempts(sc);
+		if (attempts.length === 0) return this.ack(client, msg.reqId, false, "宿主模型服务不可用");
 		let lastError = "";
 		for (const attempt of attempts) try {
 			const r = await attempt();
 			let data = r;
-			if (typeof msg.sessionId === "string" && msg.sessionId && typeof sc.projections === "function") try {
+			if (typeof msg.sessionId === "string" && msg.sessionId && sc && typeof sc.projections === "function") try {
 				const p = await sc.projections({ sessionId: msg.sessionId }, AbortSignal.timeout(8e3));
 				const values = p?.values ?? p?.projection?.values ?? {};
 				const view = values?.modelSelection ?? {};
@@ -8334,8 +8355,9 @@ var WorkBridge = class WorkBridge {
 			const r = await sc.selectModel(sel, AbortSignal.timeout(15e3));
 			this.log("info", `work select-model → ${msg.provider}/${msg.model}`);
 			let catalog;
-			try {
-				catalog = await sc.modelCatalog();
+			for (const attempt of this.modelCatalogAttempts(sc)) try {
+				catalog = await attempt();
+				break;
 			} catch {}
 			this.forward(msg.sessionId, {
 				type: "model_changed",

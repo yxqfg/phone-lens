@@ -203,77 +203,77 @@ class _PairScreenState extends State<PairScreen> {
                   style: Theme.of(context).textTheme.bodyMedium,
                   textAlign: TextAlign.center,
                 ),
-            const SizedBox(height: 12),
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(16),
-                child: Stack(
-                  children: [
-                    MobileScanner(
-                      key: _scannerKey,
-                      onDetect: (capture) {
-                        final raw = capture.barcodes.firstOrNull?.rawValue;
-                        if (raw != null) _onScan(raw);
-                      },
-                      errorBuilder: (context, error, child) => _ScannerError(
-                        error: error,
-                        onRetry: () {
-                          // give the failing scanner controller a beat to fully
-                          // release the camera before the keyed rebuild binds it
-                          // again — an immediate rebuild re-raised "camera in use"
-                          Future.delayed(const Duration(milliseconds: 300), () {
-                            if (mounted) setState(() => _scannerKey = UniqueKey());
-                          });
-                        },
-                      ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
+                    child: Stack(
+                      children: [
+                        MobileScanner(
+                          key: _scannerKey,
+                          onDetect: (capture) {
+                            final raw = capture.barcodes.firstOrNull?.rawValue;
+                            if (raw != null) _onScan(raw);
+                          },
+                          errorBuilder: (context, error, child) => _ScannerError(
+                            error: error,
+                            onRetry: () {
+                              // give the failing scanner controller a beat to fully
+                              // release the camera before the keyed rebuild binds it
+                              // again — an immediate rebuild re-raised "camera in use"
+                              Future.delayed(const Duration(milliseconds: 300), () {
+                                if (mounted) setState(() => _scannerKey = UniqueKey());
+                              });
+                            },
+                          ),
+                        ),
+                        if (_busy)
+                          Container(
+                            color: Colors.black54,
+                            child: const Center(child: CircularProgressIndicator()),
+                          ),
+                      ],
                     ),
-                    if (_busy)
-                      Container(
-                        color: Colors.black54,
-                        child: const Center(child: CircularProgressIndicator()),
-                      ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Column(
-                  children: [
-                    Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error), textAlign: TextAlign.center),
-                    TextButton.icon(
-                      onPressed: _busy ? null : _clearScanFailure,
-                      icon: const Icon(Icons.refresh, size: 18),
-                      label: const Text('重试扫码'),
+                const SizedBox(height: 12),
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Column(
+                      children: [
+                        Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error), textAlign: TextAlign.center),
+                        TextButton.icon(
+                          onPressed: _busy ? null : _clearScanFailure,
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('重试扫码'),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
+                TextButton(
+                  onPressed: () => setState(() => _showManual = !_showManual),
+                  child: Text(_showManual ? '收起手动输入' : '手动输入配对码'),
                 ),
-              ),
-            TextButton(
-              onPressed: () => setState(() => _showManual = !_showManual),
-              child: Text(_showManual ? '收起手动输入' : '手动输入配对码'),
+                if (_showManual) ...[
+                  TextField(
+                    controller: _manual,
+                    decoration: const InputDecoration(
+                      labelText: '主机:端口:配对码',
+                      hintText: '192.168.1.20:8791:12345678',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _onManual(),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton(onPressed: _busy ? null : _onManual, child: const Text('配对')),
+                ],
+              ],
             ),
-            if (_showManual) ...[
-              TextField(
-                controller: _manual,
-                decoration: const InputDecoration(
-                  labelText: '主机:端口:配对码',
-                  hintText: '192.168.1.20:8791:12345678',
-                  border: OutlineInputBorder(),
-                ),
-                onSubmitted: (_) => _onManual(),
-              ),
-              const SizedBox(height: 8),
-              FilledButton(onPressed: _busy ? null : _onManual, child: const Text('配对')),
-            ],
-          ],
-        ),
+          ),
+        ],
       ),
-    ],
-  ),
-);
+    );
   }
 }
 

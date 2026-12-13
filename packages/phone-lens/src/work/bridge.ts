@@ -4541,10 +4541,31 @@ export class WorkBridge {
     }
   }
 
+  /**
+   * Model-catalog sources in preference order, spanning both host generations:
+   * dsh 0.3.0 moved the catalog from `sessionController.modelCatalog` to the
+   * `modelController` service (`catalog()`), while 0.2.x only has the former.
+   * Trying the new service first keeps one build valid on both.
+   */
+  private modelCatalogAttempts(sc: any): Array<() => unknown> {
+    const attempts: Array<() => unknown> = [];
+    try {
+      const ctx = this.ctx as Record<string, any>;
+      const mc = typeof ctx.get === "function" ? ctx.get("modelController") : undefined;
+      if (mc && typeof mc.catalog === "function") attempts.push(() => mc.catalog());
+    } catch {
+      // service absent on 0.2.x — fall through to the session controller
+    }
+    if (sc && typeof sc.modelCatalog === "function") {
+      attempts.push(() => sc.modelCatalog(), () => sc.modelCatalog({}));
+    }
+    return attempts;
+  }
+
   private async handleModelCatalog(client: WorkClient, msg: Extract<WorkClientMessage, { type: "model_catalog_req" }>): Promise<void> {
     const sc = await this.awaitController();
-    if (!sc || typeof sc.modelCatalog !== "function") return this.ack(client, msg.reqId, false, "宿主模型服务不可用");
-    const attempts: Array<() => unknown> = [() => sc.modelCatalog(), () => sc.modelCatalog({})];
+    const attempts = this.modelCatalogAttempts(sc);
+    if (attempts.length === 0) return this.ack(client, msg.reqId, false, "宿主模型服务不可用");
     let lastError = "";
     for (const attempt of attempts) {
       try {
@@ -4554,7 +4575,7 @@ export class WorkBridge {
         // folds pending ?? lastUsed) into data.current so the model card can
         // preselect the actual session model instead of the bare default.
         let data = r;
-        if (typeof msg.sessionId === "string" && msg.sessionId && typeof sc.projections === "function") {
+        if (typeof msg.sessionId === "string" && msg.sessionId && sc && typeof sc.projections === "function") {
           try {
             const p = (await sc.projections({ sessionId: msg.sessionId }, AbortSignal.timeout(8_000))) as Record<string, any>;
             const values = p?.values ?? p?.projection?.values ?? {};
@@ -4587,9 +4608,9 @@ export class WorkBridge {
       this.log("info", `work select-model → ${msg.provider}/${msg.model}`);
       // re-read the catalog so the phone renders authoritative state
       let catalog: unknown;
-      try {
-        catalog = await sc.modelCatalog();
-      } catch {}
+      for (const attempt of this.modelCatalogAttempts(sc)) {
+        try { catalog = await attempt(); break; } catch {}
+      }
       // tell every client subscribed to this session (the initiator gets the
       // ack separately) — without this, phone A's switch left phone B showing
       // the old model, and the desktop's own switch never reached any phone

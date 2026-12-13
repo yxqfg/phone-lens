@@ -341,7 +341,7 @@ void main() {
     expect(find.byTooltip('插话发送'), findsNothing);
   });
 
-  testWidgets('⑧ / 建议面板打开时折叠卡隐藏', (tester) async {
+  testWidgets('⑧ / 建议面板是浮层:折叠卡留在布局里(面板盖住,不让位/不跳动)', (tester) async {
     await pumpChat(tester);
     feedQueue(items: [hostItem()]);
     await tester.pump();
@@ -350,7 +350,10 @@ void main() {
     await tester.enterText(find.byType(TextField).first, '/');
     await tester.pump();
     await tester.pump();
-    expect(find.textContaining('条待发送'), findsNothing, reason: '建议面板打开时让位');
+    expect(find.widgetWithText(ListTile, '/compact'), findsOneWidget, reason: '面板应打开');
+    // 1.2.x:面板改为 Overlay 浮层,QueueDock 固定 hidden:false——面板覆盖在
+    // 折叠卡之上,但折叠卡仍参与布局,开合面板不再引起 composer 上跳。
+    expect(find.textContaining('条待发送'), findsOneWidget, reason: '折叠卡不再让位');
 
     await tester.enterText(find.byType(TextField).first, '');
     await tester.pump();

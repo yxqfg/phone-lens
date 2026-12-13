@@ -14,6 +14,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassBackdropGroup, LiquidOval;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
 
@@ -28,10 +30,13 @@ import '../../core/open_with.dart';
 import '../../core/upload_queue.dart' show UploadQueue;
 import '../../ui/focus.dart';
 import '../../ui/theme_tokens.dart';
+import '../camera/crop_screen.dart';
 import 'command_mode.dart';
 import 'image_viewer.dart';
 import 'markdown_image.dart';
 import 'thinking_depth_bar.dart';
+import 'work_glass.dart';
+import '../../ui/app_backdrop.dart';
 import 'work_presets.dart';
 import 'work_store.dart';
 
@@ -45,6 +50,19 @@ class _WorkImgArgs {
 
 Uint8List _fitWorkImage(_WorkImgArgs a) =>
     fitJpegBytes(a.bytes, 1200 * 1024, 1600);
+
+/// 单张重压参数(compute 只收一个 message,不能直接传三个位置参)。
+class _WorkBudgetArgs {
+  const _WorkBudgetArgs(this.bytes, this.maxBytes, this.maxDimension);
+  final Uint8List bytes;
+  final int maxBytes;
+  final int maxDimension;
+}
+
+/// 总预算兜底:normal 单张质量(1.2MB/1600)不动,只在总帧超限时对每张
+/// 按均分额度重压。
+Uint8List _fitBudgetImage(_WorkBudgetArgs a) =>
+    fitJpegBytes(a.bytes, a.maxBytes, a.maxDimension);
 
 /// 气泡里所有 GptMarkdown 的公共出口。两处(助手气泡/流式行)共用同一套
 /// 参数与避险配置。
@@ -234,10 +252,7 @@ Future<void> _openWorkMarkdownLink(BuildContext context, String rawUrl) async {
   if (ok) return;
   if (messenger == null || !messenger.mounted) return;
   messenger.showSnackBar(
-    const SnackBar(
-      content: Text('无法打开链接'),
-      duration: Duration(seconds: 2),
-    ),
+    const SnackBar(content: Text('无法打开链接'), duration: Duration(seconds: 2)),
   );
 }
 
@@ -587,6 +602,8 @@ double workRailEdgeInset({
 /// 数值/文案任一命中即认——宁可多裁一颗刻度,也不要因判据缺口让定位条继续增长。
 bool workRailIsCompactionRow(WorkItem it) {
   if (it.kind != 'command') return false;
+  // 失败的 /compact（参数错误 / 摘要失败）不是压缩边界,不能裁掉历史。
+  if (it.commandKind == 'error') return false;
   if (it.commandName == 'compact') return true;
   final text = it.commandText;
   return text != null && text.contains('已压缩对话');
@@ -636,22 +653,14 @@ class WorkRound {
 /// - 空结果(没有任何 user 行,例如只剩压缩标记/命令的会话)回退用 turnGroup
 ///   行文案,保证按钮/列表仍有可达目标。
 /// 纯函数,单测直测。
-List<WorkRound> workRounds(
-  List<WorkItem> items, {
-  bool skipCompacted = false,
-}) {
+List<WorkRound> workRounds(List<WorkItem> items, {bool skipCompacted = false}) {
   final start = skipCompacted ? workRailCompactedStartIndex(items) : 0;
   final rounds = <WorkRound>[];
   for (var i = start; i < items.length; i++) {
     final it = items[i];
     if (it.kind != 'user') continue;
     rounds.add(
-      WorkRound(
-        key: it.key,
-        seq: it.seq,
-        itemIndex: i,
-        text: it.text.trim(),
-      ),
+      WorkRound(key: it.key, seq: it.seq, itemIndex: i, text: it.text.trim()),
     );
   }
   if (rounds.isNotEmpty) return rounds;
@@ -1559,10 +1568,26 @@ class _WorkScreenState extends State<WorkScreen> with WidgetsBindingObserver {
       data: MediaQuery.of(context)
           .copyWith(textScaler: TextScaler.linear(scale)),
       child: ValueListenableBuilder<String?>(
-        valueListenable: work.subscribedId,
-        builder: (context, sid, _) {
-          if (sid == null) return _SessionList(store: widget.store, work: work);
-          return _ChatView(store: widget.store, work: work, sessionId: sid);
+        valueListenable: globalWallpaperPath,
+        builder: (context, wallPath, _) {
+          // 2026-12-12 晚用户改口径：不再「有壁纸/毛玻璃就强制深色」，
+          // 会话页跟随 App 的全局主题（system/light/dark）。玻璃 tint、
+          // 壁纸遮罩、正文/图标颜色都按当前 brightness 分档（见
+          // work_glass.dart 与 AppBackdrop）：浅色主题 = 白玻璃 + 深色字，
+          // 深色主题 = 黑玻璃 + 浅色字。
+          return ValueListenableBuilder<String?>(
+            valueListenable: work.subscribedId,
+            builder: (context, sid, _) {
+              if (sid == null) {
+                return _SessionList(store: widget.store, work: work);
+              }
+              return _ChatView(
+                store: widget.store,
+                work: work,
+                sessionId: sid,
+              );
+            },
+          );
         },
       ),
     );
@@ -1810,9 +1835,9 @@ class _SessionListState extends State<_SessionList> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      // 壁纸/玻璃只保留在会话页内；会话列表恢复原实色样式。
       backgroundColor: PLColors.of(context).scaffoldBg,
       appBar: AppBar(
-        backgroundColor: PLColors.of(context).scaffoldBg,
         title: const Text('工作'),
         actions: [
           ValueListenableBuilder<LensLinkState>(
@@ -1964,6 +1989,8 @@ class _SessionListState extends State<_SessionList> {
                 }
                 return RefreshIndicator(
                   onRefresh: () => work.refreshSessions(),
+                  // 整页一块玻璃(不是每行一块):会话数无上限,逐行玻璃会
+                  // 变成几十次全屏 backdrop 读取。行/分组头保持普通 widget。
                   child: ListView(
                     physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.only(bottom: 12),
@@ -2032,6 +2059,7 @@ class _SessionListState extends State<_SessionList> {
                               )
                             : const SizedBox.shrink(),
                       ),
+                      // 搜索框（普通样式，壁纸/玻璃只在会话页内）。
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
                         child: TextField(
@@ -2084,79 +2112,79 @@ class _SessionListState extends State<_SessionList> {
                               return const SizedBox.shrink();
                             }
                             return ValueListenableBuilder<bool>(
-                          valueListenable: work.loadingSessions,
-                          builder: (context, loading, _) =>
-                              ValueListenableBuilder<String?>(
-                                valueListenable: work.sessionListError,
-                                builder: (context, err, _) {
-                                  if (loading && rows.isEmpty) {
-                                    return const Padding(
-                                      padding: EdgeInsets.only(top: 80),
-                                      child: WorkLoadingIndicator(
-                                        label: '正在载入工作区列表…',
-                                      ),
-                                    );
-                                  }
-                                  if (err != null && rows.isEmpty) {
-                                    return Padding(
-                                      padding: const EdgeInsets.only(
-                                        top: 60,
-                                        left: 24,
-                                        right: 24,
-                                      ),
-                                      child: Center(
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              Icons.cloud_off,
-                                              size: 40,
+                              valueListenable: work.loadingSessions,
+                              builder: (context, loading, _) =>
+                                  ValueListenableBuilder<String?>(
+                                    valueListenable: work.sessionListError,
+                                    builder: (context, err, _) {
+                                      if (loading && rows.isEmpty) {
+                                        return const Padding(
+                                          padding: EdgeInsets.only(top: 80),
+                                          child: WorkLoadingIndicator(
+                                            label: '正在载入工作区列表…',
+                                          ),
+                                        );
+                                      }
+                                      if (err != null && rows.isEmpty) {
+                                        return Padding(
+                                          padding: const EdgeInsets.only(
+                                            top: 60,
+                                            left: 24,
+                                            right: 24,
+                                          ),
+                                          child: Center(
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  Icons.cloud_off,
+                                                  size: 40,
+                                                  color: PLColors.of(context)
+                                                      .textTertiary,
+                                                ),
+                                                const SizedBox(height: 12),
+                                                Text(
+                                                  err,
+                                                  textAlign: TextAlign.center,
+                                                  style: TextStyle(
+                                                    color: PLColors.of(context)
+                                                        .textTertiary,
+                                                    fontSize: 13,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 16),
+                                                OutlinedButton.icon(
+                                                  icon: const Icon(
+                                                    Icons.refresh,
+                                                    size: 16,
+                                                  ),
+                                                  label: const Text('重试'),
+                                                  onPressed: () =>
+                                                      work.refreshSessions(),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                      return Padding(
+                                        padding: const EdgeInsets.only(top: 80),
+                                        child: Center(
+                                          child: Text(
+                                            cs.active && cs.searching
+                                                ? '正在搜索对话内容…'
+                                                : (rows.isEmpty
+                                                      ? '暂无会话'
+                                                      : '无匹配会话'),
+                                            style: TextStyle(
                                               color: PLColors.of(context)
                                                   .textTertiary,
                                             ),
-                                            const SizedBox(height: 12),
-                                            Text(
-                                              err,
-                                              textAlign: TextAlign.center,
-                                              style: TextStyle(
-                                                color: PLColors.of(context)
-                                                    .textTertiary,
-                                                fontSize: 13,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 16),
-                                            OutlinedButton.icon(
-                                              icon: const Icon(
-                                                Icons.refresh,
-                                                size: 16,
-                                              ),
-                                              label: const Text('重试'),
-                                              onPressed: () =>
-                                                  work.refreshSessions(),
-                                            ),
-                                          ],
+                                          ),
                                         ),
-                                      ),
-                                    );
-                                  }
-                                  return Padding(
-                                    padding: const EdgeInsets.only(top: 80),
-                                    child: Center(
-                                      child: Text(
-                                        cs.active && cs.searching
-                                            ? '正在搜索对话内容…'
-                                            : (rows.isEmpty
-                                                  ? '暂无会话'
-                                                  : '无匹配会话'),
-                                        style: TextStyle(
-                                          color: PLColors.of(context)
-                                              .textTertiary,
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
+                                      );
+                                    },
+                                  ),
                             );
                           },
                         )
@@ -2175,10 +2203,7 @@ class _SessionListState extends State<_SessionList> {
   /// 跨多个工作目录,插进目录组会打乱分组且组折叠时会被藏起来。
   /// 静默降级:旧 host / 未挂载 sessionQuery(`unavailable`)整区不渲染,
   /// 只保留本地标题/目录过滤。
-  Widget _buildContentHits(
-    BuildContext context,
-    WorkContentSearchState st,
-  ) {
+  Widget _buildContentHits(BuildContext context, WorkContentSearchState st) {
     if (!st.active || st.unavailable) return const SizedBox.shrink();
     final c = PLColors.of(context);
     final children = <Widget>[
@@ -3066,12 +3091,15 @@ class _FoldPinScrollPosition extends ScrollPositionWithSingleContext {
     final raw = (layoutPixels - delta)
         .clamp(newPosition.minScrollExtent, newPosition.maxScrollExtent)
         .toDouble();
-    final safe = workAnchoredPinClamp(
-      pixelsBefore: p.pixelsBefore,
-      p2: raw,
-      maxScrollExtent: newPosition.maxScrollExtent,
-      viewportDimension: newPosition.viewportDimension,
-    ).clamp(newPosition.minScrollExtent, newPosition.maxScrollExtent).toDouble();
+    final safe =
+        workAnchoredPinClamp(
+              pixelsBefore: p.pixelsBefore,
+              p2: raw,
+              maxScrollExtent: newPosition.maxScrollExtent,
+              viewportDimension: newPosition.viewportDimension,
+            )
+            .clamp(newPosition.minScrollExtent, newPosition.maxScrollExtent)
+            .toDouble();
     if ((safe - pixels).abs() <= 0.5) return accepted;
     correctPixels(safe);
     return false; // 让 RenderViewport 同帧重排
@@ -3101,7 +3129,10 @@ class _ChatViewState extends State<_ChatView> {
 
   // ── composer attachments (images + files riding the next send) ───────────
   final List<WorkSendAttachment> _attachments = [];
-  static const int _maxAttachments = 4;
+
+  /// 每条消息的图片上限(1.2.x:4 → 10)。文案全部走该插值;相册返回的张数
+  /// 不受 `limit` 约束的机型由 [_pickFromGallery] 在循环里硬截断。
+  static const int _maxAttachments = 10;
 
   /// 1.2.0:任意文件草稿。与图片分开两条额度——图片走 dsh 的图片准入
   /// (每张 ≤1.2MB/长边 1600 的压缩),文件按原字节直传、由 host 的
@@ -3125,6 +3156,23 @@ class _ChatViewState extends State<_ChatView> {
   WorkMentionResult? _mentions;
   Timer? _mentionDebounce;
   int _mentionSeq = 0;
+
+  /// 建议面板的浮层锚点(composer 顶部)+ overlay 开关。面板不再进 body 的
+  /// Column 布局:它是 Overlay 里的最高层浮层,只覆盖内容、不挤压列表高度。
+  final LayerLink _suggestAnchor = LayerLink();
+  final OverlayPortalController _suggestOverlay = OverlayPortalController();
+
+  /// 建议面板的局部刷新信号（2026-12-12）。
+  ///
+  /// 面板状态（kind/query/候选/loading）变化时只重建 Overlay 子树，不再
+  /// `setState` 整个 `_ChatView`：整页重建会让 AppBar/输入卡/定位条等玻璃面
+  /// 每敲一键重新 `markNeedsPaint`，而每个 `BackdropFilter` 都是一次整屏
+  /// 读回——这是「打字卡」的直接来源。观感零变化，只是重建范围收窄。
+  final ValueNotifier<int> _suggestTick = ValueNotifier<int>(0);
+
+  void _notifySuggest() {
+    if (mounted) _suggestTick.value++;
+  }
 
   // ── R2 底部模式状态机(C3/D2 + F1/B1 恢复边)──────────────────────────────
   // 单 bool 挂 State(生命周期与触发源全在 widget 层);进会话默认 true(新
@@ -3186,6 +3234,59 @@ class _ChatViewState extends State<_ChatView> {
   // A1:最近一次跳转/三钮定位到的轮次下标(估算误差大时像素反查会偏差一轮,
   // 跳转后以"用户看到的那轮"为准)。用户手动滚动时清 -1,回到像素反查。
   int _roundCursor = -1;
+  // A1(2026-12-11):上次看到的「压缩前历史不进定位条」设置值。设置切换会让
+  // rounds 列表长度/内容突变,旧下标立即失效(ON→OFF 时游标还停在旧短列表
+  // 的下标上,三钮会从错误轮次起算,表现为「全部失效」)。
+  bool? _railSkipCompactedSeen;
+
+  // ── 毛玻璃输入区(2026-12-11)────────────────────────────────────────────
+  // 输入区从「Column 里挤占空间」改为「浮在时间线之上」:玻璃要折射出背后
+  // 真正的对话内容,列表视口就必须一直延伸到屏幕底。浮层总高(状态条 +
+  // 审批卡 + 输入卡)由 _MeasureSize 在布局期实测,用来补偿列表底部
+  // padding 与回底按钮的位置——高度变化(附件条/队列卡/多行输入)自动跟随。
+  double _bottomDockHeight = 0;
+
+  /// 列表底部留白 = 浮层总高 - 2。
+  ///
+  /// 2026-12-11 间距修正:原值「浮层高 + 8」让最后一条内容(通常是过程
+  /// 预览框)与输入卡第一条 chip 之间空出 13~16dp,而 chip→队列→输入框
+  /// 只有 4/6dp,视觉上这一段忽远忽近。减到 -(2) 后预览框底到 chip 顶
+  /// ≈ 7dp,与下方 6dp 间距成一组。三处 listPadding(列表本体 + 轮次跳转
+  /// 估算 ×2)必须共用本值,否则跳转会整体漂。
+  double get _listBottomPad => math.max(0, _bottomDockHeight - 2);
+
+  @visibleForTesting
+  double debugBottomDockHeightForTest() => _bottomDockHeight;
+
+  /// 测试里的「列表可见底」必须与真实 padding.bottom 同源(测试曾硬编码
+  /// 8+dockH,间距调整后会把可达区判窄 10dp,P5b/P5c 前置失败)。
+  @visibleForTesting
+  double debugListBottomPadForTest() => _listBottomPad;
+
+  /// 布局期回调,不能当场 setState:推到帧后,且再核一次(同一帧可能又变)。
+  void _onBottomDockHeight(double h) {
+    if ((h - _bottomDockHeight).abs() < 0.5) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if ((h - _bottomDockHeight).abs() < 0.5) return;
+      setState(() => _bottomDockHeight = h);
+    });
+  }
+
+  /// 输入卡玻璃壳。开关关闭时退回 1.2.4 的不透明圆角卡。
+  ///
+  /// 实际档位是 `GlassQuality.minimal`（见 `workGlassSurface`：原生
+  /// BackdropFilter + tint）。这里曾经写着 `standard`，与代码不符，2026-12-12
+  /// 校正。不用另外两档的原因（12-11 真机实测）：
+  /// - `standard` 是轻量模拟，背后文字透不出来——用户要的恰恰是「能看见背后」；
+  /// - `premium` 在 `useOwnLayer: true` 的独立层里采到空纹理，整卡变灰板。
+  ///   真折射要换成 `LiquidGlassLayer` 承载方式才能再试。
+  /// 外观参数与设置页预览共用同一份，保证「预览即所得」。
+  Widget _glassDock({required BuildContext context, required Widget body}) {
+    // 外观参数与设置页预览共用 workGlassShell，保证「预览即所得」。
+    return workGlassShell(context: context, store: widget.store, child: body);
+  }
+
   // G7(c)(B5-4): 同帧多点防护——折叠补偿在途标志。_runAnchoredToggle 入口置
   // (toggle 前),postFrame 补偿回调开头清(未注册补偿的提前 return 路径同步
   // 清)。pending 期间新点击只 toggle 不注册补偿:第一次点击的 postFrame 用
@@ -3218,9 +3319,6 @@ class _ChatViewState extends State<_ChatView> {
   final ValueNotifier<bool> _following = ValueNotifier(true);
   bool _streamingActive = false; // 正文缓冲空↔非空翻转(整列表重建的唯一流式触发源)
   String _frozenStreamText = '';
-  // 需求4返修:过程输出常驻预览的冻结快照(拖出底部时抓取;live 清空 =
-  // 正文开始/回合结束,快照随之作废,框自动消失)。
-  String _frozenProcessTail = '';
   // 需求3:思维链冻结快照已随白块(_ReasoningSection)拔除——冻结分支不再
   // 渲染思维链,折叠头/展开区才是思考流的唯一出口。
   // G7(c)+stream: 本帧折叠锚定已写过视口——同帧流式补偿让路(双 postFrame 竞争)。
@@ -3241,18 +3339,7 @@ class _ChatViewState extends State<_ChatView> {
     // 帧后测量/跟随补偿改由本监听器注册(时机与旧内层 VLB builder 等价:
     // notify → 本帧 build/layout → postFrame 测高)。
     widget.work.streamingText.addListener(_onStreamingChanged);
-    widget.work.processTail.addListener(_onProcessTailChanged);
     _streamingActive = widget.work.streamingText.value.isNotEmpty;
-  }
-
-  /// 需求4返修:过程尾部预览监听——live 清空(= 正文开始流式 / 回合定稿)
-  /// 时作废冻结快照并重建(框随 live 一起消失);追加/非空不清快照(冻结期
-  /// 观看的是冻结那一刻的尾部,不随后续过程输出跳动)。
-  void _onProcessTailChanged() {
-    if (widget.work.processTail.value.isNotEmpty) return;
-    if (_frozenProcessTail.isEmpty) return;
-    _frozenProcessTail = '';
-    if (mounted) setState(() {});
   }
 
   /// stream:正文缓冲监听——两个职责。
@@ -3299,10 +3386,8 @@ class _ChatViewState extends State<_ChatView> {
     if (v == _following.value) return;
     if (v) {
       _frozenStreamText = '';
-      _frozenProcessTail = '';
     } else {
       _frozenStreamText = widget.work.streamingText.value;
-      _frozenProcessTail = widget.work.processTail.value;
     }
     _following.value = v;
     if (mounted) setState(() {});
@@ -3315,8 +3400,6 @@ class _ChatViewState extends State<_ChatView> {
     if (!identical(oldWidget.work, widget.work)) {
       oldWidget.work.streamingText.removeListener(_onStreamingChanged);
       widget.work.streamingText.addListener(_onStreamingChanged);
-      oldWidget.work.processTail.removeListener(_onProcessTailChanged);
-      widget.work.processTail.addListener(_onProcessTailChanged);
       _streamingActive = widget.work.streamingText.value.isNotEmpty;
     }
     // R2/C3 fork 直跳兜底(:1584 subscribe(child) 复用本 State,_ChatView 无
@@ -3324,10 +3407,21 @@ class _ChatViewState extends State<_ChatView> {
     // jumpTo(0),不依赖 Flutter 复用行为(重挂 offset 未真机验证,scout-scroll E3)。
     if (oldWidget.sessionId != widget.sessionId) {
       _bottomMode = true;
+      // 切会话:建议面板立即收起,不残留旧会话的 / @ 候选。hide() 在 build
+      // 阶段会触发 overlay 的断言,这里直写字段(overlay builder 见 kind 为空
+      // 即渲染空内容,当帧就不可见),帧末再真正摘除浮层。
+      _suggestKind = null;
+      _suggestQuery = '';
+      _suggestTick.value++; // 局部重建浮层：kind 清空后当帧渲染空内容
+      _mentionDebounce?.cancel();
+      if (_suggestOverlay.isShowing) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _suggestKind == null) _suggestOverlay.hide();
+        });
+      }
       // stream:新会话回到跟随态,旧会话的冻结快照作废。本帧正在重建
       // (didUpdateWidget 内不 setState),直写字段即可。
       _frozenStreamText = '';
-      _frozenProcessTail = '';
       _following.value = true;
       _railCanScroll = false;
       _railVisible = false; // 会话切换同步复位定位条
@@ -3352,12 +3446,15 @@ class _ChatViewState extends State<_ChatView> {
     widget.work.streamingText.removeListener(
       _onStreamingChanged,
     ); // stream:逐 tick 补偿注册源
-    widget.work.processTail.removeListener(_onProcessTailChanged);
     _following.dispose(); // stream:跟随开关随 State 释放
+    // 注意:OverlayPortalController 在本版 Flutter(3.47)没有 dispose()——
+    // 浮层由 OverlayPortal 自身在 unmount 时摘除(它的 State.dispose 会把
+    // controller 从 attachTarget 上解绑),随本 State 一起消失,无泄漏。
     _controller.dispose();
     _scroll.dispose();
     _focus.dispose();
     _mentionDebounce?.cancel();
+    _suggestTick.dispose();
     _railHideTimer?.cancel(); // F2
     // a capture armed for THIS chat is void once we leave it (the viewfinder
     // banner disappears with the handshake)
@@ -3729,6 +3826,28 @@ class _ChatViewState extends State<_ChatView> {
     setState(() => _draftFiles.add(WorkSendFile(bytes: bytes, name: name)));
   }
 
+  /// 图片草稿注入钩子:假 ImagePicker 只覆盖相册多选路径,单图编辑/删除/
+  /// 横向滚动等用例直接注入,避免每次走系统选择器。mediaType 按字节嗅探。
+  @visibleForTesting
+  void debugAddDraftImageForTest(Uint8List bytes, String name) {
+    final mediaType = _sniffMediaType(bytes) ?? 'image/jpeg';
+    setState(
+      () => _attachments.add(
+        WorkSendAttachment(bytes: bytes, name: name, mediaType: mediaType),
+      ),
+    );
+  }
+
+  /// 草稿清空钩子:模拟「图片编辑期间草稿被发送/清空」——编辑返回后必须
+  /// 按对象身份丢弃结果,不能把已清空的附件复活。
+  @visibleForTesting
+  void debugClearDraftAttachmentsForTest() {
+    setState(() {
+      _attachments.clear();
+      _draftFiles.clear();
+    });
+  }
+
   /// fold 观测钩子:预跳 + postFrame 校正的视口写点总数(一次 tap 应 ≤2)。
   @visibleForTesting
   int debugAnchorWriteCountForTest() => _anchorWriteCount;
@@ -3739,10 +3858,15 @@ class _ChatViewState extends State<_ChatView> {
 
   /// A1:当前会话的回答轮次(最旧→最新)。`skipCompacted` 由设置页
   /// 「压缩前历史不进定位条」决定——压缩前的回合不再出现在三钮/轮次列表。
-  List<WorkRound> _rounds() => workRounds(
-    widget.work.items.value,
-    skipCompacted: widget.store.workRailSkipCompacted,
-  );
+  List<WorkRound> _rounds() {
+    final skip = widget.store.workRailSkipCompacted;
+    if (_railSkipCompactedSeen != skip) {
+      _railSkipCompactedSeen = skip;
+      // 列表长度/内容变了,旧下标不可信;从当前可见位置重新反查。
+      _roundCursor = -1;
+    }
+    return workRounds(widget.work.items.value, skipCompacted: skip);
+  }
 
   /// A1:一次前缀和算出所有轮次头的跳转目标 pixels(禁止逐轮调
   /// estimateJumpPixels)。pos 为空(尚未物化)返回空表。
@@ -3763,6 +3887,9 @@ class _ChatViewState extends State<_ChatView> {
       streamingFirst: streaming.isNotEmpty ? 1 : 0,
       viewportExtent: pos.viewportDimension,
       maxScrollExtent: pos.maxScrollExtent,
+      // 2026-12-11:列表底部 padding 含浮层总高(输入卡盖在列表上),起始端
+      // padding 必须同步,否则所有轮次头目标偏小一个浮层高度,三钮跳偏。
+      listPadding: _listBottomPad,
     );
   }
 
@@ -3818,6 +3945,10 @@ class _ChatViewState extends State<_ChatView> {
     if (!mounted || !_scroll.hasClients) return;
     _jumpActive = true; // F4:跳转在飞
     var seq = _jumpSeq;
+    // A1(2026-12-11):轮次游标只在确认落位后提交。压缩前的远轮常被
+    // maxScrollExtent 截断,若起跳就乐观写游标,"没跳到"的轮次会污染后续
+    // 上一轮/下一轮的计算(三钮全部错位)。
+    var landed = false;
     try {
       final pos = _scroll.position;
       seq = ++_jumpSeq; // 连续跳转/并发写点作废旧收敛循环
@@ -3827,9 +3958,6 @@ class _ChatViewState extends State<_ChatView> {
         pos: pos,
       );
       if (px1 == null) return; // 锚行不在 items → 安静退出(不跳、无提示)
-      // 游标只在真正发起跳转后才置位(乐观置位会让"锚行不在 items"的
-      // 提前 return 留下一个指向未跳转轮次的脏游标)。
-      if (roundIndex != null) _roundCursor = roundIndex;
       final landBottom = px1 <= kWorkBottomEpsilon;
       _bottomMode = landBottom; // 跳到视觉底 = 回底
       // stream:跳底恢复跟随;跳中间 = 浏览意图,冻结流式行(同一时刻快照
@@ -3841,7 +3969,9 @@ class _ChatViewState extends State<_ChatView> {
         duration: const Duration(milliseconds: 280),
         curve: Curves.easeOutCubic,
       );
-      for (var round = 0; round < 3; round++) {
+      // 上限 3→6:压缩前远轮在 Sliver 惰性估计下可能要多次物化/校准才能
+      // 到锚行,3 轮还没物化就结束会把游标写脏。
+      for (var round = 0; round < 6; round++) {
         if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
         await _waitNextFrame();
         if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
@@ -3853,7 +3983,12 @@ class _ChatViewState extends State<_ChatView> {
         );
         if (dy != null) {
           final delta = dy - 16.0; // 顶缘误差(>0 = 锚行偏低)
-          if (delta.abs() <= 0.5) return; // 终验收敛
+          if (delta.abs() <= 0.5) {
+            // 终验收敛:锚行已物化且顶缘落位,此时才提交游标。
+            if (roundIndex != null) _roundCursor = roundIndex;
+            landed = true;
+            return;
+          }
           pos.jumpTo((pos.pixels - delta).clamp(0.0, pos.maxScrollExtent));
           // 终验二轮——再等一帧复测一次,防 markdown 增高再漂。
           await _waitNextFrame();
@@ -3868,7 +4003,10 @@ class _ChatViewState extends State<_ChatView> {
               (pos.pixels - (dy2 - 16.0)).clamp(0.0, pos.maxScrollExtent),
             );
           }
-          return; // 终验完成(两轮封顶),不再回估计链
+          // 终验完成(两轮封顶),不再回估计链。
+          if (roundIndex != null) _roundCursor = roundIndex;
+          landed = true;
+          return;
         }
         // 未物化(或带外)→ 估计链 + B' 落点附近校准。
         final target0 = _jumpTargetFor(
@@ -3887,7 +4025,20 @@ class _ChatViewState extends State<_ChatView> {
         final target = cal == null
             ? target0
             : (target0 + cal.$1).clamp(0.0, pos.maxScrollExtent).toDouble();
-        if ((target - pos.pixels).abs() <= 1.5) return; // 收敛到位
+        if ((target - pos.pixels).abs() <= 1.5) {
+          // 未物化 + 已贴 maxScrollExtent:Sliver 的惰性估计可能先把远锚
+          // 截断,这不是真落位。还有更旧历史时等一帧让列表物化/增长,
+          // 不要把游标写到一个视图没到过的轮次。
+          if (pos.pixels >= pos.maxScrollExtent - 0.5 &&
+              widget.work.hasMoreHistory) {
+            await _waitNextFrame();
+            continue;
+          }
+          // 真收敛(或已到最旧端,没有更多历史可加载)。
+          if (roundIndex != null) _roundCursor = roundIndex;
+          landed = true;
+          return;
+        }
         // 残差不足 1.5 行高 = 已是小修正,短动画(80ms)避免"拖一下"的观感;
         // 大残差(远跳首次校准)仍走 140ms。
         final small = cal != null && cal.$1.abs() < 1.5 * cal.$2;
@@ -3900,7 +4051,13 @@ class _ChatViewState extends State<_ChatView> {
     } finally {
       // F4:只有本次跳转仍是"最新意图"时才复位在飞标志;被 _cancelJump 作废
       // 后不得把标志又置回 true(否则后续流式补偿永久让路)。
-      if (seq == _jumpSeq) _jumpActive = false;
+      if (seq == _jumpSeq) {
+        _jumpActive = false;
+        if (roundIndex != null && !landed) {
+          // 没确认落位:清游标回像素反查,避免三钮从假当前位置继续算。
+          _roundCursor = -1;
+        }
+      }
     }
   }
 
@@ -3939,21 +4096,35 @@ class _ChatViewState extends State<_ChatView> {
   Future<void> _openRoundSheet() async {
     _railHideTimer?.cancel();
     _railHideTimer = null;
+    // 与其它弹层入口一致：先收键盘，防止路由 pop 时 FocusScope 把 composer
+    // 的焦点历史恢复回来、带 keyboard token 重新弹 IME。
+    dismissKeyboard();
     final rounds = _rounds();
-    if (rounds.isEmpty) {
+    final items = widget.work.items.value;
+    final skip = widget.store.workRailSkipCompacted;
+    // 设置打开时,概览卡最上方要说明压缩前历史已被忽略;压缩边界存在
+    // 即显示提示,hiddenRounds 只统计压缩前的用户提问轮次。
+    final compactStart = workRailCompactedStartIndex(items);
+    final compactedNotice = skip && compactStart > 0;
+    final hiddenRounds = compactedNotice
+        ? items.sublist(0, compactStart).where((it) => it.kind == 'user').length
+        : 0;
+    if (rounds.isEmpty && !compactedNotice) {
       _railScheduleHide();
       return;
     }
-    final picked = await showModalBottomSheet<WorkRound>(
+    // 2026-12-12:轮次卡与会话页其它底部弹出卡统一走 showWorkGlassSheet
+    // （毛玻璃开启 = 与输入栏同一份磨砂面；关闭 = 原来的实色卡）。
+    final picked = await showWorkGlassSheet<WorkRound>(
       context: context,
-      isScrollControlled: true,
-      backgroundColor: PLColors.of(context).containerBg,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
+      store: widget.store,
+      topRadius: 16,
+      solidColor: PLColors.of(context).containerBg,
       builder: (ctx) => _RoundSheet(
         rounds: rounds,
         currentIndex: _currentRoundIndex(rounds),
+        compactedNotice: compactedNotice,
+        hiddenRounds: hiddenRounds,
       ),
     );
     if (!mounted) return;
@@ -4104,8 +4275,10 @@ class _ChatViewState extends State<_ChatView> {
       final ro = ctx.findRenderObject();
       if (ro is! RenderBox || !ro.hasSize) continue;
       final dy = ro.localToGlobal(Offset.zero).dy - vpTop;
-      final idx = (streamingFirst + (items.length - 1 - k))
-          .clamp(0, heights.length - 1);
+      final idx = (streamingFirst + (items.length - 1 - k)).clamp(
+        0,
+        heights.length - 1,
+      );
       final truePrefix = pos.viewportDimension + pos.pixels - dy;
       final cachedPrefix = 8.0 + prefix[idx + 1];
       final delta = truePrefix - cachedPrefix;
@@ -4149,6 +4322,8 @@ class _ChatViewState extends State<_ChatView> {
       targetBuilderIndex: targetBuilder,
       viewportExtent: pos.viewportDimension,
       maxScrollExtent: pos.maxScrollExtent,
+      // 同上:起始端 padding 要含浮层高度,否则跳转估计整体偏高。
+      listPadding: _listBottomPad,
     );
   }
 
@@ -4421,7 +4596,9 @@ class _ChatViewState extends State<_ChatView> {
       // (实际 y − 目标 y)。这是【基于渲染后真实位置反推】,不是预测 ΔH。
       final headGlobalY1 = headBox2.localToGlobal(Offset.zero).dy;
       final dyAfter = headGlobalY1 - vpBox2.localToGlobal(Offset.zero).dy;
-      final pinDelta = headGlobalY0Px == null ? 0.0 : headGlobalY1 - headGlobalY0Px;
+      final pinDelta = headGlobalY0Px == null
+          ? 0.0
+          : headGlobalY1 - headGlobalY0Px;
       // F10(B4-4):单分支钉回——被点击行钉回原视口位置,其余内容在下方推开/
       // 收回;clamp 上界 = 收起时更新端内容不足以填满视口,物理上钉不回(贴底
       // 是唯一正确解),下界 = 0。
@@ -4592,7 +4769,12 @@ class _ChatViewState extends State<_ChatView> {
                 .where((t) => t.isNotEmpty)
                 .join('\n');
       if (reasoning.isNotEmpty) {
-        final th = _workPaintTextHeight(reasoning, noteStyle, innerWidth, scaler);
+        final th = _workPaintTextHeight(
+          reasoning,
+          noteStyle,
+          innerWidth,
+          scaler,
+        );
         if (th == null) return null;
         h += th + 4.0;
       }
@@ -4611,8 +4793,7 @@ class _ChatViewState extends State<_ChatView> {
     var found = false;
     ctx.visitAncestorElements((e) {
       final wd = e.widget;
-      if (wd is SingleChildScrollView &&
-          wd.physics is ClampingScrollPhysics) {
+      if (wd is SingleChildScrollView && wd.physics is ClampingScrollPhysics) {
         found = true;
         return false;
       }
@@ -4850,8 +5031,11 @@ class _ChatViewState extends State<_ChatView> {
   ///
   /// 1.2.3：按钮本体拆到 [_ScrollToBottomButton]，它在「回答正在生成」时
   /// 于边缘画一圈旋转的亮弧（只订阅 busy 翻转，不牵动整列表重建）。
-  Widget _scrollToBottomButton(BuildContext context) =>
-      _ScrollToBottomButton(work: widget.work, onTap: _enterBottomMode);
+  Widget _scrollToBottomButton(BuildContext context) => _ScrollToBottomButton(
+    work: widget.work,
+    store: widget.store,
+    onTap: _enterBottomMode,
+  );
 
   void _leaveSession() {
     dismissKeyboard(); // 退回列表前收键盘(composer 可能仍持有焦点)
@@ -4902,6 +5086,9 @@ class _ChatViewState extends State<_ChatView> {
   }
 
   void _showSuggest(_SuggestKind kind, String query, int triggerStart) {
+    // 面板是 Overlay 浮层(不参与 body 布局),show 幂等;放在 changed 早退
+    // 之前,保证「同一 query 重开」也不会出现 kind 有值而浮层不在场。
+    if (!_suggestOverlay.isShowing) _suggestOverlay.show();
     final changed = _suggestKind != kind || _suggestQuery != query;
     _suggestKind = kind;
     _suggestQuery = query;
@@ -4914,7 +5101,7 @@ class _ChatViewState extends State<_ChatView> {
       }
       return;
     }
-    if (mounted) setState(() {});
+    if (mounted) _notifySuggest();
     if (kind == _SuggestKind.command) {
       _loadCommandList();
     } else {
@@ -4923,11 +5110,13 @@ class _ChatViewState extends State<_ChatView> {
   }
 
   void _hideSuggest() {
+    // 浮层先收(即使 kind 已被别处清空/从未打开,也不留残余面板)。
+    if (_suggestOverlay.isShowing) _suggestOverlay.hide();
     if (_suggestKind == null) return;
     _suggestKind = null;
     _suggestQuery = '';
     _mentionDebounce?.cancel();
-    if (mounted) setState(() {});
+    _notifySuggest();
   }
 
   /// 1.2.0:每次打开命令面板都向 host 重取目录(WorkStore 60s 缓存,成本近似
@@ -4937,11 +5126,10 @@ class _ChatViewState extends State<_ChatView> {
   Future<void> _loadCommandList() async {
     final list = await widget.work.loadCommands();
     if (!mounted || _suggestKind != _SuggestKind.command) return;
-    setState(
-      () => _commandList = _mergeBuiltinCommands(
-        list ?? _commandList ?? const <WorkCommandInfo>[],
-      ),
+    _commandList = _mergeBuiltinCommands(
+      list ?? _commandList ?? const <WorkCommandInfo>[],
     );
+    _notifySuggest();
   }
 
   /// host 列表优先;缺的内置命令补上,按 (kind, name) 排序(命令组在前、
@@ -4991,13 +5179,13 @@ class _ChatViewState extends State<_ChatView> {
     _mentionDebounce?.cancel();
     final seq = ++_mentionSeq;
     _suggestLoading = true;
-    if (mounted) setState(() {});
+    _notifySuggest();
     _mentionDebounce = Timer(const Duration(milliseconds: 200), () async {
       final res = await widget.work.mentionQuery(query);
       if (seq != _mentionSeq || !mounted) return; // stale reply — drop
       _suggestLoading = false;
       _mentions = res;
-      if (_suggestKind == _SuggestKind.mention) setState(() {});
+      if (_suggestKind == _SuggestKind.mention) _notifySuggest();
     });
   }
 
@@ -5116,21 +5304,22 @@ class _ChatViewState extends State<_ChatView> {
   Future<void> _pickAttachmentSource() async {
     dismissKeyboard();
     // R6:去掉硬编码深底——弹层底色走 ambient Theme 双档。
-    await showModalBottomSheet<void>(
+    // 2026-12-12:会话页内弹出卡统一走 showWorkGlassSheet(见其文档)。
+    await showWorkGlassSheet<void>(
       context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
+      store: widget.store,
+      topRadius: 16,
+      isScrollControlled: false,
       builder: (sheetCtx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const SizedBox(height: 8),
-            // 需求1:长按「+」1.5 秒的快捷入口提示(弹层上方小字)。
+            // 需求1:长按「+」1 秒的快捷入口提示(弹层上方小字)。
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
               child: Text(
-                '长按 + 1.5 秒，直接进入取景页拍照',
+                '长按 + 1 秒，直接进入取景页拍照',
                 style: TextStyle(
                   fontSize: 11,
                   color: PLColors.of(sheetCtx).textTertiary,
@@ -5182,11 +5371,13 @@ class _ChatViewState extends State<_ChatView> {
 
   /// 「+ → 添加图片」第二层：来源选择（相册 / 取景拍一张）。
   Future<void> _pickImageSource() async {
-    await showModalBottomSheet<void>(
+    // 同 _openRoundSheet：弹层关闭时不能让 composer 焦点被路由恢复。
+    dismissKeyboard();
+    await showWorkGlassSheet<void>(
       context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
+      store: widget.store,
+      topRadius: 16,
+      isScrollControlled: false,
       builder: (sheetCtx) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -5292,8 +5483,17 @@ class _ChatViewState extends State<_ChatView> {
     }
     final files = await ImagePicker().pickMultiImage(limit: remaining);
     if (files.isEmpty) return;
+    // 相册返回的张数不受 `limit` 约束的机型(iOS / 部分 ROM):循环里硬截断。
+    // added 只统计真正进 _attachments 的成功张数(不支持的格式不占额度);
+    // 额度用满后剩余张数不再读字节/压缩,只累计 overQuota,结束后 toast 一次。
+    var added = 0;
+    var overQuota = 0;
     for (final f in files) {
       if (!mounted) return;
+      if (added >= remaining) {
+        overQuota++;
+        continue;
+      }
       var bytes = await f.readAsBytes();
       bytes = await compute(_fitWorkImage, _WorkImgArgs(bytes));
       if (!mounted) return;
@@ -5307,6 +5507,10 @@ class _ChatViewState extends State<_ChatView> {
           WorkSendAttachment(bytes: bytes, name: f.name, mediaType: mediaType),
         ),
       );
+      added++;
+    }
+    if (overQuota > 0) {
+      _toast('最多 $_maxAttachments 张，已忽略 $overQuota 张');
     }
   }
 
@@ -5349,6 +5553,91 @@ class _ChatViewState extends State<_ChatView> {
     );
     HapticFeedback.selectionClick();
     homeTab.value = workTabIndex; // bounce back to this tab
+  }
+
+  /// 图片总预算:10 张 × 1.2MB 经 base64(4/3)+ JSON 帧头后可能顶破 host
+  /// WS 的 16MB maxPayload。估算帧大小 ≤13MB 原样发(常规图片绝不重压);
+  /// 超出则按 10MB 原始字节总量均分到每张重压(每张下限 256KB),静默兜底。
+  /// 10MB 原始 ≈ 13.3MB base64,再留 JSON 帧头余量,稳定低于 16MiB。
+  Future<List<WorkSendAttachment>> _fitImagesToFrameBudget(
+    List<WorkSendAttachment> images,
+  ) async {
+    if (images.isEmpty) return images;
+    var total = 0;
+    for (final img in images) {
+      total += img.bytes.length;
+    }
+    final estimated = total * 4 / 3 + 64 * 1024;
+    if (estimated <= 13 * 1024 * 1024) return images;
+    final perImageMax = math.max(
+      (10 * 1024 * 1024) ~/ images.length,
+      256 * 1024,
+    );
+    debugPrint(
+      '[work] image frame ~${estimated ~/ (1024 * 1024)}MB > 13MB, '
+      'recompressing ${images.length} images to <=$perImageMax B each',
+    );
+    final fitted = <WorkSendAttachment>[];
+    for (final img in images) {
+      try {
+        final bytes = await compute(
+          _fitBudgetImage,
+          _WorkBudgetArgs(img.bytes, perImageMax, 1600),
+        );
+        fitted.add(
+          WorkSendAttachment(
+            bytes: bytes,
+            name: img.name,
+            mediaType: img.mediaType,
+          ),
+        );
+      } catch (_) {
+        fitted.add(img);
+      }
+    }
+    return fitted;
+  }
+
+  /// 点图片草稿 chip → 进 CropScreen 编辑,返回后按同一 name 替换草稿。
+  /// 全程异步、不阻塞 UI;期间草稿被发送/清空/恢复时按对象身份丢弃结果
+  /// (不能用下标:期间可能有删除/插入)。异常只 toast,不崩。
+  Future<void> _editAttachment(int i) async {
+    if (i < 0 || i >= _attachments.length) return;
+    final target = _attachments[i];
+    final sid = widget.sessionId;
+    dismissKeyboard();
+    try {
+      final edited = await Navigator.of(context).push<Uint8List>(
+        MaterialPageRoute(
+          builder: (_) => CropScreen(
+            bytes: target.bytes,
+            defaultCropRatio: widget.store.defaultCropRatio,
+          ),
+        ),
+      );
+      // 返回后:页面已不在/放弃编辑/已切会话 → 直接丢。
+      if (!mounted || edited == null || sid != widget.sessionId) return;
+      final fitted = await compute(_fitWorkImage, _WorkImgArgs(edited));
+      if (!mounted || sid != widget.sessionId) return;
+      final mediaType = _sniffMediaType(fitted);
+      if (mediaType == null) {
+        _toast('仅支持 JPEG/PNG 图片');
+        return;
+      }
+      // 身份定位:编辑期间草稿可能被发送/清空/恢复(列表对象已换),
+      // 找不到目标就丢弃结果,绝不复活已发送的附件。
+      final idx = _attachments.indexWhere((a) => identical(a, target));
+      if (idx < 0) return;
+      setState(() {
+        _attachments[idx] = WorkSendAttachment(
+          bytes: fitted,
+          name: target.name,
+          mediaType: mediaType,
+        );
+      });
+    } catch (_) {
+      if (mounted) _toast('编辑图片失败');
+    }
   }
 
   void _toast(String msg) {
@@ -5477,7 +5766,9 @@ class _ChatViewState extends State<_ChatView> {
               if (!t.isDirective) t.payload,
             if (body.isNotEmpty) body,
           ].join(' ');
-    final images = List<WorkSendAttachment>.from(_attachments);
+    final images = await _fitImagesToFrameBudget(
+      List<WorkSendAttachment>.from(_attachments),
+    );
     final files = List<WorkSendFile>.from(_draftFiles);
     // 拆分/拦截失败要把用户写的东西还回去:先留一份草稿快照。
     final draftText = _controller.text;
@@ -5580,7 +5871,9 @@ class _ChatViewState extends State<_ChatView> {
       ..._tokens.map((t) => t.payload),
       if (body.isNotEmpty) body,
     ].join(' ');
-    final images = List<WorkSendAttachment>.from(_attachments);
+    final images = await _fitImagesToFrameBudget(
+      List<WorkSendAttachment>.from(_attachments),
+    );
     final files = List<WorkSendFile>.from(_draftFiles);
     if (payload.isEmpty && images.isEmpty && files.isEmpty) return;
     // 队列只承载普通消息/技能 prompt：斜杠命令立即执行（host 的
@@ -5702,232 +5995,293 @@ class _ChatViewState extends State<_ChatView> {
     _focus.requestFocus();
   }
 
+  /// `/` 命令 / `@` 引用建议面板的浮层内容。面板是 Overlay 里的最高层,锚定
+  /// 在 composer 顶部向上弹出:覆盖内容(可遮住附件缩略图/队列卡),但不
+  /// 参与 Column 布局,列表高度与回底按钮位置不随面板开合变化。键盘弹起或
+  /// 输入框长高时,CompositedTransformFollower 直接跟随锚点,无需手工测量。
+  Widget _buildSuggestOverlay(BuildContext context) {
+    // 2026-12-12:只订阅面板刷新信号。面板状态变化不再 setState 整个
+    // _ChatView（否则每敲一键都会让所有玻璃面重新读整屏背景）。
+    return ValueListenableBuilder<int>(
+      valueListenable: _suggestTick,
+      builder: (_, __, ___) => _buildSuggestOverlayBody(context),
+    );
+  }
+
+  Widget _buildSuggestOverlayBody(BuildContext context) {
+    final kind = _suggestKind;
+    // kind 清空但 hide 尚未生效的同一帧:不渲染面板/barrier,避免残留浮层。
+    if (kind == null) return const SizedBox.shrink();
+    // 宽度取 LayerLink 的 leader 实测尺寸(composer 宽;宽屏侧栏/安全区
+    // 自动跟随,不手算屏宽)。面板自身左右各 10 padding → 可见卡片宽 =
+    // composer 宽 - 20,与输入框左右对称。
+    final width =
+        _suggestAnchor.leaderSize?.width ?? MediaQuery.sizeOf(context).width;
+    return Stack(
+      children: [
+        // 点面板外任意处收起。用 Listener 而不是 GestureDetector:Listener
+        // 不参与手势竞技场,composer/发送键/底部页签的点击不会被这一下吞掉
+        // (translucent GestureDetector 会在竞技场里赢下第一个 tap,导致
+        // 「第一次点发送只是收面板」)。只收面板、不抢焦点、不弹键盘。
+        Positioned.fill(
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (_) => _hideSuggest(),
+          ),
+        ),
+        CompositedTransformFollower(
+          link: _suggestAnchor,
+          targetAnchor: Alignment.topLeft,
+          followerAnchor: Alignment.bottomLeft,
+          offset: const Offset(0, -8),
+          showWhenUnlinked: false,
+          child: SizedBox(
+            width: width,
+            // 面板挂在 Overlay 上，主题来自全局 MaterialApp（system/light/
+            // dark）。2026-12-12 晚起不再强制深色：不透明卡面 + PLColors
+            // 已按 brightness 分档，浅色主题深色字、深色主题浅色字。
+            child: Builder(
+              builder: (overlayCtx) {
+                return _SuggestPanel(
+                  store: widget.store,
+                  kind: kind,
+                  query: _suggestQuery,
+                  commands: _commandList,
+                  mentions: _mentions,
+                  loading: _suggestLoading,
+                  onCommand: _applyCommandPick,
+                  onFile: _applyFilePick,
+                  onSession: _applySessionPick,
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _leaveSession();
-      },
-      child: Scaffold(
-        backgroundColor: PLColors.of(context).scaffoldBg,
-        appBar: AppBar(
-          backgroundColor: PLColors.of(context).scaffoldBg,
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            onPressed: _leaveSession,
-          ),
-          title: _Title(work: widget.work),
-          actions: [
-            // 在线设备（多设备轻方案，lane-08 §4.2a）：数字 = 在线台数（含本机）
-            ValueListenableBuilder<List<WorkDeviceRow>>(
-              valueListenable: widget.work.devices,
-              builder: (context, rows, _) {
-                final onlineCount = rows.where((d) => d.online).length;
-                return IconButton(
-                  tooltip: '在线设备',
-                  icon: Badge(
-                    isLabelVisible: onlineCount > 0,
-                    label: Text('$onlineCount'),
-                    child: const Icon(Icons.smartphone),
+    // 键盘弹起且可视高度很矮时,输入框最多 3 行(内部滚动):5 行正文 +
+    // 64 附件条 + 暂停队列卡在 360×640 / inset 300 下会顶破 body Column
+    // (固定子项总和 > 剩余高度)。无键盘时保持原 5 行不变。取值在
+    // Scaffold 之外(Scaffold 会给 body 去掉 viewInsets)。
+    final media = MediaQuery.of(context);
+    final tightViewport =
+        media.viewInsets.bottom > 0 &&
+        media.size.height - media.viewInsets.bottom < 520;
+    final composerMaxLines = tightViewport ? 3 : 5;
+    // extendBodyBehindAppBar 时 Scaffold 会把 body 的 MediaQuery.padding.top
+    // 改写成「整个 AppBar 高度」(状态栏 + toolbar),body 里的 SafeArea 会
+    // 直接避开顶栏——那样列表永远到不了玻璃后面,顶栏只能折射背景色。
+    // 这里把 body 顶部安全边距只留状态栏(在 Scaffold 外取值,不受改写影响),
+    // toolbar 高度交给列表 padding.top 补偿,两者相加正好 = AppBar 总高,
+    // 列表可视区上移 kToolbarHeight 的同时 inner extent 也 +kToolbarHeight,
+    // maxScrollExtent 因此不变。
+    final statusBarInset = media.padding.top;
+    // 深色主题(有壁纸或毛玻璃开)已由 WorkScreen 统一提供;这里只负责
+    // 把壁纸/纯色背景铺在最底层。
+    return ValueListenableBuilder<String?>(
+      valueListenable: globalWallpaperPath,
+      builder: (context, wallPath, _) {
+        final app = AppBackdrop(
+          child: PopScope(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) _leaveSession();
+            },
+            child: Scaffold(
+              // 会话页专用：底色透明，壁纸/纯色由外层 AppBackdrop 铺；
+              // AppBar 的玻璃壳保留。
+              backgroundColor: Colors.transparent,
+              // 会话页顶栏玻璃：时间线延伸到 AppBar 后面,顶栏才有真实内容可折射。
+              // AppBar 自身全透明,玻璃画在 flexibleSpace
+              // (位于 toolbar 内容下层,返回/设备/设置/文件按钮的命中不变)。
+              extendBodyBehindAppBar: true,
+              appBar: AppBar(
+                backgroundColor: Colors.transparent,
+                surfaceTintColor: Colors.transparent,
+                elevation: 0,
+                scrolledUnderElevation: 0,
+                // 背景透明后 AppBar 会按「透明=黑」推断状态栏图标亮度(浅色主题
+                // 下变成白图标,在浅色玻璃上几乎看不见)。按主题亮度显式给回旧
+                // 语义:浅色主题深色图标、深色主题浅色图标。
+                systemOverlayStyle:
+                    Theme.of(context).brightness == Brightness.dark
+                    ? SystemUiOverlayStyle.light
+                    : SystemUiOverlayStyle.dark,
+                flexibleSpace: KeyedSubtree(
+                  key: const ValueKey('work-appbar-glass'),
+                  child: workGlassSurface(
+                    context: context,
+                    store: widget.store,
+                    radius: 0,
+                    child: const SizedBox.expand(),
                   ),
-                  onPressed: () => showDevicesSheet(context, widget.work),
-                );
-              },
-            ),
-            IconButton(
-              tooltip: '会话设置',
-              icon: const Icon(Icons.tune),
-              onPressed: () => showSessionEntrySheet(context, widget.work),
-            ),
-            // 1.2.2: 下载中在文件图标右下角挂一个小下载角标——下载任务活在
-            // app 级管理器里，弹卡关掉/切 tab 也继续，角标直到队列清空才消失。
-            ValueListenableBuilder<int>(
-              valueListenable: WorkDownloadManager.instance.version,
-              builder: (context, _, __) {
-                final active = WorkDownloadManager.instance.activeCount;
-                final c = PLColors.of(context);
-                return IconButton(
-                  tooltip: '文件',
-                  icon: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      const Icon(Icons.folder_open),
-                      if (active > 0)
-                        Positioned(
-                          right: -3,
-                          bottom: -3,
-                          child: Container(
-                            padding: const EdgeInsets.all(1.5),
-                            decoration: BoxDecoration(
-                              color: c.accent,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.download_rounded,
-                              size: 10,
-                              color: Colors.white,
-                            ),
-                          ),
+                ),
+                leading: IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: _leaveSession,
+                ),
+                title: _Title(work: widget.work),
+                actions: [
+                  // 在线设备（多设备轻方案，lane-08 §4.2a）：数字 = 在线台数（含本机）
+                  ValueListenableBuilder<List<WorkDeviceRow>>(
+                    valueListenable: widget.work.devices,
+                    builder: (context, rows, _) {
+                      final onlineCount = rows.where((d) => d.online).length;
+                      return IconButton(
+                        tooltip: '在线设备',
+                        icon: Badge(
+                          isLabelVisible: onlineCount > 0,
+                          label: Text('$onlineCount'),
+                          child: const Icon(Icons.smartphone),
                         ),
-                    ],
-                  ),
-                  onPressed: () =>
-                      showFileSheet(context, widget.work, widget.store),
-                );
-              },
-            ),
-          ],
-        ),
-        body: SafeArea(
-          child: Column(
-            children: [
-              Expanded(
-                child: ValueListenableBuilder<List<WorkItem>>(
-                  valueListenable: widget.work.items,
-                  // stream P1:内层不再监听 streamingText——旧实现每次 50ms
-                  // flush 重建整个 ListView.builder 子树(可见 markdown 行全部
-                  // 重排),是"剧烈抖动"的放大器。正文增量交给 _StreamingRow
-                  // 行内 VLB;行存在性(空↔非空)翻转由 _onStreamingChanged
-                  // setState 触发一次整列表重建。Builder 只保留原嵌套层级。
-                  builder: (context, items, _) => Builder(
-                    builder: (context) {
-                      _listBuilds++; // stream 观测:整列表 build 次数
-                      // stream:跟随态读 live,冻结态读快照(见 _visibleStreamingText)
-                      final streaming = _visibleStreamingText;
-                      // R3/C4:高度缓存失效检查(会话切换/字号档/实例换新)
-                      _invalidateHeightsIfNeeded(
-                        items,
-                        widget.store.workFontSizeScale,
+                        onPressed: () =>
+                            showDevicesSheet(context, widget.work, widget.store),
                       );
-                      // 需求3:流式行出现条件只看正文——白块(_ReasoningSection)
-                      // 已整条拔除,纯思维链 step 由折叠头「思考中」提示承载,
-                      // 流式行不再因 reasoning 出现/消失。
-                      // stream:冻结态用快照判存在性(不许用 live——浏览态新流开始
-                      // 会渲染空行;end 交接清空 live 时冻结行必须继续存在)。
-                      final total =
-                          items.length +
-                          ((_following.value
-                                  ? streaming.isNotEmpty
-                                  : _frozenStreamText.isNotEmpty)
-                              ? 1
-                              : 0);
-                      if (total == 0) {
-                        return ValueListenableBuilder<bool>(
-                          valueListenable: widget.work.loadingSnapshot,
-                          builder: (context, loading, _) => ValueListenableBuilder<String?>(
-                            valueListenable: widget.work.snapshotError,
-                            builder: (context, err, _) => ValueListenableBuilder<WorkSnapshotPhase>(
-                              valueListenable: widget.work.snapshotPhase,
-                              builder: (context, phase, _) =>
-                                  ValueListenableBuilder<WorkSnapshotProgress>(
-                                    valueListenable:
-                                        widget.work.snapshotProgress,
-                                    builder: (context, progress, _) =>
-                                        ValueListenableBuilder<String?>(
+                    },
+                  ),
+                  IconButton(
+                    tooltip: '会话设置',
+                    icon: const Icon(Icons.tune),
+                    onPressed: () => showSessionEntrySheet(
+                      context,
+                      widget.work,
+                      widget.store,
+                    ),
+                  ),
+                  // 1.2.2: 下载中在文件图标右下角挂一个小下载角标——下载任务活在
+                  // app 级管理器里，弹卡关掉/切 tab 也继续，角标直到队列清空才消失。
+                  ValueListenableBuilder<int>(
+                    valueListenable: WorkDownloadManager.instance.version,
+                    builder: (context, _, __) {
+                      final active = WorkDownloadManager.instance.activeCount;
+                      final c = PLColors.of(context);
+                      return IconButton(
+                        tooltip: '文件',
+                        icon: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            const Icon(Icons.folder_open),
+                            if (active > 0)
+                              Positioned(
+                                right: -3,
+                                bottom: -3,
+                                child: Container(
+                                  padding: const EdgeInsets.all(1.5),
+                                  decoration: BoxDecoration(
+                                    color: c.accent,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: const Icon(
+                                    Icons.download_rounded,
+                                    size: 10,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        onPressed: () =>
+                            showFileSheet(context, widget.work, widget.store),
+                      );
+                    },
+                  ),
+                ],
+              ),
+              body: SafeArea(
+                // 顶部安全区只留状态栏:toolbar 高度由列表 padding.top 补偿(见
+                // statusBarInset 注释)。top:false 只关掉「自动取 padding.top」,
+                // minimum.top 仍会生效——这正是我们要的固定状态栏边距。
+                // 其余三边保持原 SafeArea 行为。
+                top: false,
+                minimum: EdgeInsets.only(top: statusBarInset),
+                child: Stack(
+                  children: [
+                    // 时间线铺满整个 body——玻璃输入卡要折射出背后真正的对话内容,
+                    // 列表视口就必须延伸到屏幕底,而不是停在底部浮层上方。
+                    Positioned.fill(
+                      child: ValueListenableBuilder<List<WorkItem>>(
+                        valueListenable: widget.work.items,
+                        // stream P1:内层不再监听 streamingText——旧实现每次 50ms
+                        // flush 重建整个 ListView.builder 子树(可见 markdown 行全部
+                        // 重排),是"剧烈抖动"的放大器。正文增量交给 _StreamingRow
+                        // 行内 VLB;行存在性(空↔非空)翻转由 _onStreamingChanged
+                        // setState 触发一次整列表重建。Builder 只保留原嵌套层级。
+                        builder: (context, items, _) => Builder(
+                          builder: (context) {
+                            _listBuilds++; // stream 观测:整列表 build 次数
+                            // stream:跟随态读 live,冻结态读快照(见 _visibleStreamingText)
+                            final streaming = _visibleStreamingText;
+                            // R3/C4:高度缓存失效检查(会话切换/字号档/实例换新)
+                            _invalidateHeightsIfNeeded(
+                              items,
+                              widget.store.workFontSizeScale,
+                            );
+                            // 需求3:流式行出现条件只看正文——白块(_ReasoningSection)
+                            // 已整条拔除,纯思维链 step 由折叠头「思考中」提示承载,
+                            // 流式行不再因 reasoning 出现/消失。
+                            // stream:冻结态用快照判存在性(不许用 live——浏览态新流开始
+                            // 会渲染空行;end 交接清空 live 时冻结行必须继续存在)。
+                            final total =
+                                items.length +
+                                ((_following.value
+                                        ? streaming.isNotEmpty
+                                        : _frozenStreamText.isNotEmpty)
+                                    ? 1
+                                    : 0);
+                            if (total == 0) {
+                              return ValueListenableBuilder<bool>(
+                                valueListenable: widget.work.loadingSnapshot,
+                                builder: (context, loading, _) => ValueListenableBuilder<String?>(
+                                  valueListenable: widget.work.snapshotError,
+                                  builder: (context, err, _) => ValueListenableBuilder<WorkSnapshotPhase>(
+                                    valueListenable: widget.work.snapshotPhase,
+                                    builder: (context, phase, _) =>
+                                        ValueListenableBuilder<
+                                          WorkSnapshotProgress
+                                        >(
                                           valueListenable:
-                                              widget.work.snapshotSlowHint,
-                                          builder: (context, slowHint, _) {
-                                            // 需求6:加载中的判定不再只看 loading——full 首帧
-                                            // 已撤 loading 转圈改走进度文案,begin 帧(readingHost)
-                                            // 与增量阶段同样要显示加载区。
-                                            final showLoading =
-                                                err == null &&
-                                                (loading ||
-                                                    phase ==
-                                                        WorkSnapshotPhase
-                                                            .readingHost ||
-                                                    phase ==
-                                                        WorkSnapshotPhase
-                                                            .downloadingFull ||
-                                                    phase ==
-                                                        WorkSnapshotPhase
-                                                            .applyingDelta);
-                                            if (showLoading) {
-                                              // 超 20 秒兜底文案 → 附加「重试/返回列表」按钮
-                                              final stuck =
-                                                  slowHint ==
-                                                  kWorkSnapshotSlowFinalHint;
-                                              return Column(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  WorkLoadingIndicator(
-                                                    label:
-                                                        workSnapshotLoadingLabel(
-                                                          phase,
-                                                          progress,
-                                                        ),
-                                                    slowHint: slowHint,
-                                                  ),
-                                                  if (stuck) ...[
-                                                    Row(
-                                                      mainAxisSize:
-                                                          MainAxisSize.min,
-                                                      children: [
-                                                        OutlinedButton.icon(
-                                                          icon: const Icon(
-                                                            Icons.refresh,
-                                                            size: 16,
+                                              widget.work.snapshotProgress,
+                                          builder: (context, progress, _) => ValueListenableBuilder<String?>(
+                                            valueListenable:
+                                                widget.work.snapshotSlowHint,
+                                            builder: (context, slowHint, _) {
+                                              // 需求6:加载中的判定不再只看 loading——full 首帧
+                                              // 已撤 loading 转圈改走进度文案,begin 帧(readingHost)
+                                              // 与增量阶段同样要显示加载区。
+                                              final showLoading =
+                                                  err == null &&
+                                                  (loading ||
+                                                      phase ==
+                                                          WorkSnapshotPhase
+                                                              .readingHost ||
+                                                      phase ==
+                                                          WorkSnapshotPhase
+                                                              .downloadingFull ||
+                                                      phase ==
+                                                          WorkSnapshotPhase
+                                                              .applyingDelta);
+                                              if (showLoading) {
+                                                // 超 20 秒兜底文案 → 附加「重试/返回列表」按钮
+                                                final stuck =
+                                                    slowHint ==
+                                                    kWorkSnapshotSlowFinalHint;
+                                                return Column(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    WorkLoadingIndicator(
+                                                      label:
+                                                          workSnapshotLoadingLabel(
+                                                            phase,
+                                                            progress,
                                                           ),
-                                                          label: const Text(
-                                                            '重新加载',
-                                                          ),
-                                                          onPressed: () => widget
-                                                              .work
-                                                              .resyncSession(),
-                                                        ),
-                                                        const SizedBox(
-                                                          width: 12,
-                                                        ),
-                                                        TextButton(
-                                                          onPressed:
-                                                              _leaveSession,
-                                                          child: const Text(
-                                                            '返回列表',
-                                                          ),
-                                                        ),
-                                                      ],
+                                                      slowHint: slowHint,
                                                     ),
-                                                    const SizedBox(height: 12),
-                                                  ],
-                                                ],
-                                              );
-                                            }
-                                            if (err != null) {
-                                              return Center(
-                                                child: Padding(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 24,
-                                                      ),
-                                                  child: Column(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
-                                                    children: [
-                                                      Icon(
-                                                        Icons.cloud_off,
-                                                        size: 40,
-                                                        color: PLColors.of(
-                                                          context,
-                                                        ).textTertiary,
-                                                      ),
-                                                      const SizedBox(
-                                                        height: 12,
-                                                      ),
-                                                      Text(
-                                                        err,
-                                                        textAlign:
-                                                            TextAlign.center,
-                                                        style: TextStyle(
-                                                          color: PLColors.of(
-                                                            context,
-                                                          ).textTertiary,
-                                                          fontSize: 13,
-                                                        ),
-                                                      ),
-                                                      const SizedBox(
-                                                        height: 16,
-                                                      ),
+                                                    if (stuck) ...[
                                                       Row(
                                                         mainAxisSize:
                                                             MainAxisSize.min,
@@ -5956,243 +6310,423 @@ class _ChatViewState extends State<_ChatView> {
                                                           ),
                                                         ],
                                                       ),
+                                                      const SizedBox(
+                                                        height: 12,
+                                                      ),
                                                     ],
+                                                  ],
+                                                );
+                                              }
+                                              if (err != null) {
+                                                return Center(
+                                                  child: Padding(
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 24,
+                                                        ),
+                                                    child: Column(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          Icons.cloud_off,
+                                                          size: 40,
+                                                          color: PLColors.of(
+                                                            context,
+                                                          ).textTertiary,
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 12,
+                                                        ),
+                                                        Text(
+                                                          err,
+                                                          textAlign:
+                                                              TextAlign.center,
+                                                          style: TextStyle(
+                                                            color: PLColors.of(
+                                                              context,
+                                                            ).textTertiary,
+                                                            fontSize: 13,
+                                                          ),
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 16,
+                                                        ),
+                                                        Row(
+                                                          mainAxisSize:
+                                                              MainAxisSize.min,
+                                                          children: [
+                                                            OutlinedButton.icon(
+                                                              icon: const Icon(
+                                                                Icons.refresh,
+                                                                size: 16,
+                                                              ),
+                                                              label: const Text(
+                                                                '重新加载',
+                                                              ),
+                                                              onPressed: () =>
+                                                                  widget.work
+                                                                      .resyncSession(),
+                                                            ),
+                                                            const SizedBox(
+                                                              width: 12,
+                                                            ),
+                                                            TextButton(
+                                                              onPressed:
+                                                                  _leaveSession,
+                                                              child: const Text(
+                                                                '返回列表',
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                );
+                                              }
+                                              return Center(
+                                                child: Text(
+                                                  '暂无对话消息，在下方输入开始',
+                                                  style: TextStyle(
+                                                    color: PLColors.of(context)
+                                                        .textDisabled,
+                                                    fontSize: 13,
                                                   ),
                                                 ),
                                               );
-                                            }
-                                            return Center(
-                                              child: Text(
-                                                '暂无对话消息，在下方输入开始',
-                                                style: TextStyle(
-                                                  color: PLColors.of(context)
-                                                      .textDisabled,
-                                                  fontSize: 13,
-                                                ),
+                                            },
+                                          ),
+                                        ),
+                                  ),
+                                ),
+                              );
+                            }
+                            // R2/R3 共用列表区 Stack(全新挂层,integration-A V10;
+                            // 一律走列表区 Stack 不用 MaterialApp 级 Overlay)。
+                            // R1 补偿挂点:items 换代/setState 重建时在帧后做一次流式
+                            // 行高度差补偿;50ms flush 的逐 tick 注册已移到
+                            // _onStreamingChanged 监听器(不再靠重建整列表触发)。
+                            WidgetsBinding.instance.addPostFrameCallback(
+                              (_) => _compensateStreamingAfterFrame(),
+                            );
+                            // A1:轮次列表 + 贴边几何(build 时重算,不写 State)。
+                            final rounds = _rounds();
+                            final railOnLeft = workRailOnLeft(
+                              widget.store.workRailSide,
+                            );
+                            final railEdgeInset = workRailEdgeInset(
+                              onLeft: railOnLeft,
+                              systemGestureInsets:
+                                  MediaQuery.systemGestureInsetsOf(context),
+                            );
+                            // 按钮列占列表区中间 1/3:bandH = max(132, 列表高/3),
+                            // 132dp 紧凑一簇居中于该带(不是撑满)。
+                            final railColumnHeight = 36.0 * 3 + 12.0 * 2;
+                            return LayoutBuilder(
+                              builder: (context, listCons) {
+                                final bandH = math.max(
+                                  railColumnHeight,
+                                  listCons.maxHeight / 3,
+                                );
+                                return Stack(
+                                  children: [
+                                    NotificationListener<
+                                      ScrollMetricsNotification
+                                    >(
+                                      onNotification: _onRailMetrics,
+                                      child: NotificationListener<ScrollNotification>(
+                                        onNotification: _onScrollNotification,
+                                        // 2026-12-11:消息正文里的 SelectionArea/SelectableText
+                                        // 触摸时会 requestFocus；流式行在输出结束（或正文→工具
+                                        // 切换）被卸载时，FocusScope 以 previouslyFocusedChild
+                                        // 把 composer 恢复焦点并带 keyboard token → Android
+                                        // 自动弹出 IME（用户没有点输入框）。消息区全部是只读
+                                        // 内容，整棵列表禁止焦点即可根治；点击/长按复制与滚动
+                                        // 都不依赖焦点。
+                                        child: ExcludeFocus(
+                                          // 2026-12-12:列表内卡片全部走
+                                          // workGlassFlatSurface(无 BackdropFilter),
+                                          // 原先包的 GlassBackdropGroup 已是空壳,只会
+                                          // 误导「气泡共享一次读取」,删掉。
+                                          child: ListView.builder(
+                                              reverse: true, // newest at offset 0 — keyboard adds ZERO drift
+                                              controller: _scroll,
+                                              // 底部浮层盖在列表上:padding.bottom 补上实测
+                                              // 总高,最后一条消息才能滚到浮层上方(reverse
+                                              // 列表里 bottom 就是最新消息那一侧)。
+                                              // padding.top 补 AppBar toolbar 高度:body 顶部
+                                              // 只让出状态栏,列表可视区延伸到玻璃顶栏后面
+                                              // (reverse 列表 top 是「最旧」一侧,只影响
+                                              // 滚到顶端的余量,不改变最新消息的初始位置)。
+                                              padding: EdgeInsets.fromLTRB(
+                                                10,
+                                                8 + kToolbarHeight,
+                                                10,
+                                                _listBottomPad,
                                               ),
-                                            );
-                                          },
+                                              // one extra slot at the OLDEST end when no older history
+                                              // remains (snapshot end, or the 2000-row cap tripped —
+                                              // loadOlder flips hasMoreHistory there)
+                                              itemCount:
+                                                  total +
+                                                  (items.isNotEmpty &&
+                                                          !widget
+                                                              .work
+                                                              .hasMoreHistory
+                                                      ? 1
+                                                      : 0),
+                                              itemBuilder: (context, i) {
+                                                final flipped = total - 1 - i;
+                                                if (flipped < 0) {
+                                                  return Padding(
+                                                    key: const ValueKey(
+                                                      'history-end',
+                                                    ),
+                                                    padding:
+                                                        const EdgeInsets.symmetric(
+                                                          vertical: 10,
+                                                        ),
+                                                    child: Center(
+                                                      child: Text(
+                                                        '已到最早记录',
+                                                        style: TextStyle(
+                                                          fontSize: 11,
+                                                          color: PLColors.of(
+                                                            context,
+                                                          ).textDisabled,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  );
+                                                }
+                                                if (flipped >= items.length) {
+                                                  // 流式行恒 builder index 0;GlobalKey 供 R1
+                                                  // 补偿 postFrame 现测高度(非 WorkItem 行,
+                                                  // 不适用 ValueKey 契约)。
+                                                  // stream:正文改行内 VLB;冻结期只渲染快照
+                                                  // (frozenText,不订阅 live),快照挂 State 防回收后跳变。
+                                                  // 需求3:思维链参数随白块拔除——行只渲染正文。
+                                                  return _StreamingRow(
+                                                    key: _streamingRowKey,
+                                                    store: widget.store,
+                                                    text: widget
+                                                        .work
+                                                        .streamingText,
+                                                    frozenText:
+                                                        _frozenStreamText,
+                                                    following: _following,
+                                                  );
+                                                }
+                                                final it = items[flipped];
+                                                return _MeasuredRow(
+                                                  // C4:R1/R3/R4 共用。G6(c):列表 Element 键维持
+                                                  // it.key 不变(改动面外溢,零 commit 纪律),高度
+                                                  // 缓存/终验注册表改走稳定高度键。
+                                                  key: ValueKey(it.key),
+                                                  itemKey: _rowHeightKey(it), // G6(c):稳定高度键(kN 连号键移除,治 E1)
+                                                  onHeight: _onRowHeight,
+                                                  onContext: _onRowContext, // G5:锚行 context 注册表(终验实测寻址)
+                                                  child: _ItemRow(
+                                                    item: it,
+                                                    work: widget.work,
+                                                    store: widget.store,
+                                                    anchoredToggle:
+                                                        _runAnchoredToggle,
+                                                  ),
+                                                );
+                                              },
+                                            ),
                                         ),
-                                  ),
-                            ),
-                          ),
-                        );
-                      }
-                      // R2/R3 共用列表区 Stack(全新挂层,integration-A V10;
-                      // 一律走列表区 Stack 不用 MaterialApp 级 Overlay)。
-                      // R1 补偿挂点:items 换代/setState 重建时在帧后做一次流式
-                      // 行高度差补偿;50ms flush 的逐 tick 注册已移到
-                      // _onStreamingChanged 监听器(不再靠重建整列表触发)。
-                      WidgetsBinding.instance.addPostFrameCallback(
-                        (_) => _compensateStreamingAfterFrame(),
-                      );
-                      // A1:轮次列表 + 贴边几何(build 时重算,不写 State)。
-                      final rounds = _rounds();
-                      final railOnLeft = workRailOnLeft(
-                        widget.store.workRailSide,
-                      );
-                      final railEdgeInset = workRailEdgeInset(
-                        onLeft: railOnLeft,
-                        systemGestureInsets: MediaQuery.systemGestureInsetsOf(
-                          context,
-                        ),
-                      );
-                      // 按钮列占列表区中间 1/3:bandH = max(132, 列表高/3),
-                      // 132dp 紧凑一簇居中于该带(不是撑满)。
-                      final railColumnHeight = 36.0 * 3 + 12.0 * 2;
-                      return LayoutBuilder(
-                        builder: (context, listCons) {
-                          final bandH = math.max(
-                            railColumnHeight,
-                            listCons.maxHeight / 3,
-                          );
-                          return Stack(
-                            children: [
-                            NotificationListener<ScrollMetricsNotification>(
-                              onNotification: _onRailMetrics,
-                              child: NotificationListener<ScrollNotification>(
-                                onNotification: _onScrollNotification,
-                                child: ListView.builder(
-                                  reverse: true, // newest at offset 0 — keyboard adds ZERO drift
-                                  controller: _scroll,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 8,
-                                  ),
-                                  // one extra slot at the OLDEST end when no older history
-                                  // remains (snapshot end, or the 2000-row cap tripped —
-                                  // loadOlder flips hasMoreHistory there)
-                                  itemCount:
-                                      total +
-                                      (items.isNotEmpty &&
-                                              !widget.work.hasMoreHistory
-                                          ? 1
-                                          : 0),
-                                  itemBuilder: (context, i) {
-                                    final flipped = total - 1 - i;
-                                    if (flipped < 0) {
-                                      return Padding(
-                                        key: const ValueKey('history-end'),
-                                        padding: const EdgeInsets.symmetric(
-                                          vertical: 10,
-                                        ),
-                                        child: Center(
-                                          child: Text(
-                                            '已到最早记录',
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: PLColors.of(context)
-                                                  .textDisabled,
+                                      ),
+                                    ),
+                                    // ── A1 定位条:贴同一边、垂直一列三颗 36×36 圆钮
+                                    // (上=上一轮 / 中=轮次列表 / 下=下一轮)。整体垂直居中
+                                    // 于「列表区中间 1/3 带」(bandH = max(132, 列表高/3)),
+                                    // 132dp 紧凑一簇不是撑满。平时隐藏,用户上下滑动浮出,
+                                    // 停止 2 秒后隐藏;短对话(_railCanScroll=false)/总开关
+                                    // 关闭时不渲染。物理 left/right 二选一(用户选的是屏幕
+                                    // 左/右,不能用 PositionedDirectional)。
+                                    // 2026-12-12:三钮常驻挂载，只切透明度。此前
+                                    // 滚动开始那一刻才 mount，三个 BackdropFilter
+                                    // 的 build/layout/element 创建正好压在最需要
+                                    // 帧率的滚动首帧上；常驻后首次滚动只改 opacity。
+                                    // opacity 0 时 RenderOpacity 直接跳过绘制子树，
+                                    // 不产生 backdrop 读回；IgnorePointer 保证隐藏
+                                    // 时不吃点击，观感与原先完全一致。
+                                    if (widget.store.workRailEnabled &&
+                                        _railCanScroll &&
+                                        rounds.isNotEmpty)
+                                      Positioned(
+                                        top:
+                                            (listCons.maxHeight - bandH) / 2 +
+                                            (bandH - railColumnHeight) / 2,
+                                        height: railColumnHeight,
+                                        left: railOnLeft ? railEdgeInset : null,
+                                        right: railOnLeft
+                                            ? null
+                                            : railEdgeInset,
+                                        child: IgnorePointer(
+                                          ignoring: !_railVisible,
+                                          child: Opacity(
+                                            opacity: _railVisible ? 1 : 0,
+                                            child: _WorkRailColumn(
+                                              store: widget.store,
+                                              onPrev: () => _stepRound(-1),
+                                              onList: _openRoundSheet,
+                                              onNext: () => _stepRound(1),
                                             ),
                                           ),
                                         ),
-                                      );
-                                    }
-                                    if (flipped >= items.length) {
-                                      // 流式行恒 builder index 0;GlobalKey 供 R1
-                                      // 补偿 postFrame 现测高度(非 WorkItem 行,
-                                      // 不适用 ValueKey 契约)。
-                                      // stream:正文改行内 VLB;冻结期只渲染快照
-                                      // (frozenText,不订阅 live),快照挂 State 防回收后跳变。
-                                      // 需求3:思维链参数随白块拔除——行只渲染正文。
-                                      return _StreamingRow(
-                                        key: _streamingRowKey,
-                                        text: widget.work.streamingText,
-                                        frozenText: _frozenStreamText,
-                                        following: _following,
-                                      );
-                                    }
-                                    final it = items[flipped];
-                                    return _MeasuredRow(
-                                      // C4:R1/R3/R4 共用。G6(c):列表 Element 键维持
-                                      // it.key 不变(改动面外溢,零 commit 纪律),高度
-                                      // 缓存/终验注册表改走稳定高度键。
-                                      key: ValueKey(it.key),
-                                      itemKey: _rowHeightKey(
-                                        it,
-                                      ), // G6(c):稳定高度键(kN 连号键移除,治 E1)
-                                      onHeight: _onRowHeight,
-                                      onContext: _onRowContext, // G5:锚行 context 注册表(终验实测寻址)
-                                      child: _ItemRow(
-                                        item: it,
-                                        work: widget.work,
-                                        anchoredToggle: _runAnchoredToggle,
                                       ),
-                                    );
-                                  },
+                                    // ── R2 回底按钮:非底部模式才显示;右下、向下箭头;空态/
+                                    // loading 分支(上方 total==0)天然不渲染。三钮定位条在
+                                    // 中间 1/3 带,不与右下角按钮打架——right 固定 14(按钮
+                                    // 外框 52 含亮弧余量,各边减 6 后视觉位置同旧值推导)。
+                                    if (!_bottomMode)
+                                      Positioned(
+                                        // 外框 52(按钮 40 + 每侧 6 的亮弧余量),各边减 6
+                                        // 保持 40×40 按钮的视觉位置不变。
+                                        right: 14,
+                                        // 避让底部浮层(输入卡等),否则按钮被盖住
+                                        bottom: 8 + _bottomDockHeight,
+                                        child: _scrollToBottomButton(context),
+                                      ),
+                                  ],
+                                );
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                    // 底部浮层(2026-12-11):状态条 + 审批卡 + 输入卡整体盖在
+                    // 时间线之上,不再挤占 Column。_MeasureSize 在布局期实测总高
+                    // (高度随附件条/队列卡/多行输入变化),回写列表底部 padding 与回底
+                    // 按钮避让——列表最后一条消息因此不会被浮层挡住。
+                    // 过程输出预览框已搬到「执行中」回合组行内(见 _ItemRow 的
+                    // turnGroup 分支),不再属于本浮层。
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: _MeasureSize(
+                        onSize: _onBottomDockHeight,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // 过程输出预览已随「执行中」组行进入对话流(_ItemRow 的
+                            // turnGroup 分支),底部浮层只留状态条/审批卡/输入卡。
+                            _InlineStatusStrip(work: widget.work),
+                            // ⚠卡区绝不能挂 Flexible:它默认 flex:1,会和气泡列表的 Expanded
+                            // 平分剩余空间——卡是空/矮的(旧黄条只有一行)时,timeline 的一半
+                            // 份额没人用,composer 底下就多出一条"神秘空白"(真机实测,答题
+                            // 输出完毕黄条撤掉的窗口期精确复现)。固定 dp 上限+内部滚动:
+                            // 键盘弹出时 220+composer 仍小于任何机型的剩余高度,不溢出。
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 220),
+                              child: _ApprovalBar(
+                                work: widget.work,
+                                store: widget.store,
+                              ),
+                            ),
+                            // 1.2.x:/ @ 建议面板已改为 Overlay 浮层(锚定 composer 顶部),
+                            // 不再在 Column 里挂 Flexible——面板开合不挤压列表高度、回底
+                            // 按钮也不上浮;面板允许遮住下面的附件缩略图/队列卡。
+                            //
+                            // 输入区圆角卡(1.2.5):附件条 / chip 条 / 队列卡 / composer 四块
+                            // 同处一张卡内。只加 margin/decoration,内部仍是普通 Column——
+                            // 卡外框不裁剪(否则阴影被裁掉),裁剪交给内层 ClipRRect。
+                            Container(
+                              key: const ValueKey('work-composer-dock'),
+                              margin: const EdgeInsets.fromLTRB(6, 4, 6, 4),
+                              // 2026-12-11:外层原来自己画了一块不透明 bubbleBg 底板 + 边框
+                              // + 阴影,玻璃画在它上面 → 背后内容永远透不进来(整块就是
+                              // 「黑布」)。底板/边框/阴影全部移除,交给 _glassDock:
+                              // 开=玻璃(自己出 rim 高光),关=不透明圆角卡。
+                              child: _glassDock(
+                                context: context,
+                                body: ClipRRect(
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (_attachments.isNotEmpty ||
+                                          _draftFiles.isNotEmpty)
+                                        _AttachmentBar(
+                                          attachments: _attachments,
+                                          files: _draftFiles,
+                                          onRemove: (i) => setState(
+                                            () => _attachments.removeAt(i),
+                                          ),
+                                          onRemoveFile: (i) => setState(
+                                            () => _draftFiles.removeAt(i),
+                                          ),
+                                          onEditImage: _editAttachment,
+                                        ),
+                                      // chip 条在输入框外(附件缩略图之下、输入框之上):正文独占输入框
+                                      // 整行宽度,不再被前置 chip 挤成右侧一小条;chip 多到溢出时本条
+                                      // 整条横向滑动。
+                                      if (_tokens.isNotEmpty)
+                                        _ComposerTokenBar(
+                                          tokens: _tokens,
+                                          onRemove: (i) => setState(
+                                            () => _tokens.removeAt(i),
+                                          ),
+                                        ),
+                                      // 待发送队列折叠卡:输入栏正上方一条(有队列才出现)。面板改浮层
+                                      // 后会盖住它,这里固定 hidden:false——开合面板不再引起布局跳动。
+                                      _QueueDock(
+                                        work: widget.work,
+                                        store: widget.store,
+                                        hidden: false,
+                                      ),
+                                      // 面板浮层挂在这里:OverlayPortal 只负责把面板送进 Overlay 最高
+                                      // 层(锚点 = composer 顶部),child 仍是 composer 本体,布局不变。
+                                      OverlayPortal(
+                                        controller: _suggestOverlay,
+                                        overlayChildBuilder:
+                                            _buildSuggestOverlay,
+                                        child: CompositedTransformTarget(
+                                          link: _suggestAnchor,
+                                          child: _Composer(
+                                            work: widget.work,
+                                            controller: _controller,
+                                            focus: _focus,
+                                            hasTokens: _tokens.isNotEmpty,
+                                            hasAttachments:
+                                                _attachments.isNotEmpty ||
+                                                _draftFiles.isNotEmpty,
+                                            onSend: _send,
+                                            onQueue: _enqueueDraft,
+                                            onAttach: _pickAttachmentSource,
+                                            onAttachLongPress:
+                                                _armViewfinderCapture,
+                                            maxInputLines: composerMaxLines,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
-                            // ── A1 定位条:贴同一边、垂直一列三颗 36×36 圆钮
-                            // (上=上一轮 / 中=轮次列表 / 下=下一轮)。整体垂直居中
-                            // 于「列表区中间 1/3 带」(bandH = max(132, 列表高/3)),
-                            // 132dp 紧凑一簇不是撑满。平时隐藏,用户上下滑动浮出,
-                            // 停止 2 秒后隐藏;短对话(_railCanScroll=false)/总开关
-                            // 关闭时不渲染。物理 left/right 二选一(用户选的是屏幕
-                            // 左/右,不能用 PositionedDirectional)。
-                            if (widget.store.workRailEnabled &&
-                                _railCanScroll &&
-                                _railVisible &&
-                                rounds.isNotEmpty)
-                              Positioned(
-                                top:
-                                    (listCons.maxHeight - bandH) / 2 +
-                                    (bandH - railColumnHeight) / 2,
-                                height: railColumnHeight,
-                                left: railOnLeft ? railEdgeInset : null,
-                                right: railOnLeft ? null : railEdgeInset,
-                                child: _WorkRailColumn(
-                                  onPrev: () => _stepRound(-1),
-                                  onList: _openRoundSheet,
-                                  onNext: () => _stepRound(1),
-                                ),
-                              ),
-                            // ── R2 回底按钮:非底部模式才显示;右下、向下箭头;空态/
-                            // loading 分支(上方 total==0)天然不渲染。三钮定位条在
-                            // 中间 1/3 带,不与右下角按钮打架——right 固定 14(按钮
-                            // 外框 52 含亮弧余量,各边减 6 后视觉位置同旧值推导)。
-                            if (!_bottomMode)
-                              Positioned(
-                                // 外框 52(按钮 40 + 每侧 6 的亮弧余量),各边减 6
-                                // 保持 40×40 按钮的视觉位置不变。
-                                right: 14,
-                                bottom: 8,
-                                child: _scrollToBottomButton(context),
-                              ),
-                            ],
-                          );
-                        },
-                      );
-                    },
-                  ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              // 需求4返修:过程输出常驻预览——固定在列表下方,不参与列表几何,
-              // 因此过程增量不改变任何行的尺寸/视口位置。正文开始流式时
-              // processTail 被 store 清空,框自动关闭。
-              _WorkTailMarquee(
-                tail: widget.work.processTail,
-                frozenText: _frozenProcessTail,
-                following: _following,
-              ),
-              _InlineStatusStrip(work: widget.work),
-              // ⚠卡区绝不能挂 Flexible:它默认 flex:1,会和气泡列表的 Expanded
-              // 平分剩余空间——卡是空/矮的(旧黄条只有一行)时,timeline 的一半
-              // 份额没人用,composer 底下就多出一条"神秘空白"(真机实测,答题
-              // 输出完毕黄条撤掉的窗口期精确复现)。固定 dp 上限+内部滚动:
-              // 键盘弹出时 220+composer 仍小于任何机型的剩余高度,不溢出。
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 220),
-                child: _ApprovalBar(work: widget.work),
-              ),
-              if (_suggestKind != null)
-                Flexible(
-                  fit: FlexFit.loose,
-                  child: _SuggestPanel(
-                    kind: _suggestKind!,
-                    query: _suggestQuery,
-                    commands: _commandList,
-                    mentions: _mentions,
-                    loading: _suggestLoading,
-                    onCommand: _applyCommandPick,
-                    onFile: _applyFilePick,
-                    onSession: _applySessionPick,
-                  ),
-                ),
-              if (_attachments.isNotEmpty || _draftFiles.isNotEmpty)
-                _AttachmentBar(
-                  attachments: _attachments,
-                  files: _draftFiles,
-                  onRemove: (i) => setState(() => _attachments.removeAt(i)),
-                  onRemoveFile: (i) => setState(() => _draftFiles.removeAt(i)),
-                ),
-              // chip 条在输入框外(附件缩略图之下、输入框之上):正文独占输入框
-              // 整行宽度,不再被前置 chip 挤成右侧一小条;chip 多到溢出时本条
-              // 整条横向滑动。
-              if (_tokens.isNotEmpty)
-                _ComposerTokenBar(
-                  tokens: _tokens,
-                  onRemove: (i) => setState(() => _tokens.removeAt(i)),
-                ),
-              // 待发送队列折叠卡:输入栏正上方一条(有队列才出现);/ 或 @ 的
-              // 建议面板打开时让位,不与之抢空间。
-              _QueueDock(work: widget.work, hidden: _suggestKind != null),
-              _Composer(
-                work: widget.work,
-                controller: _controller,
-                focus: _focus,
-                hasTokens: _tokens.isNotEmpty,
-                hasAttachments:
-                    _attachments.isNotEmpty || _draftFiles.isNotEmpty,
-                onSend: _send,
-                onQueue: _enqueueDraft,
-                onAttach: _pickAttachmentSource,
-                onAttachLongPress: _armViewfinderCapture,
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+        // 深色主题由 WorkScreen 统一提供(有壁纸或毛玻璃开 → 整页深色),
+        // 这里不再单独包 Theme。
+        return app;
+      },
     );
   }
 }
@@ -6236,10 +6770,17 @@ class _Title extends StatelessWidget {
 class _ItemRow extends StatelessWidget {
   final WorkItem item;
   final WorkStore work;
+  // 全局毛玻璃 D 批:列表内气泡/折叠栏的玻璃外观参数来源(开关/tint 档位)。
+  final LensStore store;
   // R4:锚定开关(_ChatViewState._runAnchoredToggle),透传给自绘折叠三件套
   // (C6:_TurnGroupRow/_ToolRow/_FileEditsCard;L0 会话列表组折叠不在列)。
   final WorkAnchoredToggle? anchoredToggle;
-  const _ItemRow({required this.item, required this.work, this.anchoredToggle});
+  const _ItemRow({
+    required this.item,
+    required this.work,
+    required this.store,
+    this.anchoredToggle,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -6249,23 +6790,45 @@ class _ItemRow extends StatelessWidget {
         // 气泡(正文在标题下方),不是普通灰蓝 user 气泡。
         if (item.slashKind == 'skill' ||
             (item.slashKind == null && item.asPrompt)) {
-          return _SkillBubble(item: item, work: work);
+          return _SkillBubble(item: item, work: work, store: store);
         }
-        return _UserBubble(item: item, work: work);
+        return _UserBubble(item: item, work: work, store: store);
       case 'assistant':
-        return _AssistantBubble(item: item, work: work);
+        return _AssistantBubble(item: item, work: work, store: store);
       case 'tool':
-        return _ToolRow(item: item, anchoredToggle: anchoredToggle);
+        return _ToolRow(
+          item: item,
+          store: store,
+          anchoredToggle: anchoredToggle,
+        );
       case 'command':
-        return _CommandBubble(item: item, work: work);
+        return _CommandBubble(item: item, work: work, store: store);
       case 'turnGroup':
         final g = item.group;
         if (g != null) {
-          return _TurnGroupRow(
+          final row = _TurnGroupRow(
             group: g,
             work: work,
+            store: store,
             anchoredToggle: anchoredToggle,
           );
+          // 2026-12-11:过程输出预览框从底部浮层搬进对话流——挂在「正在
+          // 执行」的折叠组正下方一栏,随列表滚动。只包 open 组(与
+          // _TurnGroupRow 的「执行中」判据同源),回合定稿后立刻不再渲染;
+          // 框内 processTail 清空时自身收成零高。这里不新增列表行:包在同一
+          // _MeasuredRow 里,item→builder 下标映射与行高缓存键完全不变;
+          // 框的 0↔两行高度由 _MeasuredRow 布局期上报进 _itemHeights。
+          if (g.endReason == null) {
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                row,
+                _WorkTailMarquee(tail: work.processTail, store: store),
+              ],
+            );
+          }
+          return row;
         }
     }
     return const SizedBox.shrink();
@@ -6276,7 +6839,12 @@ class _ItemRow extends StatelessWidget {
 class _UserBubble extends StatelessWidget {
   final WorkItem item;
   final WorkStore work;
-  const _UserBubble({required this.item, required this.work});
+  final LensStore store;
+  const _UserBubble({
+    required this.item,
+    required this.work,
+    required this.store,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -6289,95 +6857,109 @@ class _UserBubble extends StatelessWidget {
         opacity: queued ? 0.55 : 1.0, // 排队中的消息变淡,被读取后恢复
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 3),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.82,
           ),
-          decoration: BoxDecoration(
-            // R6:用户气泡 userBubbleBg(深色档=现值 2C4A66);失败底浅色档换
-            // danger 淡红 tint(深色档保留现值 5A2A2A——token 无对应槽位)。
-            color: failed
-                ? (Theme.of(context).brightness == Brightness.dark
-                      ? const Color(0xFF5A2A2A)
-                      : PLColors.of(context).danger.withValues(alpha: 0.12))
-                : PLColors.of(context).userBubbleBg,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (item.images.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final img in item.images)
-                        _BubbleImage(image: img, work: work),
-                    ],
-                  ),
+          // 全局毛玻璃 D 批:外层只保留 margin/宽度约束(尺寸语义不变),
+          // 装饰容器换成玻璃;原来的 12/8 padding 移到内层,total 尺寸不变。
+          child: KeyedSubtree(
+            key: const ValueKey('work-bubble-glass-user'),
+            child: workGlassFlatSurface(
+              context: context,
+              store: store,
+              radius: 14,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
                 ),
-              if (item.files.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final f in item.files) _BubbleFile(file: f),
-                    ],
-                  ),
+                decoration: BoxDecoration(
+                  // R6:用户气泡 userBubbleBg(深色档=现值 2C4A66);失败底
+                  // 保留红色 tint(低 alpha),玻璃后面仍能看出失败。
+                  color: failed
+                      ? PLColors.of(context).danger.withValues(alpha: 0.18)
+                      : PLColors.of(context).userBubbleBg
+                            .withValues(alpha: 0.40),
+                  borderRadius: BorderRadius.circular(14),
                 ),
-              if (item.text.isNotEmpty)
-                Text(
-                  item.text,
-                  style: const TextStyle(fontSize: 15, height: 1.35),
-                ),
-              const SizedBox(height: 3),
-              failed
-                  ? Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        InkWell(
-                          onTap: () => work.retry(item),
-                          child: Text(
-                            '失败 · 重发',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: PLColors.of(context).danger,
-                            ),
-                          ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (item.images.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            for (final img in item.images)
+                              _BubbleImage(image: img, work: work),
+                          ],
                         ),
-                        const SizedBox(width: 10),
-                        InkWell(
-                          // 放弃：丢弃失败的乐观行并释放其钉住的图片字节
-                          // （每张 ≤1.2MB，此前只有切走会话/detach 才释放）
-                          onTap: () => work.abandonSend(item),
-                          child: Text(
-                            '放弃',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: PLColors.of(context).textTertiary,
-                            ),
-                          ),
+                      ),
+                    if (item.files.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            for (final f in item.files) _BubbleFile(file: f),
+                          ],
                         ),
-                      ],
-                    )
-                  : Icon(
-                      item.sendState == 'sending'
-                          ? Icons
-                                .schedule // 时钟:还在路上
-                          : item.sendState == 'delivered'
-                          ? Icons
-                                .done_all // 双勾:已纳入对话
-                          : Icons.done, // 一勾:电脑已收到
-                      size: 13,
-                      color: PLColors.of(context).textTertiary,
-                    ),
-            ],
+                      ),
+                    if (item.text.isNotEmpty)
+                      Text(
+                        item.text,
+                        style: const TextStyle(fontSize: 15, height: 1.35),
+                      ),
+                    const SizedBox(height: 3),
+                    failed
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              InkWell(
+                                onTap: () => work.retry(item),
+                                child: Text(
+                                  '失败 · 重发',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: PLColors.of(context).danger,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              InkWell(
+                                // 放弃：丢弃失败的乐观行并释放其钉住的图片字节
+                                // （每张 ≤1.2MB，此前只有切走会话/detach 才释放）
+                                onTap: () => work.abandonSend(item),
+                                child: Text(
+                                  '放弃',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: PLColors.of(context).textTertiary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          )
+                        : Icon(
+                            item.sendState == 'sending'
+                                ? Icons
+                                      .schedule // 时钟:还在路上
+                                : item.sendState == 'delivered'
+                                ? Icons
+                                      .done_all // 双勾:已纳入对话
+                                : Icons.done, // 一勾:电脑已收到
+                            size: 13,
+                            color: PLColors.of(context).textTertiary,
+                          ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -6395,7 +6977,12 @@ class _UserBubble extends StatelessWidget {
 class _SkillBubble extends StatelessWidget {
   final WorkItem item;
   final WorkStore work;
-  const _SkillBubble({required this.item, required this.work});
+  final LensStore store;
+  const _SkillBubble({
+    required this.item,
+    required this.work,
+    required this.store,
+  });
 
   /// `'/code-review 看下改动'` → (`'code-review'`, `'看下改动'`)。只剥一个
   /// 前导 `/`;没有正文时第二项为空串。
@@ -6425,116 +7012,132 @@ class _SkillBubble extends StatelessWidget {
         opacity: queued ? 0.55 : 1.0,
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 3),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.82,
           ),
-          decoration: BoxDecoration(
-            color: failed
-                ? (Theme.of(context).brightness == Brightness.dark
-                      ? const Color(0xFF5A2A2A)
-                      : c.danger.withValues(alpha: 0.12))
-                : c.success.withValues(
-                    alpha: Theme.of(context).brightness == Brightness.dark
-                        ? 0.14
-                        : 0.10,
-                  ),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: c.success.withValues(alpha: 0.45),
-              width: 0.8,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.auto_awesome, size: 14, color: c.success),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontFamily: 'monospace',
-                        color: c.success,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (item.images.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final img in item.images)
-                        _BubbleImage(image: img, work: work),
-                    ],
+          // 全局毛玻璃 D 批:玻璃外壳 + 内层绿色/红色低 alpha tint;
+          // 原 12/8 padding 与描边移进内层,total 尺寸不变。
+          child: KeyedSubtree(
+            key: const ValueKey('work-bubble-glass-skill'),
+            child: workGlassFlatSurface(
+              context: context,
+              store: store,
+              radius: 14,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: failed
+                      ? c.danger.withValues(alpha: 0.18)
+                      : c.success.withValues(
+                          alpha: Theme.of(context).brightness == Brightness.dark
+                              ? 0.28
+                              : 0.22,
+                        ),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: c.success.withValues(alpha: 0.45),
+                    width: 0.8,
                   ),
                 ),
-              if (item.files.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    alignment: WrapAlignment.end,
-                    children: [
-                      for (final f in item.files) _BubbleFile(file: f),
-                    ],
-                  ),
-                ),
-              if (body.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    body,
-                    style: const TextStyle(fontSize: 15, height: 1.35),
-                  ),
-                ),
-              const SizedBox(height: 3),
-              failed
-                  ? Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        InkWell(
-                          onTap: () => work.retry(item),
+                        Icon(Icons.auto_awesome, size: 14, color: c.success),
+                        const SizedBox(width: 6),
+                        Flexible(
                           child: Text(
-                            '失败 · 重发',
-                            style: TextStyle(fontSize: 11, color: c.danger),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        InkWell(
-                          onTap: () => work.abandonSend(item),
-                          child: Text(
-                            '放弃',
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 11,
-                              color: c.textTertiary,
+                              fontSize: 14,
+                              fontFamily: 'monospace',
+                              color: c.success,
                             ),
                           ),
                         ),
                       ],
-                    )
-                  : Icon(
-                      item.sendState == 'sending'
-                          ? Icons.schedule
-                          : item.sendState == 'delivered'
-                          ? Icons.done_all
-                          : Icons.done,
-                      size: 13,
-                      color: c.textTertiary,
                     ),
-            ],
+                    if (item.images.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            for (final img in item.images)
+                              _BubbleImage(image: img, work: work),
+                          ],
+                        ),
+                      ),
+                    if (item.files.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          alignment: WrapAlignment.end,
+                          children: [
+                            for (final f in item.files) _BubbleFile(file: f),
+                          ],
+                        ),
+                      ),
+                    if (body.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          body,
+                          style: const TextStyle(fontSize: 15, height: 1.35),
+                        ),
+                      ),
+                    const SizedBox(height: 3),
+                    failed
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              InkWell(
+                                onTap: () => work.retry(item),
+                                child: Text(
+                                  '失败 · 重发',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.danger,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              InkWell(
+                                onTap: () => work.abandonSend(item),
+                                child: Text(
+                                  '放弃',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: c.textTertiary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          )
+                        : Icon(
+                            item.sendState == 'sending'
+                                ? Icons.schedule
+                                : item.sendState == 'delivered'
+                                ? Icons.done_all
+                                : Icons.done,
+                            size: 13,
+                            color: c.textTertiary,
+                          ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -6822,7 +7425,12 @@ class _BubbleFile extends StatelessWidget {
 class _CommandBubble extends StatelessWidget {
   final WorkItem item;
   final WorkStore work;
-  const _CommandBubble({required this.item, required this.work});
+  final LensStore store;
+  const _CommandBubble({
+    required this.item,
+    required this.work,
+    required this.store,
+  });
 
   /// 去掉且只去掉一个前导 `/`:命令名本身可能由旧数据带 `/`,不能反复剥。
   static String _stripOneSlash(String s) =>
@@ -6856,165 +7464,177 @@ class _CommandBubble extends StatelessWidget {
     return Align(
       alignment: Alignment.centerRight,
       child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        margin: const EdgeInsets.symmetric(vertical: 2),
         constraints: BoxConstraints(
           maxWidth: MediaQuery.of(context).size.width * 0.82,
         ),
-        decoration: BoxDecoration(
-          // R6:命令气泡浅色档 toolCardBg+warning 边(深色档保留现值 3A3A52/
-          // 0x33FFB74D——token 无对应深色槽位)。错误态换红底,但描边保持
-          // warning:类型色仍可辨。
-          color: err
-              ? (Theme.of(context).brightness == Brightness.dark
-                    ? const Color(0xFF5A2A2A)
-                    : PLColors.of(context).danger.withValues(alpha: 0.12))
-              : (Theme.of(context).brightness == Brightness.dark
-                    ? const Color(0xFF3A3A52)
-                    : PLColors.of(context).toolCardBg),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: Theme.of(context).brightness == Brightness.dark
-                ? const Color(0x33FFB74D)
-                : PLColors.of(context).warning.withValues(alpha: 0.33),
-            width: 0.8,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.terminal,
-                  size: 14,
-                  color: PLColors.of(context).warning,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    _displayName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontFamily: 'monospace',
-                      color: PLColors.of(context).gold,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            if ((_displayArgs ?? '').isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Text(
-                  _displayArgs!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: PLColors.of(context).textTertiary,
-                    fontFamily: 'monospace',
-                  ),
+        // 全局毛玻璃 D 批:玻璃外壳 + 内层命令卡低 alpha tint;描边保留
+        // (warning 类型色:命令气泡在错误态也不让位)。
+        child: KeyedSubtree(
+          key: const ValueKey('work-bubble-glass-command'),
+          child: workGlassFlatSurface(
+            context: context,
+            store: store,
+            radius: 14,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                // R6:命令气泡浅色档 toolCardBg+warning 边(深色档保留现值
+                // 3A3A52/0x33FFB74D——token 无对应深色槽位)。错误态红色 tint,
+                // 但描边保持 warning:类型色仍可辨。
+                color: err
+                    ? PLColors.of(context).danger.withValues(alpha: 0.18)
+                    : (Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF3A3A52).withValues(alpha: 0.42)
+                          : PLColors.of(context).toolCardBg
+                                .withValues(alpha: 0.38)),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? const Color(0x33FFB74D)
+                      : PLColors.of(context).warning.withValues(alpha: 0.33),
+                  width: 0.8,
                 ),
               ),
-            const SizedBox(height: 4),
-            if (running)
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  SizedBox(
-                    width: 10,
-                    height: 10,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 1.6,
-                      color: PLColors.of(context).textTertiary,
-                    ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.terminal,
+                        size: 14,
+                        color: PLColors.of(context).warning,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          _displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontFamily: 'monospace',
+                            color: PLColors.of(context).gold,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    '执行中…',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: PLColors.of(context).textTertiary,
+                  if ((_displayArgs ?? '').isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        _displayArgs!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: PLColors.of(context).textTertiary,
+                          fontFamily: 'monospace',
+                        ),
+                      ),
                     ),
-                  ),
-                ],
-              )
-            else if (err)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  InkWell(
-                    onTap: failedSend ? () => work.retry(item) : null,
-                    child: Row(
+                  const SizedBox(height: 4),
+                  if (running)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.6,
+                            color: PLColors.of(context).textTertiary,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '执行中…',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: PLColors.of(context).textTertiary,
+                          ),
+                        ),
+                      ],
+                    )
+                  else if (err)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        InkWell(
+                          onTap: failedSend ? () => work.retry(item) : null,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.error_outline,
+                                size: 12,
+                                color: PLColors.of(context).danger,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  failedSend
+                                      ? '失败 · 重发'
+                                      : (item.commandText ?? '执行失败'),
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: PLColors.of(context).danger,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (failedSend) ...[
+                          const SizedBox(width: 10),
+                          InkWell(
+                            onTap: () => work.abandonSend(item),
+                            child: Text(
+                              '放弃',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: PLColors.of(context).textTertiary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    )
+                  else
+                    Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          Icons.error_outline,
+                          Icons.check_circle_outline,
                           size: 12,
-                          color: PLColors.of(context).danger,
+                          color: PLColors.of(context).success,
                         ),
                         const SizedBox(width: 4),
                         Flexible(
                           child: Text(
-                            failedSend
-                                ? '失败 · 重发'
-                                : (item.commandText ?? '执行失败'),
+                            (item.commandText != null &&
+                                    item.commandText!.isNotEmpty)
+                                ? item.commandText!
+                                : '已执行',
                             maxLines: 3,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 11,
-                              color: PLColors.of(context).danger,
+                              color: PLColors.of(context).textTertiary,
                             ),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                  if (failedSend) ...[
-                    const SizedBox(width: 10),
-                    InkWell(
-                      onTap: () => work.abandonSend(item),
-                      child: Text(
-                        '放弃',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: PLColors.of(context).textTertiary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              )
-            else
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.check_circle_outline,
-                    size: 12,
-                    color: PLColors.of(context).success,
-                  ),
-                  const SizedBox(width: 4),
-                  Flexible(
-                    child: Text(
-                      (item.commandText != null && item.commandText!.isNotEmpty)
-                          ? item.commandText!
-                          : '已执行',
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: PLColors.of(context).textTertiary,
-                      ),
-                    ),
-                  ),
                 ],
               ),
-          ],
+            ),
+          ),
         ),
       ),
     );
@@ -7024,7 +7644,12 @@ class _CommandBubble extends StatelessWidget {
 class _AssistantBubble extends StatefulWidget {
   final WorkItem item;
   final WorkStore work;
-  const _AssistantBubble({required this.item, required this.work});
+  final LensStore store;
+  const _AssistantBubble({
+    required this.item,
+    required this.work,
+    required this.store,
+  });
 
   @override
   State<_AssistantBubble> createState() => _AssistantBubbleState();
@@ -7037,6 +7662,10 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
   /// fork 只在 durable 行（seq>0）显示——live/无主行没有可靠的分叉切点。
   Widget _actionsRow() {
     final durable = (widget.item.seq ?? -1) > 0;
+    // 与模型正文同色(纯白/浅色档 textPrimary),复制/分叉按钮不再用 textDisabled。
+    final actionColor = Theme.of(context).brightness == Brightness.dark
+        ? Colors.white
+        : PLColors.light().textPrimary;
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: Row(
@@ -7058,7 +7687,7 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
             icon: Icon(
               Icons.copy_outlined,
               size: 14,
-              color: PLColors.of(context).textDisabled,
+              color: actionColor,
             ),
             visualDensity: VisualDensity.compact,
             constraints: const BoxConstraints(minWidth: 28, minHeight: 24),
@@ -7107,13 +7736,13 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
                       height: 12,
                       child: CircularProgressIndicator(
                         strokeWidth: 1.6,
-                        color: PLColors.of(context).textDisabled,
+                        color: actionColor,
                       ),
                     )
                   : Icon(
                       Icons.call_split,
                       size: 14,
-                      color: PLColors.of(context).textDisabled,
+                      color: actionColor,
                     ),
               visualDensity: VisualDensity.compact,
               constraints: const BoxConstraints(minWidth: 28, minHeight: 24),
@@ -7131,42 +7760,48 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
       alignment: Alignment.centerLeft,
       child: Container(
         margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         constraints: BoxConstraints(
           maxWidth: MediaQuery.of(context).size.width * 0.90,
         ),
-        decoration: BoxDecoration(
-          color: PLColors.of(context).bubbleBg,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SelectionArea(child: _workMarkdown(context, widget.item.text)),
-            if (widget.item.interrupted)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '已中断',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: PLColors.of(context).warning,
-                  ),
+        // 2026-12-12:模型正文字去掉框——纯文字直接叠在背景上,不加阴影。
+        // 只保留 14/10 内边距维持行高/尺寸语义(视口测量依赖它);复制/分叉
+        // 副按钮(_actionsRow)原样跟在正文后面。其它气泡/折叠/工具卡不动。
+        child: KeyedSubtree(
+          key: const ValueKey('work-bubble-glass-assistant'),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectionArea(
+                  child: _workMarkdown(context, widget.item.text),
                 ),
-              ),
-            if (widget.item.usage != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  'token ${widget.item.usage}',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: PLColors.of(context).textDisabled,
+                if (widget.item.interrupted)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '已中断',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: PLColors.of(context).warning,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            _actionsRow(),
-          ],
+                if (widget.item.usage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'token ${widget.item.usage}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: PLColors.of(context).textDisabled,
+                      ),
+                    ),
+                  ),
+                _actionsRow(),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -7177,27 +7812,35 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
 /// 上=上一轮、中=轮次列表、下=下一轮。纯渲染,点击由 _ChatViewState 处理。
 class _WorkRailColumn extends StatelessWidget {
   const _WorkRailColumn({
+    required this.store,
     required this.onPrev,
     required this.onList,
     required this.onNext,
   });
 
+  /// 玻璃开关/外观参数的来源；三钮本身不读工作会话状态。
+  final LensStore store;
   final VoidCallback onPrev;
   final VoidCallback onList;
   final VoidCallback onNext;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        _button(context, Icons.keyboard_arrow_up, '上一个回答轮次', onPrev),
-        const SizedBox(height: 12),
-        _button(context, Icons.list_alt, '选择轮次', onList),
-        const SizedBox(height: 12),
-        _button(context, Icons.keyboard_arrow_down, '下一个回答轮次', onNext),
-      ],
+    // 三颗按钮固定 36+12 间距、互不重叠:共享一次 backdrop 读取,比三块
+    // 玻璃各抓一次全屏背景便宜。回底按钮不并进本组——短视口(键盘顶起)
+    // 时它会和三钮在右侧重叠,组内玻璃互相看不见会串味。
+    return GlassBackdropGroup(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          _button(context, Icons.keyboard_arrow_up, '上一个回答轮次', onPrev),
+          const SizedBox(height: 12),
+          _button(context, Icons.list_alt, '选择轮次', onList),
+          const SizedBox(height: 12),
+          _button(context, Icons.keyboard_arrow_down, '下一个回答轮次', onNext),
+        ],
+      ),
     );
   }
 
@@ -7208,19 +7851,33 @@ class _WorkRailColumn extends StatelessWidget {
     VoidCallback onTap,
   ) {
     final c = PLColors.of(context);
+    // 2026-12-11 全局毛玻璃:实色圆底换成通用玻璃面(实色回退同旧观感)。
+    // 命中区仍是外层 36×36;Material 只作为 InkWell 的透明宿主。
+    // 2026-12-12:flat 面(只有半透明 tint、无背景模糊)换成与输入栏同一份
+    // 真实磨砂面——用户要求这四颗按钮「跟发送栏一样,受毛玻璃开关控制」。
+    // 外层 GlassBackdropGroup 让三钮共享一次背景读取(滚动时只多一次拷贝)。
     return SizedBox(
       width: 36,
       height: 36,
-      child: Material(
-        color: c.containerBg.withValues(alpha: 0.92),
-        shape: CircleBorder(side: BorderSide(color: c.divider)),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          customBorder: const CircleBorder(),
-          onTap: onTap,
-          child: Tooltip(
-            message: tip,
-            child: Icon(icon, size: 18, color: c.textSecondary),
+      child: KeyedSubtree(
+        key: const ValueKey('work-rail-glass'),
+        child: workGlassSurface(
+          context: context,
+          store: store,
+          shape: const LiquidOval(),
+          radius: 18,
+          child: Material(
+            color: Colors.transparent,
+            shape: const CircleBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: onTap,
+              child: Tooltip(
+                message: tip,
+                child: Icon(icon, size: 18, color: c.textSecondary),
+              ),
+            ),
           ),
         ),
       ),
@@ -7231,10 +7888,20 @@ class _WorkRailColumn extends StatelessWidget {
 /// A1 轮次选项卡:上下列表、最新在最上(与对话语义一致);每项显示用户提问
 /// 文字(最多两行,超出省略号),当前轮 accent 标记,点击跳转到该轮次头。
 class _RoundSheet extends StatelessWidget {
-  const _RoundSheet({required this.rounds, required this.currentIndex});
+  const _RoundSheet({
+    required this.rounds,
+    required this.currentIndex,
+    this.compactedNotice = false,
+    this.hiddenRounds = 0,
+  });
 
   final List<WorkRound> rounds;
   final int currentIndex;
+
+  /// 设置「压缩前历史不进定位条」开启且本会话有压缩边界时,卡片顶部
+  /// 说明压缩前轮次已被忽略(不再列出这些条目)。
+  final bool compactedNotice;
+  final int hiddenRounds;
 
   @override
   Widget build(BuildContext context) {
@@ -7248,6 +7915,39 @@ class _RoundSheet extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (compactedNotice)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.textTertiary.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.info_outline, size: 16, color: c.textTertiary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          hiddenRounds > 0
+                              ? '压缩前的 $hiddenRounds 轮已忽略；如需查看，请在设置中关闭「压缩前历史不进定位条」。'
+                              : '压缩前的历史已忽略；如需调整，请在设置中关闭「压缩前历史不进定位条」。',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: c.textTertiary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
               child: Row(
@@ -7265,37 +7965,52 @@ class _RoundSheet extends StatelessWidget {
                 ],
               ),
             ),
-            Flexible(
-              child: ListView.builder(
-                // 最新在最上:index 0 = 最后一次轮次(倒序映射;不用 reverse,
-                // 否则 index 0 落在底部)。
-                shrinkWrap: true,
-                itemCount: rounds.length,
-                itemBuilder: (ctx, i) {
-                  final index = rounds.length - 1 - i;
-                  final r = rounds[index];
-                  final active = index == currentIndex;
-                  final text = r.text.isEmpty ? '（空消息）' : r.text;
-                  return ListTile(
-                    dense: true,
-                    title: Text(
-                      text,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 1.3,
-                        color: active ? c.accent : c.textSecondary,
+            if (rounds.isEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '压缩后还没有新的提问轮次',
+                    style: TextStyle(fontSize: 12.5, color: c.textTertiary),
+                  ),
+                ),
+              )
+            else
+              Flexible(
+                child: ListView.builder(
+                  // 聊天同向:最旧在上、最新在下。数据仍是 rounds 倒序映射
+                  // (index 0 = 最后一次轮次),reverse 从底部起排 → 视觉自上
+                  // 而下翻转为 旧→新;初始偏移 0 = 底部 = 打开即停在最新一轮
+                  // (与对话流「打开在最底、上滑看更早」一致)。
+                  reverse: true,
+                  shrinkWrap: true,
+                  itemCount: rounds.length,
+                  itemBuilder: (ctx, i) {
+                    final index = rounds.length - 1 - i;
+                    final r = rounds[index];
+                    final active = index == currentIndex;
+                    final text = r.text.isEmpty ? '（空消息）' : r.text;
+                    return ListTile(
+                      dense: true,
+                      title: Text(
+                        text,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.3,
+                          color: active ? c.accent : c.textSecondary,
+                        ),
                       ),
-                    ),
-                    trailing: active
-                        ? Icon(Icons.check, size: 16, color: c.accent)
-                        : null,
-                    onTap: () => Navigator.of(ctx).pop(r),
-                  );
-                },
+                      trailing: active
+                          ? Icon(Icons.check, size: 16, color: c.accent)
+                          : null,
+                      onTap: () => Navigator.of(ctx).pop(r),
+                    );
+                  },
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -7355,9 +8070,10 @@ const double kWorkInnerFollowRateGain = 0.35;
 const double kWorkInnerFollowMax = 220;
 
 /// 恢复阈值纯函数(便于单测):[growthRate] 单位 px/s。
-double workInnerFollowThreshold(double growthRate) => (kWorkInnerFollowBase +
-        kWorkInnerFollowRateGain * (growthRate.isFinite ? growthRate : 0))
-    .clamp(kWorkInnerFollowBase, kWorkInnerFollowMax);
+double workInnerFollowThreshold(double growthRate) =>
+    (kWorkInnerFollowBase +
+            kWorkInnerFollowRateGain * (growthRate.isFinite ? growthRate : 0))
+        .clamp(kWorkInnerFollowBase, kWorkInnerFollowMax);
 
 /// 需求4返修:过程预览框只渲染最近 [maxChars] 个字符的纯文本。过程输出每
 /// 50ms flush 一次,对全文做 markdown 排版代价太大;截尾后单屏两行足够看全
@@ -7404,12 +8120,15 @@ class _WorkBlockTile extends StatefulWidget {
     required this.block,
     required this.groupKey,
     required this.work,
+    required this.store,
     this.anchoredToggle,
   });
 
   final WorkSegment block;
   final String groupKey;
   final WorkStore work;
+  // 全局毛玻璃 D 批:块内工具行玻璃外观参数来源。
+  final LensStore store;
   final WorkAnchoredToggle? anchoredToggle;
 
   @override
@@ -7433,9 +8152,7 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
       final span = b.stepSpan;
       if (span == null) return '思考与工具';
       final (first, last) = span;
-      return first == last
-          ? '思考与工具 · 步骤 $first'
-          : '思考与工具 · 步骤 $first-$last';
+      return first == last ? '思考与工具 · 步骤 $first' : '思考与工具 · 步骤 $first-$last';
     }
     return b.step == null ? '次级输出' : '次级输出 · 步骤 ${b.step!}';
   }
@@ -7611,9 +8328,7 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
               child: Row(
                 children: [
                   Icon(
-                    block.process
-                        ? Icons.account_tree_outlined
-                        : Icons.notes,
+                    block.process ? Icons.account_tree_outlined : Icons.notes,
                     size: 14,
                     color: c.textTertiary,
                   ),
@@ -7730,7 +8445,13 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
         if (reasoning.isNotEmpty) out.add(_text(reasoning, c));
       }
       for (final t in part.rows.where((r) => r.kind != 'reasoning')) {
-        out.add(_ToolRow(item: t, anchoredToggle: anchoredToggle));
+        out.add(
+          _ToolRow(
+            item: t,
+            store: widget.store,
+            anchoredToggle: anchoredToggle,
+          ),
+        );
       }
     }
     return out;
@@ -7748,9 +8469,15 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
 /// 工具调用折叠行: 状态图标 + 可读名 + 参数摘要;点开看完整参数与结果。
 class _ToolRow extends StatefulWidget {
   final WorkItem item;
+  // 全局毛玻璃 D 批:工具行玻璃外观参数来源。
+  final LensStore store;
   // R4:锚定开关(C6 纳入对象;本地态展开)
   final WorkAnchoredToggle? anchoredToggle;
-  const _ToolRow({required this.item, this.anchoredToggle});
+  const _ToolRow({
+    required this.item,
+    required this.store,
+    this.anchoredToggle,
+  });
 
   @override
   State<_ToolRow> createState() => _ToolRowState();
@@ -7835,110 +8562,131 @@ class _ToolRowState extends State<_ToolRow> {
     final args = widget.item.argsText;
     final oneLine = _oneLineSummary;
     return Container(
-      margin: const EdgeInsets.symmetric(vertical: 1),
-      decoration: BoxDecoration(
-        color: c.toolCardBg,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: _toggleOpen,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Row(
-                children: [
-                  if (running)
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: c.textTertiary,
-                      ),
-                    )
-                  else
-                    Icon(
-                      ok ? Icons.check_circle : Icons.error_outline,
-                      size: 15,
-                      color: color,
+      // 2026-12-11 对齐修正:工具行与折叠卡/预览框统一 4dp 行间距(2+2)。
+      margin: const EdgeInsets.symmetric(vertical: 2),
+      // 全局毛玻璃 D 批:实色 toolCardBg 容器 → 玻璃 + 低 alpha tint。
+      child: KeyedSubtree(
+        key: const ValueKey('work-tool-glass'),
+        child: workGlassFlatSurface(
+          context: context,
+          store: widget.store,
+          radius: 10,
+          child: Container(
+            decoration: BoxDecoration(
+              color: c.toolCardBg.withValues(alpha: 0.42),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Column(
+              children: [
+                InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _toggleOpen,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
                     ),
-                  const SizedBox(width: 8),
-                  Icon(_icon, size: 14, color: c.textTertiary),
-                  const SizedBox(width: 6),
-                  Text(
-                    widget.item.toolName ?? '',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: color,
-                      fontFamily: 'monospace',
+                    child: Row(
+                      children: [
+                        if (running)
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: c.textTertiary,
+                            ),
+                          )
+                        else
+                          Icon(
+                            ok ? Icons.check_circle : Icons.error_outline,
+                            size: 15,
+                            color: color,
+                          ),
+                        const SizedBox(width: 8),
+                        Icon(_icon, size: 14, color: c.textTertiary),
+                        const SizedBox(width: 6),
+                        Text(
+                          widget.item.toolName ?? '',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: color,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            oneLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textTertiary,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        ),
+                        Text(
+                          _stateLabel,
+                          style: TextStyle(fontSize: 11, color: color),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      oneLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: c.textTertiary,
-                        fontFamily: 'monospace',
-                      ),
+                ),
+                if (_open)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (args != null && args.isNotEmpty) ...[
+                          Text(
+                            '参数',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          SelectableText(
+                            args,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textSecondary,
+                              fontFamily: 'monospace',
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                        if (widget.item.resultText != null &&
+                            widget.item.resultText!.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            '结果',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                          SelectableText(
+                            widget.item.resultText!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: ok ? c.textSecondary : c.danger,
+                              fontFamily: 'monospace',
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
-                  Text(
-                    _stateLabel,
-                    style: TextStyle(fontSize: 11, color: color),
-                  ),
-                ],
-              ),
+              ],
             ),
           ),
-          if (_open)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (args != null && args.isNotEmpty) ...[
-                    Text(
-                      '参数',
-                      style: TextStyle(fontSize: 11, color: c.textTertiary),
-                    ),
-                    SelectableText(
-                      args,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: c.textSecondary,
-                        fontFamily: 'monospace',
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                  if (widget.item.resultText != null &&
-                      widget.item.resultText!.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '结果',
-                      style: TextStyle(fontSize: 11, color: c.textTertiary),
-                    ),
-                    SelectableText(
-                      widget.item.resultText!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: ok ? c.textSecondary : c.danger,
-                        fontFamily: 'monospace',
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
@@ -7999,8 +8747,7 @@ class _SpinningIconState extends State<_SpinningIcon>
 
   void _applyAnimation() {
     final enabled =
-        widget.spinning &&
-        MediaQuery.maybeDisableAnimationsOf(context) != true;
+        widget.spinning && MediaQuery.maybeDisableAnimationsOf(context) != true;
     if (enabled) {
       if (!_c.isAnimating) _c.repeat();
     } else {
@@ -8034,11 +8781,14 @@ class _SpinningIconState extends State<_SpinningIcon>
 class _TurnGroupRow extends StatelessWidget {
   final WorkTurnGroup group;
   final WorkStore work;
+  // 全局毛玻璃 D 批:折叠栏玻璃外观参数来源。
+  final LensStore store;
   // R4:锚定开关(C6 主对象;store 态 setTurnExpanded 链路不动)
   final WorkAnchoredToggle? anchoredToggle;
   const _TurnGroupRow({
     required this.group,
     required this.work,
+    required this.store,
     this.anchoredToggle,
   });
 
@@ -8062,7 +8812,8 @@ class _TurnGroupRow extends StatelessWidget {
 
   /// A4:可展开 = 有分层块或已编辑文件卡。旧的 reasoning/notes/toolRows 三段
   /// 结构已被块取代(内容全在 blocks 里)。
-  bool get _hasDetails => group.segments.isNotEmpty || group.fileEdits.isNotEmpty;
+  bool get _hasDetails =>
+      group.segments.isNotEmpty || group.fileEdits.isNotEmpty;
 
   int get _elapsedMs {
     final s = group.startTime;
@@ -8123,138 +8874,151 @@ class _TurnGroupRow extends StatelessWidget {
         : Icons.check_circle;
     final expanded = _hasDetails && work.isGroupExpanded(group);
     final summary = _categorySummary;
-    final latest = work.latestClosedGroupKey() == group.key || group.open;
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 2),
-      decoration: BoxDecoration(
-        // A4:去掉旧的浅色底区分——组容器透明,只靠 divider 勾边;块之间同样
-        // 用 divider 分隔,文字统一 textSecondary。
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: latest ? c.divider : c.divider.withValues(alpha: 0.45),
-        ),
-      ),
-      child: Column(
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: _hasDetails
-                ? () {
-                    // R4:锚定展开/收起——测头部视觉 dy → 切换 → postFrame 三分支
-                    // 补偿(store 的 setTurnExpanded→_publishItems 链路零改动)。
-                    // A2:展开态从 store 现读,不信任本帧快照(流式期多次 rebuild
-                    // 时快照可能过期,方向反了就会越界上弹)。
-                    void toggle() => work.setTurnExpanded(
-                      group.key,
-                      !work.isGroupExpanded(group),
-                    );
-                    final anchor = anchoredToggle;
-                    if (anchor != null) {
-                      anchor(context, toggle);
-                    } else {
-                      toggle();
-                    }
-                  }
-                : null,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              child: Row(
-                children: [
-                  // 问题 8:running 态的循环图标必须转(_SpinningIcon 自带
-                  // AnimationController + RepaintBoundary);其余三态静止。
-                  _SpinningIcon(
-                    icon: stateIcon,
-                    size: 15,
-                    color: stateColor,
-                    spinning: running,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+      // 全局毛玻璃 D 批:原「透明底 + divider 勾边」容器换成玻璃外壳;
+      // 内层去掉 divider 描边,只留底色 + 圆角,与用户气泡同构(无白边)。
+      child: KeyedSubtree(
+        key: const ValueKey('work-group-glass'),
+        child: workGlassFlatSurface(
+          context: context,
+          store: store,
+          radius: 10,
+          child: Container(
+            decoration: BoxDecoration(
+              // 内衬与气泡同款：折叠卡没有自己的实色底，只靠 tint 时浅色
+              // 主题下壁纸的暗部会把文字吃掉。
+              color: c.bubbleBg.withValues(alpha: 0.45),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Column(
+              children: [
+                InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: _hasDetails
+                      ? () {
+                          // R4:锚定展开/收起——测头部视觉 dy → 切换 → postFrame 三分支
+                          // 补偿(store 的 setTurnExpanded→_publishItems 链路零改动)。
+                          // A2:展开态从 store 现读,不信任本帧快照(流式期多次 rebuild
+                          // 时快照可能过期,方向反了就会越界上弹)。
+                          void toggle() => work.setTurnExpanded(
+                            group.key,
+                            !work.isGroupExpanded(group),
+                          );
+                          final anchor = anchoredToggle;
+                          if (anchor != null) {
+                            anchor(context, toggle);
+                          } else {
+                            toggle();
+                          }
+                        }
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    child: Row(
                       children: [
-                        Text(
-                          _headline,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: c.textSecondary,
+                        // 问题 8:running 态的循环图标必须转(_SpinningIcon 自带
+                        // AnimationController + RepaintBoundary);其余三态静止。
+                        _SpinningIcon(
+                          icon: stateIcon,
+                          size: 15,
+                          color: stateColor,
+                          spinning: running,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _headline,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                              // 需求3:纯思考反馈(改动点 11)——open 组折叠头提示,
+                              // 纯思考阶段正文缺席时这里是唯一反馈位。A3:只订阅
+                              // streamingReasoning(值变化只重建这一行)。
+                              if (group.open && !group.placeholder)
+                                _ThinkingHint(work: work, group: group),
+                              if (summary != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: Text(
+                                    summary,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: c.textTertiary,
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
-                        // 需求3:纯思考反馈(改动点 11)——open 组折叠头提示,
-                        // 纯思考阶段正文缺席时这里是唯一反馈位。A3:只订阅
-                        // streamingReasoning(值变化只重建这一行)。
-                        if (group.open && !group.placeholder)
-                          _ThinkingHint(work: work, group: group),
-                        if (summary != null)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1),
+                        if (group.fileEdits.isNotEmpty)
+                          Container(
+                            margin: const EdgeInsets.only(left: 6),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.accent.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
                             child: Text(
-                              summary,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: c.textTertiary,
-                              ),
+                              '改 ${group.fileEdits.length} 文件',
+                              style: TextStyle(fontSize: 10, color: c.accent),
+                            ),
+                          ),
+                        const SizedBox(width: 4),
+                        if (_hasDetails)
+                          AnimatedRotation(
+                            turns: expanded ? 0.5 : 0,
+                            duration: const Duration(milliseconds: 150),
+                            child: Icon(
+                              Icons.keyboard_arrow_down,
+                              size: 18,
+                              color: c.textTertiary,
                             ),
                           ),
                       ],
                     ),
                   ),
+                ),
+                if (expanded) ...[
                   if (group.fileEdits.isNotEmpty)
-                    Container(
-                      margin: const EdgeInsets.only(left: 6),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: c.accent.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        '改 ${group.fileEdits.length} 文件',
-                        style: TextStyle(fontSize: 10, color: c.accent),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+                      child: _FileEditsCard(
+                        group: group,
+                        work: work,
+                        store: store,
+                        anchoredToggle: anchoredToggle,
                       ),
                     ),
-                  const SizedBox(width: 4),
-                  if (_hasDetails)
-                    AnimatedRotation(
-                      turns: expanded ? 0.5 : 0,
-                      duration: const Duration(milliseconds: 150),
-                      child: Icon(
-                        Icons.keyboard_arrow_down,
-                        size: 18,
-                        color: c.textTertiary,
-                      ),
+                  // A4/A5:按 step 交替的「思考与工具」/「次级输出」块,各自默认收起、
+                  // 展开后进入内嵌滚动窗口(高度封顶)。旧「思考 N 段/notes/工具调用」
+                  // 三段结构整体删除——内容全在块里。
+                  for (final b in group.segments)
+                    _WorkBlockTile(
+                      block: b,
+                      groupKey: group.key,
+                      work: work,
+                      store: store,
+                      anchoredToggle: anchoredToggle,
                     ),
                 ],
-              ),
+              ],
             ),
           ),
-          if (expanded) ...[
-            if (group.fileEdits.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
-                child: _FileEditsCard(
-                  group: group,
-                  work: work,
-                  anchoredToggle: anchoredToggle,
-                ),
-              ),
-            // A4/A5:按 step 交替的「思考与工具」/「次级输出」块,各自默认收起、
-            // 展开后进入内嵌滚动窗口(高度封顶)。旧「思考 N 段/notes/工具调用」
-            // 三段结构整体删除——内容全在块里。
-            for (final b in group.segments)
-              _WorkBlockTile(
-                block: b,
-                groupKey: group.key,
-                work: work,
-                anchoredToggle: anchoredToggle,
-              ),
-          ],
-        ],
+        ),
       ),
     );
   }
@@ -8266,12 +9030,15 @@ class _TurnGroupRow extends StatelessWidget {
 class _FileEditsCard extends StatefulWidget {
   final WorkTurnGroup group;
   final WorkStore work;
+  // 全局毛玻璃 D 批:文件卡玻璃外观参数来源。
+  final LensStore store;
   // R4:锚定开关(C6 纳入对象;本地态二级展开)。锚定对象是"全部 N 个文件"
   // 按钮自身(展开增高发生在按钮上方),用按钮级 Builder context 测量。
   final WorkAnchoredToggle? anchoredToggle;
   const _FileEditsCard({
     required this.group,
     required this.work,
+    required this.store,
     this.anchoredToggle,
   });
 
@@ -8337,109 +9104,119 @@ class _FileEditsCardState extends State<_FileEditsCard> {
     }
     final shown = _allOpen ? files : files.take(_collapsedRows);
     final c = PLColors.of(context);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: c.fileCardBg,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: c.divider.withValues(alpha: 0.45)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.edit_note, size: 14, color: c.accent),
-              const SizedBox(width: 6),
-              Text(
-                '已编辑 ${files.length} 个文件',
-                style: TextStyle(fontSize: 12, color: c.textSecondary),
-              ),
-              const SizedBox(width: 8),
-              if (totalAdded != null || totalDeleted != null) ...[
-                Text(
-                  '+${totalAdded ?? 0}',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: c.success,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  '-${totalDeleted ?? 0}',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: c.danger,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-              ],
-            ],
+    return KeyedSubtree(
+      key: const ValueKey('work-file-edits-glass'),
+      child: workGlassFlatSurface(
+        context: context,
+        store: widget.store,
+        radius: 10,
+        // 全局毛玻璃 D 批:实色 fileCardBg 容器 → 玻璃 + 低 alpha tint;
+        // 原 10/8 padding 与描边移进内层,total 尺寸不变。
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: c.fileCardBg.withValues(alpha: 0.42),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: c.divider.withValues(alpha: 0.45)),
           ),
-          const SizedBox(height: 4),
-          for (final f in shown)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 2),
-              child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
+                  Icon(Icons.edit_note, size: 14, color: c.accent),
                   const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      f.display,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                  Text(
+                    '已编辑 ${files.length} 个文件',
+                    style: TextStyle(fontSize: 12, color: c.textSecondary),
+                  ),
+                  const SizedBox(width: 8),
+                  if (totalAdded != null || totalDeleted != null) ...[
+                    Text(
+                      '+${totalAdded ?? 0}',
                       style: TextStyle(
-                        fontSize: 12,
-                        color: c.textSecondary,
+                        fontSize: 11,
+                        color: c.success,
                         fontFamily: 'monospace',
                       ),
                     ),
-                  ),
-                  _fileDelta(byPath[f.path]),
+                    const SizedBox(width: 6),
+                    Text(
+                      '-${totalDeleted ?? 0}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: c.danger,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ],
                 ],
               ),
-            ),
-          if (files.length > _collapsedRows)
-            Builder(
-              // 稳定 key:文件行 4↔6 变化时元素被移动而非重建,锚点 context 不失效
-              key: _toggleButtonKey,
-              builder: (btnCtx) => InkWell(
-                onTap: () {
-                  // R4:锚定按钮自身(展开行插在按钮上方,按钮会被下推)
-                  void toggle() => setState(() => _allOpen = !_allOpen);
-                  final anchor = widget.anchoredToggle;
-                  if (anchor != null) {
-                    anchor(btnCtx, toggle);
-                  } else {
-                    toggle();
-                  }
-                },
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 4),
+              const SizedBox(height: 4),
+              for (final f in shown)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Row(
-                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        _allOpen ? '收起' : '全部 ${files.length} 个文件',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: PLColors.of(btnCtx).accent,
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          f.display,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                            fontFamily: 'monospace',
+                          ),
                         ),
                       ),
-                      Icon(
-                        _allOpen
-                            ? Icons.keyboard_arrow_up
-                            : Icons.keyboard_arrow_down,
-                        size: 14,
-                        color: PLColors.of(btnCtx).accent,
-                      ),
+                      _fileDelta(byPath[f.path]),
                     ],
                   ),
                 ),
-              ),
-            ),
-        ],
+              if (files.length > _collapsedRows)
+                Builder(
+                  // 稳定 key:文件行 4↔6 变化时元素被移动而非重建,锚点 context 不失效
+                  key: _toggleButtonKey,
+                  builder: (btnCtx) => InkWell(
+                    onTap: () {
+                      // R4:锚定按钮自身(展开行插在按钮上方,按钮会被下推)
+                      void toggle() => setState(() => _allOpen = !_allOpen);
+                      final anchor = widget.anchoredToggle;
+                      if (anchor != null) {
+                        anchor(btnCtx, toggle);
+                      } else {
+                        toggle();
+                      }
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _allOpen ? '收起' : '全部 ${files.length} 个文件',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: PLColors.of(btnCtx).accent,
+                            ),
+                          ),
+                          Icon(
+                            _allOpen
+                                ? Icons.keyboard_arrow_up
+                                : Icons.keyboard_arrow_down,
+                            size: 14,
+                            color: PLColors.of(btnCtx).accent,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -8493,11 +9270,15 @@ class _StreamingRow extends StatelessWidget {
 
   /// stream:跟随开关(false = 冻结,只渲染快照)。
   final ValueListenable<bool> following;
+
+  /// 全局毛玻璃 D 批:流式正文玻璃外观参数来源。
+  final LensStore store;
   const _StreamingRow({
     super.key,
     required this.text,
     required this.frozenText,
     required this.following,
+    required this.store,
   });
 
   @override
@@ -8508,30 +9289,38 @@ class _StreamingRow extends StatelessWidget {
         alignment: Alignment.centerLeft,
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 3),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           constraints: BoxConstraints(
             maxWidth: MediaQuery.of(context).size.width * 0.90,
           ),
-          decoration: BoxDecoration(
-            color: PLColors.of(context).bubbleBg,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (follow)
-                _LiveStreamingBody(text: text)
-              else ...[
-                // 冻结分支:常量快照,结构/间距与跟随分支逐项对齐(高度不变)
-                if (frozenText.isNotEmpty) ...[
-                  SelectionArea(child: _workMarkdown(context, frozenText)),
-                  const SizedBox(height: 2),
+          // 2026-12-12:模型正文流式态同样去掉框——与完成态一致,避免
+          // 流式→完成时闪烁。只留 14/10 padding 维持行高测量尺寸。
+          child: KeyedSubtree(
+            key: const ValueKey('work-bubble-glass-streaming'),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 10,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (follow)
+                    _LiveStreamingBody(text: text)
+                  else ...[
+                    // 冻结分支:常量快照,结构/间距与跟随分支逐项对齐(高度不变)
+                    if (frozenText.isNotEmpty) ...[
+                      SelectionArea(
+                        child: _workMarkdown(context, frozenText),
+                      ),
+                      const SizedBox(height: 2),
+                    ],
+                    // 光标保留同高占位(静态半透明,不再闪) —— 移除会少 16px,
+                    // 冻结瞬间即整行高跳变。
+                    const _Cursor(frozen: true),
+                  ],
                 ],
-                // 光标保留同高占位(静态半透明,不再闪) —— 移除会少 16px,
-                // 冻结瞬间即整行高跳变。
-                const _Cursor(frozen: true),
-              ],
-            ],
+              ),
+            ),
           ),
         ),
       ),
@@ -8633,40 +9422,25 @@ class _CursorState extends State<_Cursor> with SingleTickerProviderStateMixin {
 }
 
 /// 需求4返修:过程输出常驻预览(两行小框)。承载思考 delta、工具调用摘要行、
-/// tool/call 之后的次级输出文本;固定在列表下方,不参与列表几何。正文开始
-/// 流式时 store 清空 processTail,框自动关闭;回合结束/正文开始前常驻。
+/// tool/call 之后的次级输出文本;挂在「执行中」回合折叠组正下方一栏(对话流
+/// 内容,随列表滚动,不再是屏幕底部浮层)。正文开始流式时 store 清空
+/// processTail,框自动关闭;回合定稿后组行本身不再渲染它。
 /// 顺序追加的内容放在 `reverse: true` 的滚动区里,天然锚定最新内容;固定
-/// 两行高度,因此过程增量不会引起任何布局/视口变化。
+/// 两行高度,因此过程增量只影响本行高度,不会让框自身无限增长。
 class _WorkTailMarquee extends StatelessWidget {
-  /// 跟随态订阅的 live 过程尾部。
+  /// 实时过程尾部:永远订阅 live(浏览态冻结只作用于列表内流式行)。
   final ValueListenable<String> tail;
 
-  /// 冻结态(用户翻看历史时)只渲染的常量快照。
-  final String frozenText;
+  /// 全局毛玻璃 D 批:过程框玻璃外观参数来源。
+  final LensStore store;
 
-  /// 跟随开关:false 时显示 [frozenText] 且不订阅 live。
-  final ValueListenable<bool> following;
-
-  const _WorkTailMarquee({
-    required this.tail,
-    required this.frozenText,
-    required this.following,
-  });
+  const _WorkTailMarquee({required this.tail, required this.store});
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<bool>(
-      valueListenable: following,
-      builder: (context, follow, _) {
-        if (!follow) {
-          // 冻结:只显示快照,不订阅 live(与旧流式行冻结语义一致)。
-          return _box(context, frozenText);
-        }
-        return ValueListenableBuilder<String>(
-          valueListenable: tail,
-          builder: (context, live, _) => _box(context, live),
-        );
-      },
+    return ValueListenableBuilder<String>(
+      valueListenable: tail,
+      builder: (context, live, _) => _box(context, live),
     );
   }
 
@@ -8678,57 +9452,75 @@ class _WorkTailMarquee extends StatelessWidget {
     final boxH = lineH * 2 + 12;
     return Padding(
       key: const ValueKey('work-tail-marquee'),
-      padding: const EdgeInsets.fromLTRB(10, 4, 10, 0),
-      child: Container(
+      // 2026-12-11 对齐修正:列表自身已有左右 10 的边距,预览框不再额外
+      // 水平内缩——它必须和正上方「执行中」折叠卡同宽同左缘,否则会窄
+      // 一圈、右端还容易撞上定位条。垂直 2+2 也与折叠/工具/气泡行的
+      // 4dp 行间距对齐(此前后上 4 后下 0,和相邻块忽远忽近)。
+      padding: const EdgeInsets.fromLTRB(0, 2, 0, 2),
+      // 全局毛玻璃 D 批:固定两行高度不变(SizedBox 承接原 Container 的
+      // height),装饰容器换玻璃 + bubbleBg 低 alpha tint。
+      child: SizedBox(
         height: boxH,
-        decoration: BoxDecoration(
-          color: c.bubbleBg,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: c.divider.withValues(alpha: 0.5)),
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(10),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: SingleChildScrollView(
-                  reverse: true,
-                  primary: false,
-                  physics: const ClampingScrollPhysics(),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  child: Text(
-                    preview,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.4,
-                      color: c.textSecondary,
-                    ),
-                  ),
-                ),
+        child: KeyedSubtree(
+          key: const ValueKey('work-tail-glass'),
+          child: workGlassFlatSurface(
+            context: context,
+            store: store,
+            radius: 10,
+            child: Container(
+              decoration: BoxDecoration(
+                color: c.bubbleBg.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: c.divider.withValues(alpha: 0.5)),
               ),
-              // 顶部渐隐:滚动内容向上淡出,提示还有更早的行。
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: 12,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          c.bubbleBg,
-                          c.bubbleBg.withValues(alpha: 0),
-                        ],
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: SingleChildScrollView(
+                        reverse: true,
+                        primary: false,
+                        physics: const ClampingScrollPhysics(),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        child: Text(
+                          preview,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: c.textSecondary,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    // 顶部渐隐:滚动内容向上淡出,提示还有更早的行。
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      height: 12,
+                      child: IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                c.bubbleBg.withValues(alpha: 0.45),
+                                c.bubbleBg.withValues(alpha: 0),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -8740,7 +9532,9 @@ class _WorkTailMarquee extends StatelessWidget {
 
 class _ApprovalBar extends StatelessWidget {
   final WorkStore work;
-  const _ApprovalBar({required this.work});
+  // 全局毛玻璃 D 批:审批/提问卡玻璃外观参数来源。
+  final LensStore store;
+  const _ApprovalBar({required this.work, required this.store});
 
   @override
   Widget build(BuildContext context) {
@@ -8759,7 +9553,7 @@ class _ApprovalBar extends StatelessWidget {
             child: Column(
               children: [
                 for (final card in cards)
-                  _InteractionCard(card: card, work: work),
+                  _InteractionCard(card: card, work: work, store: store),
               ],
             ),
           );
@@ -8772,7 +9566,7 @@ class _ApprovalBar extends StatelessWidget {
               child: Column(
                 children: [
                   for (final a in readonly)
-                    _ReadonlyInteractionCard(card: a, work: work),
+                    _ReadonlyInteractionCard(card: a, work: work, store: store),
                 ],
               ),
             );
@@ -8790,7 +9584,13 @@ class _ApprovalBar extends StatelessWidget {
 class _ReadonlyInteractionCard extends StatefulWidget {
   final WorkApproval card;
   final WorkStore work;
-  const _ReadonlyInteractionCard({required this.card, required this.work});
+  // 全局毛玻璃 D 批:只读警示卡玻璃外观参数来源。
+  final LensStore store;
+  const _ReadonlyInteractionCard({
+    required this.card,
+    required this.work,
+    required this.store,
+  });
 
   @override
   State<_ReadonlyInteractionCard> createState() =>
@@ -8837,124 +9637,143 @@ class _ReadonlyInteractionCardState extends State<_ReadonlyInteractionCard> {
     final title = c.displayReason ?? c.reason ?? fallbackTitle;
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
-      decoration: BoxDecoration(
-        color: const Color(0xFF332B18),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF8A6D3B)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 状态条:kind 徽标 + toolName chip + 刷新
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
-            child: Row(
+      // 2026-12-11 对齐修正:审批卡与输入卡外框同一条 6dp 边线。
+      margin: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+      // 全局毛玻璃 D 批:琥珀色实底 → 玻璃 + 低 alpha 警示 tint + 原琥珀
+      // 描边(警示语义保留)。
+      child: KeyedSubtree(
+        key: const ValueKey('work-interaction-glass-readonly'),
+        child: workGlassFlatSurface(
+          context: context,
+          store: widget.store,
+          radius: 10,
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF332B18).withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF8A6D3B)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Icon(
-                  Icons.shield_outlined,
-                  size: 15,
-                  color: Color(0xFFFFD54F),
-                ),
-                const SizedBox(width: 7),
-                Text(
-                  isQuestion
-                      ? '模型提问'
-                      : kind == null
-                      ? '待办'
-                      : '等待审批',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFFFFD54F),
+                // 状态条:kind 徽标 + toolName chip + 刷新
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.shield_outlined,
+                        size: 15,
+                        color: Color(0xFFFFD54F),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        isQuestion
+                            ? '模型提问'
+                            : kind == null
+                            ? '待办'
+                            : '等待审批',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFFFD54F),
+                        ),
+                      ),
+                      const Spacer(),
+                      if (c.toolName != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0x29FFD54F),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            c.toolName!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFFFD54F),
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        ),
+                      SizedBox(
+                        width: 30,
+                        height: 30,
+                        child: IconButton(
+                          padding: EdgeInsets.zero,
+                          iconSize: 16,
+                          tooltip: '刷新待办',
+                          onPressed: _refreshing ? null : _refresh,
+                          icon: _refreshing
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Color(0xFFFFD54F),
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.refresh,
+                                  color: Color(0xFFFFD54F),
+                                ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const Spacer(),
-                if (c.toolName != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0x29FFD54F),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
+                  child: Text(
+                    title,
+                    style: const TextStyle(fontSize: 13, color: Colors.white70),
+                  ),
+                ),
+                // 需求4改动4三分文案:answerable==false → 终态;未知 → 同步中,
+                // pending_interactions_req 超时后切「插件可能版本过旧」
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          timedOut
+                              ? '电脑端正在等待你处理这条提问/审批（手机端已超过可接管时限）'
+                              : _fetchTimedOut
+                              ? '未能获取待办内容，电脑端插件可能版本过旧——可到电脑端处理或更新插件'
+                              : '正在同步待办详情…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: timedOut
+                                ? const Color(0xFFFFD54F)
+                                : Colors.white38,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // questionCount 需求4改动4:只读镜像标注问题数(host 富化字段)
+                if (isQuestion && (c.questionCount ?? 0) > 0)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
                     child: Text(
-                      c.toolName!,
+                      '共 ${c.questionCount} 个问题',
                       style: const TextStyle(
-                        fontSize: 11,
-                        color: Color(0xFFFFD54F),
-                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: Colors.white38,
                       ),
                     ),
                   ),
-                SizedBox(
-                  width: 30,
-                  height: 30,
-                  child: IconButton(
-                    padding: EdgeInsets.zero,
-                    iconSize: 16,
-                    tooltip: '刷新待办',
-                    onPressed: _refreshing ? null : _refresh,
-                    icon: _refreshing
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Color(0xFFFFD54F),
-                            ),
-                          )
-                        : const Icon(Icons.refresh, color: Color(0xFFFFD54F)),
-                  ),
-                ),
+                const SizedBox(height: 12),
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
-            child: Text(
-              title,
-              style: const TextStyle(fontSize: 13, color: Colors.white70),
-            ),
-          ),
-          // 需求4改动4三分文案:answerable==false → 终态;未知 → 同步中,
-          // pending_interactions_req 超时后切「插件可能版本过旧」
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Text(
-                    timedOut
-                        ? '电脑端正在等待你处理这条提问/审批（手机端已超过可接管时限）'
-                        : _fetchTimedOut
-                        ? '未能获取待办内容，电脑端插件可能版本过旧——可到电脑端处理或更新插件'
-                        : '正在同步待办详情…',
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: timedOut
-                          ? const Color(0xFFFFD54F)
-                          : Colors.white38,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          // questionCount 需求4改动4:只读镜像标注问题数(host 富化字段)
-          if (isQuestion && (c.questionCount ?? 0) > 0)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-              child: Text(
-                '共 ${c.questionCount} 个问题',
-                style: const TextStyle(fontSize: 11.5, color: Colors.white38),
-              ),
-            ),
-          const SizedBox(height: 12),
-        ],
+        ),
       ),
     );
   }
@@ -8969,7 +9788,13 @@ class _ReadonlyInteractionCardState extends State<_ReadonlyInteractionCard> {
 class _InteractionCard extends StatefulWidget {
   final WorkInteraction card;
   final WorkStore work;
-  const _InteractionCard({required this.card, required this.work});
+  // 全局毛玻璃 D 批:可操作警示卡玻璃外观参数来源。
+  final LensStore store;
+  const _InteractionCard({
+    required this.card,
+    required this.work,
+    required this.store,
+  });
 
   @override
   State<_InteractionCard> createState() => _InteractionCardState();
@@ -9073,198 +9898,221 @@ class _InteractionCardState extends State<_InteractionCard> {
     final readonly = c.answerable == false;
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(10, 6, 10, 0),
-      decoration: BoxDecoration(
-        color: const Color(0xFF332B18),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: answered ? const Color(0xFF5A5140) : const Color(0xFF8A6D3B),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 警示 strip（桌面 pendingInteraction 卡同款）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
-            child: Row(
+      // 2026-12-11 对齐修正:审批卡与输入卡外框同一条 6dp 边线。
+      margin: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+      // 全局毛玻璃 D 批:琥珀色实底 → 玻璃 + 低 alpha 警示 tint + 原琥珀
+      // 描边(answered 时描边转灰)。
+      child: KeyedSubtree(
+        key: const ValueKey('work-interaction-glass'),
+        child: workGlassFlatSurface(
+          context: context,
+          store: widget.store,
+          radius: 10,
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF332B18).withValues(alpha: 0.5),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: answered
+                    ? const Color(0xFF5A5140)
+                    : const Color(0xFF8A6D3B),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(
-                  readonly || answered
-                      ? Icons.hourglass_bottom
-                      : Icons.shield_outlined,
-                  size: 15,
-                  color: const Color(0xFFFFD54F),
-                ),
-                const SizedBox(width: 7),
-                Text(
-                  readonly
-                      ? '等待电脑端处理，本机不可代答'
-                      : answered
-                      ? '已在本机处理，等待电脑确认…'
-                      : (c.kind == 'question' ? '模型提问' : '等待审批'),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFFFFD54F),
+                // 警示 strip（桌面 pendingInteraction 卡同款）
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 9, 12, 0),
+                  child: Row(
+                    children: [
+                      Icon(
+                        readonly || answered
+                            ? Icons.hourglass_bottom
+                            : Icons.shield_outlined,
+                        size: 15,
+                        color: const Color(0xFFFFD54F),
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        readonly
+                            ? '等待电脑端处理，本机不可代答'
+                            : answered
+                            ? '已在本机处理，等待电脑确认…'
+                            : (c.kind == 'question' ? '模型提问' : '等待审批'),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFFFD54F),
+                        ),
+                      ),
+                      const Spacer(),
+                      if (c.toolName != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0x29FFD54F),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            c.toolName!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFFFD54F),
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        ),
+                      // 只读态刷新:拉一次最新待办状态(host settle 后 approval_state
+                      // 的 interactionIds 对账会把本卡撤掉)
+                      if (readonly)
+                        SizedBox(
+                          width: 30,
+                          height: 30,
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            iconSize: 16,
+                            tooltip: '刷新待办',
+                            onPressed: _refreshing ? null : _refresh,
+                            icon: _refreshing
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Color(0xFFFFD54F),
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.refresh,
+                                    color: Color(0xFFFFD54F),
+                                  ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                const Spacer(),
-                if (c.toolName != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0x29FFD54F),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      c.toolName!,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: Color(0xFFFFD54F),
-                        fontFamily: 'monospace',
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
+                  child: Text(
+                    _title,
+                    style: const TextStyle(fontSize: 13, color: Colors.white70),
+                  ),
+                ),
+                if (c.kind == 'approval') ...[
+                  // 只读态:隐藏「拒绝/允许一次」(需求4改动5)
+                  if (!readonly)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: answered || _sending
+                                  ? null
+                                  : () => _sendApproval(false),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: const Color(0xFFE57373),
+                                side: const BorderSide(
+                                  color: Color(0xFF8A5A5A),
+                                ),
+                                minimumSize: const Size(0, 38),
+                              ),
+                              child: Text(
+                                answered ? '已发送' : '拒绝',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: FilledButton(
+                              onPressed: answered || _sending
+                                  ? null
+                                  : () => _sendApproval(true),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF4E7FA8),
+                                minimumSize: const Size(0, 38),
+                              ),
+                              child: _sending
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white70,
+                                      ),
+                                    )
+                                  : const Text(
+                                      '允许一次',
+                                      style: TextStyle(fontSize: 13),
+                                    ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
+                ] else ...[
+                  // 高度兜底在 _ApprovalBar 外层(Flexible+滚动):这里不再自行设限
+                  // ——按屏高/viewInsets 算约束在 Scaffold body 内都拿不到真值。
+                  // 只读态问题列表保留展示详情,但选项禁点(answered || readonly)。
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final q in c.questions)
+                          _questionBlock(q, answered || readonly),
+                      ],
+                    ),
                   ),
-                // 只读态刷新:拉一次最新待办状态(host settle 后 approval_state
-                // 的 interactionIds 对账会把本卡撤掉)
-                if (readonly)
-                  SizedBox(
-                    width: 30,
-                    height: 30,
-                    child: IconButton(
-                      padding: EdgeInsets.zero,
-                      iconSize: 16,
-                      tooltip: '刷新待办',
-                      onPressed: _refreshing ? null : _refresh,
-                      icon: _refreshing
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Color(0xFFFFD54F),
-                              ),
-                            )
-                          : const Icon(Icons.refresh, color: Color(0xFFFFD54F)),
+                  // 只读态:隐藏「提交回答」(需求4改动5)
+                  if (!readonly)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: answered || _sending ? null : _sendAnswers,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFF4E7FA8),
+                            minimumSize: const Size(0, 38),
+                          ),
+                          child: _sending
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white70,
+                                  ),
+                                )
+                              : Text(
+                                  answered ? '已提交' : '提交回答',
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                        ),
+                      ),
+                    ),
+                ],
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                    child: Text(
+                      _error!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFFE57373),
+                      ),
                     ),
                   ),
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
-            child: Text(
-              _title,
-              style: const TextStyle(fontSize: 13, color: Colors.white70),
-            ),
-          ),
-          if (c.kind == 'approval') ...[
-            // 只读态:隐藏「拒绝/允许一次」(需求4改动5)
-            if (!readonly)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: answered || _sending
-                            ? null
-                            : () => _sendApproval(false),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFFE57373),
-                          side: const BorderSide(color: Color(0xFF8A5A5A)),
-                          minimumSize: const Size(0, 38),
-                        ),
-                        child: Text(
-                          answered ? '已发送' : '拒绝',
-                          style: const TextStyle(fontSize: 13),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed: answered || _sending
-                            ? null
-                            : () => _sendApproval(true),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF4E7FA8),
-                          minimumSize: const Size(0, 38),
-                        ),
-                        child: _sending
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white70,
-                                ),
-                              )
-                            : const Text(
-                                '允许一次',
-                                style: TextStyle(fontSize: 13),
-                              ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-          ] else ...[
-            // 高度兜底在 _ApprovalBar 外层(Flexible+滚动):这里不再自行设限
-            // ——按屏高/viewInsets 算约束在 Scaffold body 内都拿不到真值。
-            // 只读态问题列表保留展示详情,但选项禁点(answered || readonly)。
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final q in c.questions)
-                    _questionBlock(q, answered || readonly),
-                ],
-              ),
-            ),
-            // 只读态:隐藏「提交回答」(需求4改动5)
-            if (!readonly)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: answered || _sending ? null : _sendAnswers,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF4E7FA8),
-                      minimumSize: const Size(0, 38),
-                    ),
-                    child: _sending
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white70,
-                            ),
-                          )
-                        : Text(
-                            answered ? '已提交' : '提交回答',
-                            style: const TextStyle(fontSize: 13),
-                          ),
-                  ),
-                ),
-              ),
-          ],
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-              child: Text(
-                _error!,
-                style: const TextStyle(fontSize: 12, color: Color(0xFFE57373)),
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
@@ -9431,95 +10279,104 @@ class _InlineStatusStrip extends StatelessWidget {
             builder: (context, archived, _) => ValueListenableBuilder<String?>(
               valueListenable: work.lastTurnEnd,
               builder: (context, reason, _) {
-            final c = PLColors.of(context);
-            final rows = <Widget>[];
-            if (down) {
-              rows.add(
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 5,
-                    horizontal: 14,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.wifi_off, size: 13, color: c.danger),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '与电脑的连接已断开，正在等待恢复…',
-                          style: TextStyle(fontSize: 11, color: c.danger),
-                        ),
+                final c = PLColors.of(context);
+                final rows = <Widget>[];
+                if (down) {
+                  rows.add(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 5,
+                        horizontal: 14,
                       ),
-                    ],
-                  ),
-                ),
-              );
-            }
-            if (archived != null) {
-              rows.add(
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 5,
-                    horizontal: 14,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.archive_outlined, size: 13, color: c.warning),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          archived,
-                          style: TextStyle(fontSize: 11, color: c.warning),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: work.leaveSession,
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(0, 26),
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                        ),
-                        child: Text(
-                          '返回列表',
-                          style: TextStyle(fontSize: 11, color: c.textTertiary),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            }
-              const badReasons = {
-                'error',
-                'max-tokens',
-                'interrupted',
-                'aborted',
-              };
-              if (reason != null &&
-                  badReasons.contains(reason) &&
-                  !queueCoversInterrupt) {
-                rows.add(
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 5,
-                      horizontal: 14,
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.info_outline, size: 13, color: c.warning),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            _turnEndLabel(reason),
-                            style: TextStyle(fontSize: 11, color: c.warning),
+                      child: Row(
+                        children: [
+                          Icon(Icons.wifi_off, size: 13, color: c.danger),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '与电脑的连接已断开，正在等待恢复…',
+                              style: TextStyle(fontSize: 11, color: c.danger),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                );
-              }
-              if (rows.isEmpty) return const SizedBox.shrink();
-              return Column(mainAxisSize: MainAxisSize.min, children: rows);
+                  );
+                }
+                if (archived != null) {
+                  rows.add(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 5,
+                        horizontal: 14,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.archive_outlined,
+                            size: 13,
+                            color: c.warning,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              archived,
+                              style: TextStyle(fontSize: 11, color: c.warning),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: work.leaveSession,
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(0, 26),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                            ),
+                            child: Text(
+                              '返回列表',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                const badReasons = {
+                  'error',
+                  'max-tokens',
+                  'interrupted',
+                  'aborted',
+                };
+                if (reason != null &&
+                    badReasons.contains(reason) &&
+                    !queueCoversInterrupt) {
+                  rows.add(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 5,
+                        horizontal: 14,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.info_outline, size: 13, color: c.warning),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              _turnEndLabel(reason),
+                              style: TextStyle(fontSize: 11, color: c.warning),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                if (rows.isEmpty) return const SizedBox.shrink();
+                return Column(mainAxisSize: MainAxisSize.min, children: rows);
               },
             ),
           ),
@@ -9552,14 +10409,22 @@ String _turnEndLabel(String reason) {
 ///
 /// 非暂停 = 单行 40dp（图标 + 「N 条待发送 · 首条摘要」+ 展开箭头），点击打开
 /// 队列弹卡；暂停 = 两行：warning 淡底提示 + 「继续」按钮，下面是同一行摘要
-/// （点击仍打开弹卡）。`/`、`@` 建议面板打开时整体隐藏；归档会话不显示。
+/// （点击仍打开弹卡）。建议面板是浮层、会盖住本卡，因此开面板时不再隐藏本卡
+/// （避免开合面板引起布局跳动）；归档会话不显示。
 class _QueueDock extends StatelessWidget {
   final WorkStore work;
+
+  /// 毛玻璃开关 / 外观参数的来源，只给 [showQueueSheet] 的卡体用。
+  final LensStore store;
 
   /// true = / 或 @ 建议面板正打开（让位，不与面板抢空间）。
   final bool hidden;
 
-  const _QueueDock({required this.work, this.hidden = false});
+  const _QueueDock({
+    required this.work,
+    required this.store,
+    this.hidden = false,
+  });
 
   Future<void> _resume(BuildContext context) async {
     final err = await work.queueResume();
@@ -9581,11 +10446,12 @@ class _QueueDock extends StatelessWidget {
     final c = PLColors.of(context);
     final first = q.items.firstWhere((i) => i.isQueued);
     return Material(
-      color: c.containerBg,
-      borderRadius: BorderRadius.circular(12),
+      // 玻璃卡内层:不透明底会挡住宿主玻璃,降到 0.35 只做阅读底。
+      color: c.containerBg.withValues(alpha: 0.35),
+      borderRadius: BorderRadius.circular(10),
       child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () => showQueueSheet(context, work),
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => showQueueSheet(context, work, store),
         child: SizedBox(
           height: height,
           child: Padding(
@@ -9624,19 +10490,19 @@ class _QueueDock extends StatelessWidget {
           final c = PLColors.of(context);
           if (!q.paused) {
             return Padding(
-              padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+              padding: const EdgeInsets.fromLTRB(4, 3, 4, 3),
               child: _summaryRow(context, q, 40, queued),
             );
           }
           return Padding(
-            padding: const EdgeInsets.fromLTRB(10, 2, 10, 4),
+            padding: const EdgeInsets.fromLTRB(4, 3, 4, 3),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
                   decoration: BoxDecoration(
                     color: c.warning.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(10),
                   ),
                   padding: const EdgeInsets.fromLTRB(10, 2, 4, 2),
                   child: Row(
@@ -9676,13 +10542,80 @@ class _QueueDock extends StatelessWidget {
   }
 }
 
+/// 会话页底部弹出卡的统一入口（2026-12-12，用户最终决定：全部磨砂）。
+///
+/// 当天曾因「掉帧有点严重」把右上角三张卡（在线设备 / 会话设置及其子卡 /
+/// 文件）回退过一次实色，随后用户要求恢复全磨砂、改用真机帧率实测来
+/// 判断磨砂的真实代价——要回退请拿数据说话，别凭体感。
+///
+/// 毛玻璃开启：sheet 自身透明，卡体是 [workGlassSurface]——与输入栏/顶栏
+/// 同一份外观参数（同一个总开关、同一条透明度滑条、同样的背景模糊），
+/// 只圆顶部两角。Flutter 给 sheet 的 Material 仍然在（ListTile / InkWell
+/// 的水波纹画在它上面）。两个配套改动：
+/// - scrim 从默认 54% 减到 20%。不改的话会话页被压成一片黑，玻璃背后
+///   没有内容可磨砂，看起来就是一块实色板；
+/// - 卡体包一层调用处（会话页）的主题。sheet 挂在 Navigator 的 Overlay
+///   上，拿不到会话页内部的主题——壁纸态会话页被强制成深色主题，不包
+///   的话卡里是深色字、卡底却是深色玻璃。
+///
+/// 毛玻璃关闭：走 Flutter 默认的实色 sheet，观感与改造前一致。
+///
+/// 只给「工作会话页内」的卡用。会话列表 / 设置页没有玻璃输入栏，那里
+/// 的卡（如新建会话的模式选择）保持实色。
+Future<T?> showWorkGlassSheet<T>({
+  required BuildContext context,
+  required LensStore store,
+  required WidgetBuilder builder,
+  double topRadius = 28,
+  Color? solidColor,
+  bool isScrollControlled = true,
+}) {
+  if (!store.workGlassDock) {
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: isScrollControlled,
+      backgroundColor: solidColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(topRadius)),
+      ),
+      builder: builder,
+    );
+  }
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: isScrollControlled,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    barrierColor: Colors.black.withValues(alpha: 0.20),
+    shape: const RoundedRectangleBorder(),
+    clipBehavior: Clip.antiAlias,
+    // 2026-12-12 晚：所有底部弹出卡改「假透明」——不透明实色卡，零
+    // BackdropFilter、零 alpha 混合。真实磨砂只保留顶栏/输入卡/三钮/回底。
+    // 主题跟随调用处（system/light/dark），不再强制深色。
+    builder: (ctx) => Theme(
+      data: Theme.of(context),
+      child: workGlassOpaqueSurface(
+        context: ctx,
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(topRadius),
+        ),
+        child: Builder(builder: builder),
+      ),
+    ),
+  );
+}
+
 /// 弹出卡：队列列表 + 编辑/删除/立即发送。多设备/其他端操作经 queue_state
 /// 实时刷新（ValueListenableBuilder 直接读 store notifier）。
-Future<void> showQueueSheet(BuildContext context, WorkStore work) async {
+Future<void> showQueueSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
-  await showModalBottomSheet(
+  await showWorkGlassSheet(
     context: context,
-    isScrollControlled: true,
+    store: store,
     builder: (sheetContext) => _QueueSheet(work: work),
   );
 }
@@ -9697,7 +10630,10 @@ class _QueueSheet extends StatelessWidget {
       valueListenable: work.workQueue,
       builder: (context, q, _) {
         final c = PLColors.of(context);
-        final items = [for (final i in q.items) if (i.isQueued) i];
+        final items = [
+          for (final i in q.items)
+            if (i.isQueued) i,
+        ];
         final steering = q.steeringCount;
         return SafeArea(
           child: Container(
@@ -9790,10 +10726,7 @@ class _QueueSheet extends StatelessWidget {
                     child: Center(
                       child: Text(
                         '队列已清空',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: c.textTertiary,
-                        ),
+                        style: TextStyle(fontSize: 13, color: c.textTertiary),
                       ),
                     ),
                   )
@@ -9858,7 +10791,8 @@ class _QueueSheetRow extends StatelessWidget {
   bool get _attachmentsBlocked =>
       _hasAttachments && !work.hostSupportsQueueEditAttachments;
 
-  bool get _canEdit => !item.localPending && item.editable && !_attachmentsBlocked;
+  bool get _canEdit =>
+      !item.localPending && item.editable && !_attachmentsBlocked;
 
   bool get _canMutate => !item.localPending;
 
@@ -10311,6 +11245,109 @@ class _QueueEditDialogState extends State<_QueueEditDialog> {
   }
 }
 
+/// 「+」按钮：1s 长按直达取景页。长按期间在图标外画一圈进度，
+/// 到点震动并触发回调；松手/漂移取消则归零。进度只表达等待时间，
+/// 不改变实际阈值（1000ms）。
+class _AttachPlusButton extends StatefulWidget {
+  final bool hasAttachments;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  const _AttachPlusButton({
+    required this.hasAttachments,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  @override
+  State<_AttachPlusButton> createState() => _AttachPlusButtonState();
+}
+
+class _AttachPlusButtonState extends State<_AttachPlusButton>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _hold = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1000),
+  );
+
+  @override
+  void dispose() {
+    _hold.dispose();
+    super.dispose();
+  }
+
+  void _fire() {
+    if (!mounted) return;
+    HapticFeedback.mediumImpact();
+    widget.onLongPress();
+  }
+
+  void _cancel() {
+    if (!mounted) return;
+    _hold.animateBack(0, duration: const Duration(milliseconds: 120));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    return SizedBox(
+      width: 44,
+      height: 44,
+      child: RawGestureDetector(
+        gestures: <Type, GestureRecognizerFactory>{
+          LongPressGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                () => LongPressGestureRecognizer(
+                  duration: const Duration(milliseconds: 1000),
+                ),
+                (r) {
+                  r.onLongPress = _fire;
+                  r.onLongPressDown = (_) => _hold.forward(from: 0);
+                  r.onLongPressCancel = _cancel;
+                  r.onLongPressUp = _cancel;
+                },
+              ),
+        },
+        // IconButton 自带的 tooltip 默认长按触发,会注册自己的
+        // 500ms LongPressGestureRecognizer 抢手势;这里强制 manual,
+        // 长按语义完全交给上面的 1s 识别器。
+        child: TooltipTheme(
+          data: const TooltipThemeData(triggerMode: TooltipTriggerMode.manual),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              AnimatedBuilder(
+                animation: _hold,
+                builder: (context, _) {
+                  if (_hold.value <= 0) return const SizedBox.shrink();
+                  return SizedBox(
+                    width: 38,
+                    height: 38,
+                    child: CircularProgressIndicator(
+                      value: _hold.value,
+                      strokeWidth: 2,
+                      color: c.warning,
+                      backgroundColor: c.warning.withValues(alpha: 0.15),
+                    ),
+                  );
+                },
+              ),
+              IconButton(
+                icon: Icon(
+                  Icons.add_circle_outline,
+                  size: 24,
+                  color: widget.hasAttachments ? c.warning : c.textTertiary,
+                ),
+                tooltip: '添加附件',
+                onPressed: widget.onTap,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _Composer extends StatelessWidget {
   final WorkStore work;
   final TextEditingController controller;
@@ -10329,8 +11366,12 @@ class _Composer extends StatelessWidget {
   final VoidCallback onQueue;
   final VoidCallback onAttach;
 
-  /// 需求1:长按「+」1.5 秒直接进入取景页拍照(绕过附件弹层)。
+  /// 需求1:长按「+」1 秒直接进入取景页拍照(绕过附件弹层)。
   final VoidCallback onAttachLongPress;
+
+  /// 输入框可见行数上限。键盘弹起且可视高度很矮时由父级降到 3——5 行正文
+  /// + 附件条 + 暂停队列卡在 360×640 / inset 300 下会顶破 body Column。
+  final int maxInputLines;
 
   const _Composer({
     required this.work,
@@ -10342,6 +11383,7 @@ class _Composer extends StatelessWidget {
     required this.onQueue,
     required this.onAttach,
     required this.onAttachLongPress,
+    this.maxInputLines = 5,
   });
 
   @override
@@ -10359,148 +11401,145 @@ class _Composer extends StatelessWidget {
       builder: (context, _) {
         final busy = work.modelBusy;
         final cancelling = work.cancelPending.value;
+        // 工作页把整个会话页的 textScaler 设成「工作页文字大小」档位(见
+        // WorkScreen.build),输入框的行高会跟着等比缩放。按档位反向补偿
+        // strut / hint 的字号与行高乘数,缩放后的行高恒为 22——四个档位
+        // (0.85 / 1.0 / 1.15 / 1.3)下输入框单行都是 44,与两侧按钮等高。
+        final fontScale = MediaQuery.textScalerOf(context).scale(15) / 15;
         return Container(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                // 1.2.0:「+」入口 = 添加文件 / 添加图片(图片再分相册/取景)。
-                // 图标常驻 + 号:草稿态由下方缩略图条表达,入口本身不承担状态。
-                // 固定 44×44 盒(与发送按钮同规格):IconButton 在手机端默认撑到
-                // 48×48 触控盒,贴底对齐时会比 44.5 高的输入框高出 1.75dp,再加
-                // 原先的 bottom:4 内边距,圆心整体比输入框中线高 5.75dp。
-                SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: RawGestureDetector(
-                    gestures: <Type, GestureRecognizerFactory>{
-                      LongPressGestureRecognizer:
-                          GestureRecognizerFactoryWithHandlers<
-                              LongPressGestureRecognizer>(
-                        () => LongPressGestureRecognizer(
-                          duration: const Duration(milliseconds: 1500),
-                        ),
-                        (r) => r.onLongPress = onAttachLongPress,
+          // 2026-12-11 对齐修正:外框 6 + 这里 4 = 左缘 10,与对话流卡片同线;
+          // 上下 3/6 让队列卡→输入框的间距也落在 6dp。
+          padding: const EdgeInsets.fromLTRB(4, 3, 4, 6),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              // 1.2.0:「+」入口 = 添加文件 / 添加图片(图片再分相册/取景)。
+              // 图标常驻 + 号:草稿态由下方缩略图条表达,入口本身不承担状态。
+              // 固定 44×44 盒(与发送按钮同规格):IconButton 在手机端默认撑到
+              // 48×48 触控盒,贴底对齐时会比输入框高出一截,圆心随之上移。
+              // 2026-12-12 起输入框单行恒为 44(见下方 strutStyle),加号、
+              // 输入框、发送按钮三者的中线严格共线。
+              _AttachPlusButton(
+                hasAttachments: hasAttachments,
+                onTap: onAttach,
+                onLongPress: onAttachLongPress,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                // 1.2.1:输入框 = 一个圆角胶囊壳，只装纯文本正文。命令/引用
+                // chip 不在壳内（见 `_ComposerTokenBar`）——早先把 chip 排进
+                // 同一行，选中一个命令后正文只剩右侧窄窄一列，真机排版不可
+                // 用；移出后正文独占整行，chip 仍然只能整块删、命令永远在前。
+                // 2026-12-12 无感框:去掉输入框内层的半透明胶囊底,文字直接
+                // 叠在外层玻璃上。保留 padding / strutStyle / maxLines 不变——
+                // 点击聚焦、单行 44、多行自动增高到 5 行、三者中轴共线全部照旧,
+                // 去掉的只是那层 alpha .30 底色(可读性交给外层玻璃 tint)。
+                // key 供中轴几何测试定位(Padding 取代原 Container 后,按类型找
+                // 祖先会命中外层容器,故改 key 定位)。
+                child: Padding(
+                  key: const ValueKey('work-composer-capsule'),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: TextField(
+                    controller: controller,
+                    focusNode: focus,
+                    minLines: 1,
+                    maxLines: maxInputLines,
+                    style: const TextStyle(fontSize: 15),
+                    // 2026-12-12 中轴对齐:行高钉死 22,不跟设备字体走。单行
+                    // 胶囊因此恒为 11 + 22 + 11 = 44,与两侧按钮的命中盒等高
+                    // (Row 贴底对齐 → 按钮圆心正好落在输入框中线上);多行时
+                    // 每行 22,最后一行中线同样在底边上方 22。此前行高取字体
+                    // 度量再乘文字大小档位:标准档 44.5、「较小」档 41(魅族 20
+                    // 真机实测 40.5),44 的按钮贴底后圆心比输入框中线高出
+                    // 1.5dp。字号除以档位 = 抵消上面的 textScaler。
+                    strutStyle: StrutStyle(
+                      fontSize: 15 / fontScale,
+                      height: 22 / 15,
+                      forceStrutHeight: true,
+                    ),
+                    textInputAction: TextInputAction.newline,
+                    decoration: InputDecoration(
+                      // hint 只许一行:字体偏宽/档位偏大时它会折行,把输入框
+                      // 撑到两行高(实测 62),按钮圆心随之偏离中线 9dp。
+                      hintMaxLines: 1,
+                      hintText: hasTokens
+                          ? '补充说明（可留空）'
+                          : (busy
+                                ? '模型运行中——发送将加入待发送队列'
+                                : '输入消息… (/ 命令 · @ 引用)'),
+                      // hint 行高同样钉死 22:「超大」档下 13sp 的 hint 会长到
+                      // 24dp,反过来把单行胶囊撑过 44。
+                      hintStyle: TextStyle(
+                        fontSize: 13,
+                        height: 22 / (13 * fontScale),
+                        color: PLColors.of(context).textDisabled,
                       ),
-                    },
-                    // IconButton 自带的 tooltip 默认长按触发,会注册自己的
-                    // 500ms LongPressGestureRecognizer 抢手势;这里强制 manual,
-                    // 长按语义完全交给上面的 1.5s 识别器。
-                    child: TooltipTheme(
-                      data: const TooltipThemeData(
-                        triggerMode: TooltipTriggerMode.manual,
-                      ),
-                      child: IconButton(
-                        icon: Icon(
-                          Icons.add_circle_outline,
-                          size: 24,
-                          color: hasAttachments
-                              ? PLColors.of(context).warning
-                              : PLColors.of(context).textTertiary,
-                        ),
-                        tooltip: '添加附件',
-                        onPressed: onAttach,
-                      ),
+                      isDense: true,
+                      border: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 11),
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
-                Expanded(
-                  // 1.2.1:输入框 = 一个圆角胶囊壳，只装纯文本正文。命令/引用
-                  // chip 不在壳内（见 `_ComposerTokenBar`）——早先把 chip 排进
-                  // 同一行，选中一个命令后正文只剩右侧窄窄一列，真机排版不可
-                  // 用；移出后正文独占整行，chip 仍然只能整块删、命令永远在前。
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: PLColors.of(context).containerBg,
-                      borderRadius: BorderRadius.circular(22),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: TextField(
-                      controller: controller,
-                      focusNode: focus,
-                      minLines: 1,
-                      maxLines: 5,
-                      style: const TextStyle(fontSize: 15),
-                      textInputAction: TextInputAction.newline,
-                      decoration: InputDecoration(
-                        hintText: hasTokens
-                            ? '补充说明（可留空）'
-                            : (busy ? '模型运行中——发送将加入待发送队列' : '输入消息… (/ 命令 · @ 引用)'),
-                        hintStyle: TextStyle(
-                          fontSize: 13,
-                          color: PLColors.of(context).textDisabled,
-                        ),
-                        isDense: true,
-                        border: InputBorder.none,
-                        contentPadding: const EdgeInsets.symmetric(
-                          vertical: 11,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                // 发送/队列/停止共用同一主按钮,尺寸与位置恒定(防误触,不用
-                // 确认框)。三态:
-                //   空闲        → 发送箭头(无草稿禁用);
-                //   忙 + 有草稿 → 队列按钮(点发送的位置永不变成停止);
-                //   忙 + 无草稿 → 红 stop(cancelPending 时红色变暗禁用)。
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: controller,
-                  builder: (context, tv, _) {
-                    final hasDraft =
-                        tv.text.trim().isNotEmpty ||
-                        hasAttachments ||
-                        hasTokens;
-                    if (!busy) {
-                      return _MainButton(
-                        icon: Icons.arrow_upward,
-                        onTap: hasDraft ? onSend : null,
-                      );
-                    }
-                    if (hasDraft) {
-                      return _MainButton(
-                        icon: Icons.playlist_add,
-                        color: PLColors.of(context).accent,
-                        onTap: onQueue,
-                      );
-                    }
+              ),
+              const SizedBox(width: 8),
+              // 发送/队列/停止共用同一主按钮,尺寸与位置恒定(防误触,不用
+              // 确认框)。三态:
+              //   空闲        → 发送箭头(无草稿禁用);
+              //   忙 + 有草稿 → 队列按钮(点发送的位置永不变成停止);
+              //   忙 + 无草稿 → 红 stop(cancelPending 时红色变暗禁用)。
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: controller,
+                builder: (context, tv, _) {
+                  final hasDraft =
+                      tv.text.trim().isNotEmpty || hasAttachments || hasTokens;
+                  if (!busy) {
                     return _MainButton(
-                      icon: Icons.stop,
-                      color: PLColors.of(context).danger,
-                      enabled: !cancelling,
-                      onTap: () async {
-                        // a dead link cannot reach the host: without this the
-                        // stop spins 15s into a generic "停止失败"
-                        if (work.linkDown.value) {
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('连接已断开，等待恢复…'),
-                                duration: Duration(seconds: 2),
-                              ),
-                            );
-                          }
-                          return;
-                        }
-                        HapticFeedback.mediumImpact();
-                        final err = await work.cancel();
-                        if (err != null && context.mounted) {
+                      icon: Icons.arrow_upward,
+                      onTap: hasDraft ? onSend : null,
+                    );
+                  }
+                  if (hasDraft) {
+                    return _MainButton(
+                      icon: Icons.playlist_add,
+                      color: PLColors.of(context).accent,
+                      onTap: onQueue,
+                    );
+                  }
+                  return _MainButton(
+                    icon: Icons.stop,
+                    color: PLColors.of(context).danger,
+                    enabled: !cancelling,
+                    onTap: () async {
+                      // a dead link cannot reach the host: without this the
+                      // stop spins 15s into a generic "停止失败"
+                      if (work.linkDown.value) {
+                        if (context.mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(err),
-                              duration: const Duration(seconds: 2),
+                            const SnackBar(
+                              content: Text('连接已断开，等待恢复…'),
+                              duration: Duration(seconds: 2),
                             ),
                           );
                         }
-                      },
-                    );
-                  },
-                ),
-              ],
-            ),
-          );
+                        return;
+                      }
+                      HapticFeedback.mediumImpact();
+                      final err = await work.cancel();
+                      if (err != null && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(err),
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
+                      }
+                    },
+                  );
+                },
+              ),
+            ],
+          ),
+        );
       },
     );
   }
@@ -10518,8 +11557,10 @@ class _ComposerTokenBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      // 左缘与附件缩略图条对齐（同为 10），右缘留 10 防贴边裁切阴影
-      padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
+      // 2026-12-11 对齐修正:输入卡外框左右各 6,这里再 4 → 可见 chip 左缘
+      // = 10,与对话流里的折叠卡/气泡/预览框同一条竖线。上下 3 让
+      // chip→队列、队列→输入框的间距都落在 6dp。
+      padding: const EdgeInsets.fromLTRB(4, 3, 4, 3),
       // 撑满整行：父级 Column 默认居中松约束，只缩到内容宽会让 chip 条
       // 在窄屏上飘到中间（真机排版 bug 的测试复现），这里强制占满左栏。
       child: SizedBox(
@@ -10566,7 +11607,8 @@ class _ComposerTokenChip extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(8, 3, 2, 3),
       decoration: BoxDecoration(
         color: fg.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(8),
+        // 2026-12-11 对齐修正:命令/引用 chip 与流内卡片同一档圆角(原 8)。
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: fg.withValues(alpha: 0.22)),
       ),
       child: Row(
@@ -10620,6 +11662,9 @@ class _SuggestPanel extends StatelessWidget {
   final List<WorkCommandInfo>? commands;
   final WorkMentionResult? mentions;
   final bool loading;
+
+  /// 毛玻璃开关 / 外观参数的来源：面板底是玻璃还是实色由它决定。
+  final LensStore store;
   final ValueChanged<WorkCommandInfo> onCommand;
   final ValueChanged<WorkMentionFile> onFile;
   final ValueChanged<WorkMentionSession> onSession;
@@ -10630,6 +11675,7 @@ class _SuggestPanel extends StatelessWidget {
     required this.commands,
     required this.mentions,
     required this.loading,
+    required this.store,
     required this.onCommand,
     required this.onFile,
     required this.onSession,
@@ -10923,27 +11969,41 @@ class _SuggestPanel extends StatelessWidget {
         }
       }
     }
+    final c = PLColors.of(context);
+    final glassOn = store.workGlassDock;
+    // Material 而不是 Container(decoration):ListTile 会在最近的 Material
+    // 祖先上画背景/水波纹,夹一层带底色的 DecoratedBox 会触发 debug 断言
+    // 「ListTile background color or ink splashes may be invisible」(真机
+    // debug 打开面板即红屏)。所以玻璃面只能包在 Material 外面。
+    final menu = Material(
+      // 2026-12-12 用户要求:面板与输入栏同一份磨砂玻璃面(受毛玻璃总开关
+      // 与透明度滑条控制)。开启时底色透明,由外层 workGlassSurface 提供;
+      // 关闭时回到实色 containerBg + divider 边框(2026-12-11 的原观感——
+      // 当时被打回的是「半透明但没有背景模糊」,不是现在这种)。
+      color: glassOn ? Colors.transparent : c.containerBg,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: glassOn ? Colors.transparent : c.divider),
+      ),
+      child: ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        children: children,
+      ),
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxHeight: 244),
-        // Material 而不是 Container(decoration):ListTile 会在最近的 Material
-        // 祖先上画背景/水波纹,夹一层带底色的 DecoratedBox 会触发 debug 断言
-        // 「ListTile background color or ink splashes may be invisible」(真机
-        // debug 打开面板即红屏)。shape 保留原圆角 + 分隔线边框。
-        child: Material(
-          color: PLColors.of(context).containerBg,
-          clipBehavior: Clip.antiAlias,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(color: PLColors.of(context).divider),
-          ),
-          child: ListView(
-            shrinkWrap: true,
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            children: children,
-          ),
-        ),
+        child: glassOn
+            // 2026-12-12 晚：命令面板同样改「假透明」不透明卡（零 backdrop）。
+            ? workGlassOpaqueSurface(
+                context: context,
+                radius: 14,
+                child: menu,
+              )
+            : menu,
       ),
     );
   }
@@ -10955,119 +12015,121 @@ class _AttachmentBar extends StatelessWidget {
   final List<WorkSendFile> files;
   final ValueChanged<int> onRemove;
   final ValueChanged<int> onRemoveFile;
+
+  /// 点图片 chip 进入编辑(CropScreen);参数是图片下标,文件不触发。
+  final ValueChanged<int> onEditImage;
   const _AttachmentBar({
     required this.attachments,
     this.files = const [],
     required this.onRemove,
     required this.onRemoveFile,
+    required this.onEditImage,
   });
 
   @override
   Widget build(BuildContext context) {
     final imageCount = attachments.length;
     final total = imageCount + files.length;
+    if (total == 0) return const SizedBox.shrink();
+    final c = PLColors.of(context);
     return SizedBox(
-      height: 78,
+      key: const ValueKey('work-attachment-bar'),
+      height: 64,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
+        // 2026-12-11 对齐修正:与外框 6 一起凑成左缘 10,和列表卡片同线。
+        padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
         itemCount: total,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (context, i) {
           // 图片在前、文件在后:与发送顺序一致(图片走 dsh 图片准入,文件走
           // fileUploads 暂存,两边在 content 里各自成块,顺序不影响语义)。
-          if (i >= imageCount) {
-            final f = files[i - imageCount];
-            return Stack(
-              children: [
-                Container(
-                  width: 70,
-                  height: 70,
-                  decoration: BoxDecoration(
-                    color: PLColors.of(context).containerBg,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  padding: const EdgeInsets.symmetric(horizontal: 5),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        _draftFileIcon(f.name),
-                        size: 22,
-                        color: PLColors.of(context).textSecondary,
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        f.name,
-                        maxLines: 2,
-                        textAlign: TextAlign.center,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 9,
-                          height: 1.15,
-                          color: PLColors.of(context).textTertiary,
+          final isFile = i >= imageCount;
+          final name = isFile
+              ? files[i - imageCount].name
+              : attachments[i].name;
+          // 用 SizedBox + DecoratedBox 而不是 Container(decoration):
+          // Container 会把 0.5 边框算成内边距(上下再扣 1),56 - 8 - 1 = 47,
+          // 缩略图拿不到 48×48。DecoratedBox 不参与布局,边框只画不占。
+          return SizedBox(
+            height: 56,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: c.containerBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: c.divider.withValues(alpha: .45),
+                  width: .5,
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isFile)
+                      // 文件无缩略图:48×48 图标占位,和图片同高对齐。
+                      SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: Icon(
+                          _draftFileIcon(name),
+                          size: 22,
+                          color: c.textSecondary,
+                        ),
+                      )
+                    else
+                      GestureDetector(
+                        onTap: () => onEditImage(i),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          // 缩略图缓存按 48dp × dpr 解码,10 张大图不占内存峰值。
+                          child: Image.memory(
+                            attachments[i].bytes,
+                            width: 48,
+                            height: 48,
+                            fit: BoxFit.cover,
+                            gaplessPlayback: true,
+                            cacheWidth:
+                                (48 * MediaQuery.devicePixelRatioOf(context))
+                                    .round(),
+                          ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                Positioned(
-                  right: -2,
-                  top: -2,
-                  child: GestureDetector(
-                    onTap: () => onRemoveFile(i - imageCount),
-                    child: Container(
-                      width: 20,
-                      height: 20,
-                      decoration: const BoxDecoration(
-                        color: Colors.black87,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.close,
-                        size: 14,
-                        color: Colors.white70,
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 96,
+                      child: Text(
+                        name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          height: 1.15,
+                          color: c.textTertiary,
+                        ),
                       ),
                     ),
-                  ),
-                ),
-              ],
-            );
-          }
-          final a = attachments[i];
-          return Stack(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.memory(
-                  a.bytes,
-                  width: 70,
-                  height: 70,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
+                    // 删除键独立命中区(28×48),不与缩略图点击重叠。
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: isFile
+                          ? () => onRemoveFile(i - imageCount)
+                          : () => onRemove(i),
+                      child: SizedBox(
+                        width: 28,
+                        height: 48,
+                        child: Icon(
+                          Icons.close,
+                          size: 14,
+                          color: c.textTertiary,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              Positioned(
-                right: -2,
-                top: -2,
-                child: GestureDetector(
-                  onTap: () => onRemove(i),
-                  child: Container(
-                    width: 20,
-                    height: 20,
-                    decoration: const BoxDecoration(
-                      color: Colors.black87,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.close,
-                      size: 14,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ),
-              ),
-            ],
+            ),
           );
         },
       ),
@@ -11112,6 +12174,16 @@ class _AttachmentBar extends StatelessWidget {
   }
 }
 
+/// 测试出口:与 composer 主按钮完全相同的 [_MainButton] 构建(同
+/// [modelSheetForTest] 先例)——断言可见圆 36 / 命中盒 44 / 环形区域可点。
+@visibleForTesting
+Widget mainButtonForTest({
+  required IconData icon,
+  VoidCallback? onTap,
+  bool enabled = true,
+}) =>
+    _MainButton(icon: icon, onTap: onTap, enabled: enabled);
+
 class _MainButton extends StatelessWidget {
   final IconData icon;
   final VoidCallback? onTap;
@@ -11128,34 +12200,59 @@ class _MainButton extends StatelessWidget {
     this.enabled = true,
   });
 
+  /// 命中盒边长。Row 贴底对齐,盒中心(= 可见圆的圆心)在底边上方 22——正好是
+  /// 输入框单行(高 44,见 _Composer 的 strutStyle)的中线,多行时是最后一行
+  /// 文字的中线。
+  static const double _box = 44;
+
+  /// 可见圆直径。2026-12-12 从 44 缩到 36:左边「+」是 24dp 的细线图标,
+  /// 44 的实心圆跟它体量悬殊;缩小后圆心不动(仍是 22),只少了外圈。
+  static const double _dot = 36;
+
   @override
   Widget build(BuildContext context) {
     final c = PLColors.of(context);
     final active = enabled && onTap != null;
-    return Material(
-      // 品牌蓝 3B7CB5 两档通用(浅色档 accent 同值;深色档现值原样);禁用态
-      // 底/图标走弱化 token。启用态图标恒白——蓝底前景,PLColors 20 槽位无
-      // onAccent(接口冻结不新增),保留 Colors.white 语义常量。
-      color: active
-          ? (color ?? const Color(0xFF3B7CB5))
-          : color != null
-          ? color!.withValues(alpha: 0.45)
-          : c.divider.withValues(alpha: 0.45),
-      borderRadius: BorderRadius.circular(22),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(22),
+    // 品牌蓝 3B7CB5 两档通用(浅色档 accent 同值;深色档现值原样);禁用态
+    // 底/图标走弱化 token。启用态图标恒白——蓝底前景,PLColors 20 槽位无
+    // onAccent(接口冻结不新增),保留 Colors.white 语义常量。
+    final fill = active
+        ? (color ?? const Color(0xFF3B7CB5))
+        : color != null
+        ? color!.withValues(alpha: 0.45)
+        : c.divider.withValues(alpha: 0.45);
+    return SizedBox(
+      width: _box,
+      height: _box,
+      child: GestureDetector(
+        // 命中盒(44)比可见圆(36)大一圈:这一层只负责把环形区域的点击也接到
+        // 同一个回调上。落在圆内的点击由内层 InkWell 赢下手势竞技场(子节点
+        // 先入场),水波纹因此始终只出现在可见圆里。
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
         onTap: active ? onTap : null,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Icon(
-            icon,
-            size: 22,
-            color: active
-                ? Colors.white
-                : (color != null
-                      ? Colors.white.withValues(alpha: 0.55)
-                      : c.textDisabled),
+        child: Center(
+          child: Material(
+            color: fill,
+            shape: const CircleBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: active ? onTap : null,
+              child: SizedBox(
+                width: _dot,
+                height: _dot,
+                child: Icon(
+                  icon,
+                  size: 20,
+                  color: active
+                      ? Colors.white
+                      : (color != null
+                            ? Colors.white.withValues(alpha: 0.55)
+                            : c.textDisabled),
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -11248,7 +12345,11 @@ Future<String?> showNewSessionModeSheet(
 /// 需求2:右上角模型按钮的入口层——先 unawaited 非阻塞预取模型目录+权限快照
 /// (loadPermission 的 in-flight 去重让权限子页二次 await 直接复用),再展示
 /// 三张子卡;选中即 pop 回外层,由外层 page context 打开对应弹层。
-Future<void> showSessionEntrySheet(BuildContext context, WorkStore work) async {
+Future<void> showSessionEntrySheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard(); // 开弹层前清焦点,关闭后输入法不回弹
   unawaited(work.loadCatalog());
   unawaited(work.loadPermission());
@@ -11270,12 +12371,16 @@ Future<void> showSessionEntrySheet(BuildContext context, WorkStore work) async {
     final depthPreview = ValueNotifier<int?>(null);
     _SessionEntryTarget? target;
     try {
-      target = await showModalBottomSheet<_SessionEntryTarget>(
+      target = await showWorkGlassSheet<_SessionEntryTarget>(
         context: context,
-        // R6:弹层底色走 ambient Theme 双档。
-        isScrollControlled: true,
+        store: store,
+        // R6:弹层底色走 ambient Theme 双档(实色回退由 showWorkGlassSheet 保留)。
         builder: (context) =>
-            _SessionEntrySheet(work: work, depthPreview: depthPreview),
+            _SessionEntrySheet(
+              work: work,
+              depthPreview: depthPreview,
+              store: store,
+            ),
       );
     } finally {
       depthPreview.dispose();
@@ -11285,17 +12390,17 @@ Future<void> showSessionEntrySheet(BuildContext context, WorkStore work) async {
       case _SessionEntryTarget.model:
         // 选完模型回到会话设置(用户接下来通常要调思考深度);
         // 用户下滑/点关闭 → 结束整条链路。
-        final done = await showModelSheet(context, work);
+        final done = await showModelSheet(context, work, store);
         if (done != true || !context.mounted) return;
         continue;
       case _SessionEntryTarget.permission:
-        await showPermissionSheet(context, work);
+        await showPermissionSheet(context, work, store);
         return;
       case _SessionEntryTarget.context:
-        await showContextSheet(context, work);
+        await showContextSheet(context, work, store);
         return;
       case _SessionEntryTarget.subagents:
-        await showSubagentsSheet(context, work);
+        await showSubagentsSheet(context, work, store);
         return;
     }
   }
@@ -11377,7 +12482,14 @@ class _SessionEntrySheet extends StatelessWidget {
   /// 思考深度拖动预览(0 = Default..efforts.length);null = 未预览,
   /// chip 回落到 host 的权威值。
   final ValueNotifier<int?> depthPreview;
-  const _SessionEntrySheet({required this.work, required this.depthPreview});
+
+  /// 毛玻璃开关 / 外观参数:四张子卡叠在主卡磨砂上的第二层磨砂由它控制。
+  final LensStore store;
+  const _SessionEntrySheet({
+    required this.work,
+    required this.depthPreview,
+    required this.store,
+  });
 
   String _currentModelLabel() {
     final cur = work.currentModel.value;
@@ -11455,7 +12567,8 @@ class _SessionEntrySheet extends StatelessWidget {
                   final cur = work.currentModel.value;
                   final catalog = work.catalog.value;
                   final provider =
-                      cur?['provider'] ?? catalog?.defaultSelection?['provider'];
+                      cur?['provider'] ??
+                      catalog?.defaultSelection?['provider'];
                   final modelId =
                       cur?['model'] ?? catalog?.defaultSelection?['model'];
                   final model = (provider != null && modelId != null)
@@ -11529,16 +12642,13 @@ class _SessionEntrySheet extends StatelessWidget {
                                 efforts: efforts,
                                 value: effortValue,
                                 // 拖动中把预览档位实时推给 chip。
-                                onPreviewIndex: (i) =>
-                                    depthPreview.value = i,
+                                onPreviewIndex: (i) => depthPreview.value = i,
                                 // null = 默认档(不写 reasoningEffort key)。
-                                onChanged: (effort) => work.selectModel(
-                                  provider,
-                                  modelId,
-                                  effort,
-                                ),
+                                onChanged: (effort) =>
+                                    work.selectModel(provider, modelId, effort),
                               )
                             : null,
+                        glassStore: store,
                         onTap: () =>
                             Navigator.pop(context, _SessionEntryTarget.model),
                       ),
@@ -11548,6 +12658,7 @@ class _SessionEntrySheet extends StatelessWidget {
                         iconColor: c.warning,
                         title: '权限',
                         subtitle: _permissionDisplayLabel(work),
+                        glassStore: store,
                         onTap: () => Navigator.pop(
                           context,
                           _SessionEntryTarget.permission,
@@ -11561,6 +12672,7 @@ class _SessionEntrySheet extends StatelessWidget {
                         iconColor: c.textSecondary,
                         title: '上下文',
                         subtitle: _contextCardSubtitle(work),
+                        glassStore: store,
                         onTap: () =>
                             Navigator.pop(context, _SessionEntryTarget.context),
                       ),
@@ -11572,7 +12684,7 @@ class _SessionEntrySheet extends StatelessWidget {
               // (subagents/items/agentRunning) 自己合并监听,避免每次 refold
               // 重建上面三张卡。
               const SizedBox(height: 10),
-              _SubagentCard(work: work),
+              _SubagentCard(work: work, glassStore: store),
             ],
           ),
         ),
@@ -11596,6 +12708,13 @@ class _SessionEntryCard extends StatelessWidget {
 
   /// 标题右侧的小附加区(模型卡的当前思考深度 chip)。
   final Widget? titleTrailing;
+
+  /// 非 null = 卡体是叠在主卡上的第二层磨砂(会话设置卡,2026-12-12 用户
+  /// 要求「磨砂叠磨砂」,不再是实心的黑底/白底);此时卡体自己不再出底色,
+  /// 由 [workGlassSurface] 从主卡的磨砂结果里再取一次背景。
+  /// null = 实色 `containerBg` 卡(会话列表页的「新建对话」模式选择卡——那张
+  /// sheet 本身就是实色的,叠不出磨砂)。毛玻璃开关关闭时同样回实色。
+  final LensStore? glassStore;
   const _SessionEntryCard({
     required this.icon,
     required this.iconColor,
@@ -11606,6 +12725,7 @@ class _SessionEntryCard extends StatelessWidget {
     this.selected = false,
     this.header,
     this.titleTrailing,
+    this.glassStore,
   });
 
   @override
@@ -11670,22 +12790,29 @@ class _SessionEntryCard extends StatelessWidget {
         ),
       ),
     );
-    return Material(
-      color: c.containerBg,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: header == null
-          ? content
-          : Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
-                  child: header,
-                ),
-                content,
-              ],
-            ),
+    // 2026-12-12(第二轮):这四张会话设置子卡不再叠第二层真实磨砂——真玻璃
+    // 要重读主卡合成结果,四张卡=四次读回/合成往返,是会话设置卡卡顿的主因。
+    // 换成与模型行同款的「压暗透明嵌套层」:半透明着色 + 发丝细边 + 顶部高光,
+    // 背后透出主卡的磨砂,肉眼几乎看不出区别,却没有二次 BackdropFilter。
+    final glassOn = glassStore?.workGlassDock ?? false;
+    final body = header == null
+        ? content
+        : Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 14, 14, 0),
+                child: header,
+              ),
+              content,
+            ],
+          );
+    return workGlassNestedSurface(
+      context: context,
+      glassOn: glassOn,
+      radius: 14,
+      child: body,
     );
   }
 }
@@ -11694,11 +12821,7 @@ class _SessionEntryCard extends StatelessWidget {
 
 /// 子代理行状态图标。运行中复用 [_SpinningIcon](已处理「减少动态效果」);
 /// 其余是静态语义图标(完成绿 / 失败红 / 已提交·已结束灰)。
-Widget _subagentStateIcon(
-  PLColors c,
-  WorkSubagent row, {
-  double size = 14,
-}) {
+Widget _subagentStateIcon(PLColors c, WorkSubagent row, {double size = 14}) {
   switch (row.state) {
     case WorkSubagentState.running:
       return _SpinningIcon(
@@ -11714,7 +12837,11 @@ Widget _subagentStateIcon(
     case WorkSubagentState.started:
       return Icon(Icons.play_circle_outline, size: size, color: c.textTertiary);
     case WorkSubagentState.ended:
-      return Icon(Icons.stop_circle_outlined, size: size, color: c.textTertiary);
+      return Icon(
+        Icons.stop_circle_outlined,
+        size: size,
+        color: c.textTertiary,
+      );
   }
 }
 
@@ -11733,7 +12860,10 @@ List<WorkSubagent> _visibleSubagents(WorkStore work) {
 /// 与已完成(最多 3 条,超出「还有 N 个已完成」)。整卡可点进二级弹层。
 class _SubagentCard extends StatelessWidget {
   final WorkStore work;
-  const _SubagentCard({required this.work});
+
+  /// 非 null = 卡体是叠在主卡上的第二层磨砂(同 [_SessionEntryCard.glassStore])。
+  final LensStore? glassStore;
+  const _SubagentCard({required this.work, this.glassStore});
 
   @override
   Widget build(BuildContext context) {
@@ -11748,100 +12878,91 @@ class _SubagentCard extends StatelessWidget {
         final host = work.subagents.value;
         final rows = _visibleSubagents(work);
         final running = rows.where((r) => r.running).length;
-        final doneRows = rows
+        final done = rows
             .where((r) => r.state == WorkSubagentState.done)
-            .toList();
-        final done = doneRows.length;
-        final otherRows = rows
-            .where((r) => !r.running && r.state != WorkSubagentState.done)
-            .toList();
-        final shown = <WorkSubagent>[
-          ...rows.where((r) => r.running),
-          ...otherRows,
-          ...doneRows.take(3),
-        ];
-        final hiddenDone = done > 3 ? done - 3 : 0;
-        final String? countText = rows.isEmpty
-            ? null
-            : running > 0
-            ? '$running 运行中 · $done 已完成'
-            : done > 0
-            ? '$done 已完成'
-            : '${rows.length} 个已结束';
-        return Material(
-          color: c.containerBg,
-          borderRadius: BorderRadius.circular(14),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: () =>
-                Navigator.pop(context, _SessionEntryTarget.subagents),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.account_tree_outlined,
-                        size: 20,
-                        color: c.accent,
-                      ),
-                      const SizedBox(width: 12),
-                      const Text(
-                        '子代理',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const Spacer(),
-                      if (countText != null)
-                        Text(
-                          countText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                    ],
-                  ),
-                  if (rows.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 10),
-                      child: Text(
-                        host == null ? '未获取子代理状态' : '当前会话暂无子代理',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: c.textTertiary,
-                        ),
-                      ),
-                    )
-                  else ...[
-                    const SizedBox(height: 8),
-                    for (final r in shown)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4),
-                        child: _SubagentRow(row: r),
-                      ),
-                    if (hiddenDone > 0)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          '还有 $hiddenDone 个已完成',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: c.textTertiary,
-                          ),
-                        ),
-                      ),
-                  ],
-                ],
+            .length;
+        final failed = rows
+            .where((r) => r.state == WorkSubagentState.failed)
+            .length;
+        final quiet = rows
+            .where(
+              (r) =>
+                  r.state == WorkSubagentState.started ||
+                  r.state == WorkSubagentState.ended,
+            )
+            .length;
+        // 概览卡只保留与其他三张卡同构的两行：一行标题、一行计数摘要。
+        // 每行状态/模式/「还有 N 个已完成」等明细全部留在二级弹层。
+        final String subtitle;
+        if (rows.isEmpty) {
+          subtitle = host == null ? '未获取子代理状态' : '当前会话暂无子代理';
+        } else {
+          final parts = <String>[
+            if (running > 0) '运行中 $running 个',
+            if (done > 0) '已完成 $done 个',
+            if (failed > 0) '异常 $failed 个',
+          ];
+          subtitle = parts.isNotEmpty
+              ? parts.join(' · ')
+              : quiet > 0
+              ? '$quiet 个已结束'
+              : '${rows.length} 个已结束';
+        }
+        // 2026-12-12(第二轮):与另外三张会话设置子卡同款——压暗透明嵌套层,
+        // 不再叠第二层真实磨砂(四次读回/合成是会话设置卡卡顿的主因)。
+        final glassOn = glassStore?.workGlassDock ?? false;
+        return workGlassNestedSurface(
+          context: context,
+          glassOn: glassOn,
+          radius: 14,
+          onTap: () => Navigator.pop(context, _SessionEntryTarget.subagents),
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: c.accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.account_tree_outlined,
+                  size: 20,
+                  color: c.accent,
+                ),
               ),
-            ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '子代理',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(Icons.chevron_right, size: 20, color: c.textTertiary),
+            ],
           ),
         );
       },
@@ -11849,41 +12970,17 @@ class _SubagentCard extends StatelessWidget {
   }
 }
 
-/// 卡内一行:状态图标 + 标题(单行省略),行高 26。
-class _SubagentRow extends StatelessWidget {
-  final WorkSubagent row;
-  const _SubagentRow({required this.row});
-
-  @override
-  Widget build(BuildContext context) {
-    final c = PLColors.of(context);
-    return SizedBox(
-      height: 26,
-      child: Row(
-        children: [
-          _subagentStateIcon(c, row),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              row.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12.5),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// 子代理二级弹层:打开即 force 刷新一次(绕过入口预取的 in-flight 复用),
 /// 旧 host 不 ack → 6s 超时后仍显示本地兜底/「未获取」,弹层不阻塞。
-Future<void> showSubagentsSheet(BuildContext context, WorkStore work) async {
+Future<void> showSubagentsSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
-  await showModalBottomSheet(
+  await showWorkGlassSheet(
     context: context,
-    isScrollControlled: true,
+    store: store,
     builder: (context) => _SubagentsSheet(work: work),
   );
 }
@@ -11948,10 +13045,7 @@ class _SubagentsSheetState extends State<_SubagentsSheet> {
                     const SizedBox(width: 8),
                     Text(
                       r.mode == 'continuable' ? '可续跑' : '一次性',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        color: c.textDisabled,
-                      ),
+                      style: TextStyle(fontSize: 10.5, color: c.textDisabled),
                     ),
                   ],
                 ],
@@ -12082,11 +13176,15 @@ class _SubagentsSheetState extends State<_SubagentsSheet> {
 /// 上下文弹层:开层后由 [_ContextSheet] 自己在 initState 里拉一次(force,
 /// 绕过入口预取的 in-flight 复用拿最新值)。旧 host 不 ack → 6s 超时后文案
 /// 从「正在读取」变「未获取」,弹层本身不等待、不阻塞。
-Future<void> showContextSheet(BuildContext context, WorkStore work) async {
+Future<void> showContextSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
-  await showModalBottomSheet(
+  await showWorkGlassSheet(
     context: context,
-    isScrollControlled: true,
+    store: store,
     builder: (context) => _ContextSheet(work: work),
   );
 }
@@ -12362,14 +13460,18 @@ class _ContextSheetState extends State<_ContextSheet> {
 
 /// 权限卡弹层:与 showModelSheet 同型(先拉快照再开层;入口 sheet 的预取与这里
 /// 复用同一 in-flight Future,通常已就绪不再发帧)。
-Future<void> showPermissionSheet(BuildContext context, WorkStore work) async {
+Future<void> showPermissionSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
   await work.loadPermission();
   if (!context.mounted) return;
-  await showModalBottomSheet(
+  // R6:弹层底色走 ambient Theme 双档(实色回退由 showWorkGlassSheet 保留)。
+  await showWorkGlassSheet(
     context: context,
-    // R6:弹层底色走 ambient Theme 双档。
-    isScrollControlled: true,
+    store: store,
     builder: (context) => _PermissionSheet(work: work),
   );
 }
@@ -12622,26 +13724,33 @@ class _PermissionSheetState extends State<_PermissionSheet> {
 // ── model picker sheet ────────────────────────────────────────────────────────
 
 /// 选完模型返回 true(调用方据此重新打开会话设置);下滑/关闭/未选返回 null。
-Future<bool?> showModelSheet(BuildContext context, WorkStore work) async {
+Future<bool?> showModelSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
   await work.loadCatalog();
   if (!context.mounted) return null;
-  return showModalBottomSheet<bool>(
+  // R6:弹层底色走 ambient Theme 双档(实色回退由 showWorkGlassSheet 保留)。
+  return showWorkGlassSheet<bool>(
     context: context,
-    // R6:弹层底色走 ambient Theme 双档。
-    isScrollControlled: true,
+    store: store,
     // 需求2:搜索框弹键盘时上移避让(viewInsets 随键盘动画推进)
     builder: (context) => AnimatedPadding(
       duration: const Duration(milliseconds: 120),
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: _ModelSheet(work: work),
+      child: _ModelSheet(work: work, store: store),
     ),
   );
 }
 
 class _ModelSheet extends StatefulWidget {
   final WorkStore work;
-  const _ModelSheet({required this.work});
+
+  /// 毛玻璃开关:决定搜索框与模型行是「磨砂上的嵌套层」还是实色卡片。
+  final LensStore store;
+  const _ModelSheet({required this.work, required this.store});
 
   @override
   State<_ModelSheet> createState() => _ModelSheetState();
@@ -12791,7 +13900,13 @@ class _ModelSheetState extends State<_ModelSheet> {
                       decoration: InputDecoration(
                         isDense: true,
                         filled: true,
-                        fillColor: c.containerBg,
+                        // 2026-12-12:磨砂开启时不再用不透明 containerBg 把主卡
+                        // 的磨砂盖成一块黑/白板,改用嵌套层着色(细边 + 顶部高光
+                        // 由嵌套surface提供,这里的边框只是占位)。
+                        fillColor: workGlassNestedFill(
+                          context,
+                          glassOn: widget.store.workGlassDock,
+                        ),
                         hintText: '搜索模型 / 提供商',
                         hintStyle: TextStyle(
                           fontSize: 13,
@@ -12830,11 +13945,22 @@ class _ModelSheetState extends State<_ModelSheet> {
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide.none,
+                          // 嵌套层:发丝细边勾出轮廓(关闭态保持无边框)。
+                          borderSide: widget.store.workGlassDock
+                              ? BorderSide(
+                                  color: c.divider.withValues(alpha: 0.45),
+                                  width: 0.5,
+                                )
+                              : BorderSide.none,
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(12),
-                          borderSide: BorderSide.none,
+                          borderSide: widget.store.workGlassDock
+                              ? BorderSide(
+                                  color: c.divider.withValues(alpha: 0.70),
+                                  width: 0.5,
+                                )
+                              : BorderSide.none,
                         ),
                       ),
                     ),
@@ -12852,10 +13978,7 @@ class _ModelSheetState extends State<_ModelSheet> {
                           g.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: c.textTertiary,
-                          ),
+                          style: TextStyle(fontSize: 12, color: c.textTertiary),
                         ),
                       ),
                       for (final m in g.models) ...[
@@ -12907,15 +14030,16 @@ class _ModelSheetState extends State<_ModelSheet> {
   ) {
     final isCurrent =
         current?['provider'] == provider && current?['model'] == m.id;
-    return Material(
-      color: c.containerBg,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => _pick(provider, m),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          child: Row(
+    // 2026-12-12 用户要求:模型行不再是实心黑底/白底,而是主卡磨砂之上的
+    // 嵌套层(见 workGlassNestedSurface——列表有几十行且在滚动,每行各做
+    // 一次真实背景模糊会明显掉帧,所以这一层用半透明着色 + 细边 + 顶部高光)。
+    return workGlassNestedSurface(
+      context: context,
+      glassOn: widget.store.workGlassDock,
+      radius: 14,
+      onTap: () => _pick(provider, m),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
             children: [
               Expanded(
                 child: Column(
@@ -12949,8 +14073,6 @@ class _ModelSheetState extends State<_ModelSheet> {
                 const SizedBox(width: 18),
             ],
           ),
-        ),
-      ),
     );
   }
 }
@@ -12959,7 +14081,11 @@ class _ModelSheetState extends State<_ModelSheet> {
 /// 同 workMarkdownForTest 先例)。不调 loadCatalog/不走 showModalBottomSheet——
 /// 测试直接给 WorkStore.catalog/currentModel 灌值后 pump 本入口。
 @visibleForTesting
-Widget modelSheetForTest(WorkStore work) => _ModelSheet(work: work);
+/// [store] 决定搜索框 / 模型行是实色卡片(毛玻璃关)还是磨砂嵌套层(开)。
+@visibleForTesting
+Widget modelSheetForTest(WorkStore work, {required LensStore store}) =>
+    _ModelSheet(work: work, store: store);
+
 
 // ── file browser sheet ────────────────────────────────────────────────────────
 
@@ -12969,10 +14095,10 @@ Future<void> showFileSheet(
   LensStore store,
 ) async {
   dismissKeyboard();
-  await showModalBottomSheet(
+  // R6:弹层底色走 ambient Theme 双档(实色回退由 showWorkGlassSheet 保留)。
+  await showWorkGlassSheet(
     context: context,
-    // R6:弹层底色走 ambient Theme 双档。
-    isScrollControlled: true,
+    store: store,
     builder: (context) => _FileSheet(work: work, store: store),
   );
 }
@@ -14159,12 +15285,16 @@ class _DownloadActionButtonState extends State<_DownloadActionButton> {
 
 // ── devices sheet（多设备在线卡片，lane-08 §4.2b/§5）─────────────────────────
 
-Future<void> showDevicesSheet(BuildContext context, WorkStore work) async {
+Future<void> showDevicesSheet(
+  BuildContext context,
+  WorkStore work,
+  LensStore store,
+) async {
   dismissKeyboard();
-  await showModalBottomSheet(
+  // R6:弹层底色走 ambient Theme 双档(实色回退由 showWorkGlassSheet 保留)。
+  await showWorkGlassSheet(
     context: context,
-    // R6:弹层底色走 ambient Theme 双档。
-    isScrollControlled: true,
+    store: store,
     builder: (context) => _DeviceSheet(work: work),
   );
 }
@@ -14329,9 +15459,16 @@ class _DeviceSheet extends StatelessWidget {
 /// busy 口径与输入框一致（`agentRunning || streamingText 非空`）：只有布尔
 /// 翻转才 setState / 启停动画，50ms 的流式 flush 不会触发任何重建。
 class _ScrollToBottomButton extends StatefulWidget {
-  const _ScrollToBottomButton({required this.work, required this.onTap});
+  const _ScrollToBottomButton({
+    required this.work,
+    required this.store,
+    required this.onTap,
+  });
 
   final WorkStore work;
+
+  /// 玻璃开关/外观参数来源(按钮本身不读工作会话状态)。
+  final LensStore store;
   final VoidCallback onTap;
 
   @override
@@ -14407,24 +15544,36 @@ class _ScrollToBottomButtonState extends State<_ScrollToBottomButton>
         children: [
           Tooltip(
             message: _busy ? '回答生成中，回到底部' : '回到底部',
-            child: Material(
-              color: c.containerBg,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(20),
-                side: BorderSide(color: c.divider),
-              ),
-              child: InkWell(
-                customBorder: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                onTap: widget.onTap,
-                child: SizedBox(
-                  width: _button,
-                  height: _button,
-                  child: Icon(
-                    Icons.arrow_downward,
-                    size: 20,
-                    color: c.textSecondary,
+            // 2026-12-11 全局毛玻璃:实色圆角底换成通用玻璃面(实色回退
+            // 仍是 bubbleBg + divider 的圆角卡)。命中区/亮弧/显隐均不变。
+            // 2026-12-12:flat 面(无背景模糊)换成与输入栏同一份真实磨砂面。
+            child: KeyedSubtree(
+              key: const ValueKey('work-scroll-bottom-glass'),
+              child: workGlassSurface(
+                context: context,
+                store: widget.store,
+                shape: const LiquidOval(),
+                radius: 20,
+                child: Material(
+                  color: Colors.transparent,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    customBorder: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    onTap: widget.onTap,
+                    child: SizedBox(
+                      width: _button,
+                      height: _button,
+                      child: Icon(
+                        Icons.arrow_downward,
+                        size: 20,
+                        color: c.textSecondary,
+                      ),
+                    ),
                   ),
                 ),
               ),

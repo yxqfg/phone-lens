@@ -45,6 +45,7 @@ class WorkItem {
     this.slashKind,
     this.clientGroupId,
     this.clientOrdinal,
+    this.ptcCount,
   });
 
   final String key;
@@ -154,6 +155,10 @@ class WorkItem {
   /// leading slash token, 1 = trailing body). Null when the caller does not
   /// split the send.
   int? clientOrdinal;
+
+  /// tool rows only: PTC 嵌套子调用次数，来自 host 注入的 `data.ptcCount`
+  /// 或旧 host 的 `tool/ptc-dispatch-start` 事件计数；null = 非嵌套/未知。
+  int? ptcCount;
 }
 
 /// File touched by a mutation tool call inside one turn (write/edit/
@@ -4305,6 +4310,8 @@ class WorkStore {
     if (ev['type']?.toString() != 'tool/call') return;
     final data = ev['data'];
     final map = data is Map<String, dynamic> ? data : null;
+    final callId = map?['callId']?.toString();
+    if (callId?.contains(':ptc:') == true) return;
     final name = map?['name']?.toString() ?? '工具';
     _appendProcessTailLine(_processToolLine(name, map?['arguments']));
   }
@@ -4329,6 +4336,7 @@ class WorkStore {
         'query',
         'pattern',
         'url',
+        'description',
       ]) {
         final v = decoded[k];
         if (v is String && v.isNotEmpty) {
@@ -4774,6 +4782,21 @@ class WorkStore {
     // `(result)` 孤儿行，平铺在时间线尾部——冷会话里凭空多出一串工具结果。
     // 无会话标记的回声(旧路径/测试注入)按当前会话放行，维持旧行为。
     final echoSession = subscribedId.value;
+    // PTC 嵌套子调用计数（旧 host 兼容）：新 host 已过滤 tool/ptc-dispatch* 事件
+    // 并在 root tool/call 的 data.ptcCount 里注入；旧 host 的 snapshot 里仍有
+    // 原始事件，按 rootCallId 数出次数回填给 root 工具行。
+    final ptcCounts = <String, int>{};
+    for (final ev in _pendingEvents) {
+      if (ev['type']?.toString() == 'tool/ptc-dispatch-start') {
+        final d = ev['data'];
+        if (d is Map) {
+          final root = d['rootCallId']?.toString();
+          if (root != null && root.isNotEmpty) {
+            ptcCounts[root] = (ptcCounts[root] ?? 0) + 1;
+          }
+        }
+      }
+    }
     final currentEchoes = <Map<String, dynamic>>[
       for (final e in _pendingEchoes)
         if (e['_echoSessionId'] == null || e['_echoSessionId'] == echoSession) e,
@@ -5152,6 +5175,11 @@ class WorkStore {
         case 'tool/call':
           {
             final callId = map?['callId']?.toString() ?? '';
+            // 旧 host（≤1.2.5）仍把 PTC 嵌套子调用（callId 形如 `<root>:ptc:N`）
+            // 当独立 tool/call 回声推送；durable 里没有对应 tool/call（只有
+            // tool/ptc-dispatch 事件），剪枝配不上对 → 回合结束后平铺在主回答
+            // 后面。直接跳过：子调用明细折叠在 root 的 cua_run_code 行里。
+            if (seq < 0 && callId.contains(':ptc:')) break;
             // Live echo (seq<0) whose durable twin already folded this pass
             // (tail refresh lands while _pendingEchoes still holds the
             // pre-execute copies): skip, or the call renders twice — folded
@@ -5169,7 +5197,10 @@ class WorkStore {
               // 只有 tool 行携带 callId（界面不读、不参与布局）：留给折叠域把
               // 工具行与后续结果/卡片配对。
               callId: callId.isEmpty ? null : callId,
-              argsText: _prettyJson(map?['arguments']),
+              argsText: _toolArgsText(
+                map?['name']?.toString() ?? '',
+                map?['arguments'],
+              ),
               seq: seq,
               // 需求 A4:工具行带 step 才能与同 step 的思考链归并成一个过程块。
               // live 回声(seq<0)缺 step 时取当前 stream 的 step——start 帧没带
@@ -5184,6 +5215,8 @@ class WorkStore {
                 map?['name']?.toString() ?? '',
                 map?['arguments'],
               ),
+              ptcCount:
+                  (map?['ptcCount'] as num?)?.toInt() ?? ptcCounts[callId],
             );
             toolRows[callId] = row;
             if (seq >= 0 && callId.isNotEmpty) durableToolCallIds.add(callId);
@@ -5226,6 +5259,7 @@ class WorkStore {
             if (callId == null || callId.isEmpty) {
               callId = msg is Map ? msg['toolCallId']?.toString() : null;
             }
+            if (seq < 0 && callId != null && callId.contains(':ptc:')) break;
             if (seq >= 0 && callId != null && callId.isNotEmpty) {
               durableToolResultIds.add(callId);
             }
@@ -5249,6 +5283,7 @@ class WorkStore {
             if (row != null) {
               row.toolOk = !failed;
               row.resultText = resultText;
+              row.ptcCount ??= (map?['ptcCount'] as num?)?.toInt();
               // 需求 A4:结果帧带 step,回填调用行(调用帧缺 step 时补上,
               // 已有非空 step 不覆盖——同一调用不会跨 step)。
               row.step ??= (map?['step'] as num?)?.toInt();
@@ -5716,6 +5751,7 @@ class WorkStore {
           final callId = d is Map<String, dynamic>
               ? (d['callId']?.toString() ?? '')
               : '';
+          if (callId.contains(':ptc:')) return true;
           return callId.isNotEmpty && durableToolCallIds.contains(callId);
         }
         if (type == 'tool/result') {
@@ -5736,8 +5772,8 @@ class WorkStore {
             }
           }
           return callId != null &&
-              callId.isNotEmpty &&
-              durableToolResultIds.contains(callId);
+              (callId.contains(':ptc:') ||
+                  (callId.isNotEmpty && durableToolResultIds.contains(callId)));
         }
         return false;
       });
@@ -6803,6 +6839,28 @@ class WorkStore {
       parts.add('出 ${(usage['outputTokens'] as num).toInt()}');
     }
     return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  /// 工具行参数摘要。`cua_run_code` 的 arguments 里 `code` 是整段 PTC 程序
+  /// （包含所有嵌套 CUA 命令与参数）——手机端只显示人类可读的 description
+  /// （子调用次数走 ptcCount 概览）。新 host 已在发送前剥掉 code，这里对旧
+  /// host 再剥一次。
+  String? _toolArgsText(String name, dynamic rawArgs) {
+    if (name == 'cua_run_code') {
+      try {
+        final decoded = rawArgs is String ? jsonDecode(rawArgs) : rawArgs;
+        if (decoded is Map) {
+          final rest = <String, dynamic>{};
+          decoded.forEach((k, v) {
+            if (k.toString() != 'code') rest[k.toString()] = v;
+          });
+          return _prettyJson(rest);
+        }
+      } catch (_) {
+        // fall through to the raw rendering
+      }
+    }
+    return _prettyJson(rawArgs);
   }
 
   String? _prettyJson(dynamic v) {

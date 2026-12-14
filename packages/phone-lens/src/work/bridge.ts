@@ -72,9 +72,78 @@ function isContextInjectionEvent(ev: any): boolean {
   return false;
 }
 
-function filterEvents(events: any[]): any[] {
+/**
+ * Strip the PTC program body (`code`) from a `cua_run_code` call's arguments
+ * before they ride to the phone: the code block embeds every nested CUA
+ * command and its parameters (often kilobytes), while the phone row only
+ * needs the human `description` (the nested-call count rides separately as
+ * ptcCount). Other tools pass through untouched.
+ */
+function sanitizeToolArguments(name: string, args: unknown): unknown {
+  if (name !== "cua_run_code") return args;
+  let obj: unknown = args;
+  if (typeof args === "string") {
+    try {
+      obj = JSON.parse(args);
+    } catch {
+      return args;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return args;
+  const rec = obj as Record<string, unknown>;
+  if (!("code" in rec)) return args;
+  const { code: _code, ...rest } = rec;
+  return typeof args === "string" ? JSON.stringify(rest) : rest;
+}
+
+/**
+ * Shape the durable event list before it rides to the phone (snapshots and
+ * history pages):
+ * - drop context-injection events (isContextInjectionEvent);
+ * - drop PTC dispatch detail events (`tool/ptc-dispatch` / `-start`): a
+ *   `cua_run_code` turn can emit hundreds of nested sub-calls — the phone only
+ *   renders the root tool row;
+ * - annotate each root `tool/call` with `ptcCount` (how many nested PTC
+ *   dispatches ran under it) and strip the `cua_run_code` program body from
+ *   its arguments, on a COPY — never mutating the raw journal rows.
+ */
+function prepareOutgoingEvents(events: any[]): any[] {
   if (!Array.isArray(events)) return [];
-  return events.filter(e => !isContextInjectionEvent(e));
+  // pass 1: count PTC sub-dispatches per root call
+  const counts = new Map<string, number>();
+  for (const ev of events) {
+    if (ev?.type !== "tool/ptc-dispatch-start") continue;
+    const rootCallId = ev?.data?.rootCallId;
+    if (typeof rootCallId === "string" && rootCallId) {
+      counts.set(rootCallId, (counts.get(rootCallId) ?? 0) + 1);
+    }
+  }
+  // pass 2: filter + annotate
+  const out: any[] = [];
+  for (const ev of events) {
+    if (isContextInjectionEvent(ev)) continue;
+    if (ev?.type === "tool/ptc-dispatch" || ev?.type === "tool/ptc-dispatch-start") continue;
+    if (ev?.type === "tool/call") {
+      const name = typeof ev?.data?.name === "string" ? ev.data.name : "";
+      const sanitized = sanitizeToolArguments(name, ev?.data?.arguments);
+      const callId = ev?.data?.callId;
+      const n = typeof callId === "string" ? counts.get(callId) : undefined;
+      const hasPtc = !!n && n > 0;
+      if (sanitized !== ev?.data?.arguments || hasPtc) {
+        out.push({
+          ...ev,
+          data: {
+            ...ev.data,
+            ...(sanitized !== ev?.data?.arguments ? { arguments: sanitized } : {}),
+            ...(hasPtc ? { ptcCount: n } : {}),
+          },
+        });
+        continue;
+      }
+    }
+    out.push(ev);
+  }
+  return out;
 }
 
 /**
@@ -336,6 +405,10 @@ export class WorkBridge {
   /** 需求5: child session id → parent session id (from subagent/start) so an
    *  `agent/status` flip on a child can be routed to the parent's directory. */
   private subagentParents = new Map<string, string>();
+  /** rootCallId → count of nested PTC sub-calls (`cua` under `cua_run_code`,
+   *  dsh 0.3.0) observed since the root's pre-execute; folded into the root
+   *  tool/result echo as ptcCount and deleted on root result. */
+  private ptcChildCounts = new Map<string, number>();
   /** sessionController service (lazily probed; null = not available yet). */
   private sc: any = null;
   /** Which service name the probe resolved the controller under. */
@@ -666,13 +739,35 @@ export class WorkBridge {
       const dPre = ctx.on?.(TOOL_PRE_EVENT, (exec: any, next: () => unknown) => {
         if (this.enabled()) {
           try {
-            const sid = agentSessionId(exec?.agent);
-            if (sid) {
-              this.forward(sid, {
-                type: "session_event",
-                sessionId: sid,
-                event: { type: "tool/call", seq: -1, time: Date.now(), data: { callId: exec.callId, name: exec.name, arguments: exec.arguments } },
-              });
+            // PTC nested sub-calls (dsh 0.3.0 cua_run_code → cua): they ride the
+            // same tool pipeline with callId "<root>:ptc:N" and/or a parent
+            // token. Only the root call becomes a phone timeline row — nested
+            // calls are counted per root (folded into the root result as
+            // ptcCount) instead of echoing hundreds of seq:-1 rows the App's
+            // durable-callId pruning can never match.
+            const rootCallId = typeof exec?.rootCallId === "string" && exec.rootCallId ? exec.rootCallId : "";
+            const isNested = !!exec?.parent || (rootCallId !== "" && rootCallId !== exec.callId);
+            if (isNested) {
+              if (rootCallId) this.ptcChildCounts.set(rootCallId, (this.ptcChildCounts.get(rootCallId) ?? 0) + 1);
+            } else {
+              this.ptcChildCounts.delete(exec.callId);
+              const sid = agentSessionId(exec?.agent);
+              if (sid) {
+                this.forward(sid, {
+                  type: "session_event",
+                  sessionId: sid,
+                  event: {
+                    type: "tool/call",
+                    seq: -1,
+                    time: Date.now(),
+                    data: {
+                      callId: exec.callId,
+                      name: exec.name,
+                      arguments: sanitizeToolArguments(exec.name, exec.arguments),
+                    },
+                  },
+                });
+              }
             }
           } catch (error) {
             // R10-08: silent swallows here hid forward breakages for days —
@@ -691,6 +786,13 @@ export class WorkBridge {
       const dRes = ctx.on?.(TOOL_RESULT_EVENT, (exec: any, result: any) => {
         if (!this.enabled()) return;
         try {
+          // same nested-call predicate as tools/pre-execute: sub-call results
+          // never echo (the root row carries their count via ptcCount)
+          const rootCallId = typeof exec?.rootCallId === "string" && exec.rootCallId ? exec.rootCallId : "";
+          const isNested = !!exec?.parent || (rootCallId !== "" && rootCallId !== exec.callId);
+          if (isNested) return;
+          const ptcCount = this.ptcChildCounts.get(exec.callId) ?? 0;
+          this.ptcChildCounts.delete(exec.callId);
           const sid = agentSessionId(exec?.agent);
           if (!sid) return;
           const failed = result?.isError === true;
@@ -713,6 +815,7 @@ export class WorkBridge {
                   isError: failed,
                 },
                 ...(failed ? { error: result.error } : {}),
+                ...(ptcCount > 0 ? { ptcCount } : {}),
               },
             },
           });
@@ -1416,6 +1519,8 @@ export class WorkBridge {
     for (const timer of this.subagentPushTimers.values()) clearTimeout(timer);
     this.subagentPushTimers.clear();
     this.subagentParents.clear();
+    // PTC sub-call tallies belong to the taps' execution epoch too
+    this.ptcChildCounts.clear();
     // 1.2.6: pending queue pushes die with the taps; revisions restart with a
     // clean slate on re-enable (a new execution epoch).
     for (const timer of this.queuePushTimers.values()) clearTimeout(timer);
@@ -3352,7 +3457,7 @@ export class WorkBridge {
       );
       const rec = (r ?? {}) as Record<string, any>;
       const rows = Array.isArray(rec.records) ? rec.records : [];
-      return { events: filterEvents(rows.map((x: any) => x?.event ?? x)), hasMore: !!rec.hasMore };
+      return { events: prepareOutgoingEvents(rows.map((x: any) => x?.event ?? x)), hasMore: !!rec.hasMore };
     } catch (error) {
       return { error: String(error) };
     }
@@ -3389,7 +3494,7 @@ export class WorkBridge {
         const plan = this.snapshotPlan(sinceSeq, rawEvents);
         // reset:true replays the FULL list — the sinceSeq cut must NOT be
         // re-applied on top of it (sinceRequested still rides in meta).
-        this.sendSnapshot(client, sessionId, filterEvents(rawEvents), lastSeq, false, plan.reset ? undefined : sinceSeq, {
+        this.sendSnapshot(client, sessionId, prepareOutgoingEvents(rawEvents), lastSeq, false, plan.reset ? undefined : sinceSeq, {
           reqId,
           kind: plan.kind,
           headSeq: lastSeq,
@@ -3411,7 +3516,7 @@ export class WorkBridge {
     }
     const lastSeq = r.events.length > 0 ? Number(r.events[r.events.length - 1]?.seq ?? 0) : 0;
     // degraded path: headSeq/approximations come from the FILTERED window
-    // (readHistory already applied filterEvents + the 200-row page cap);
+    // (readHistory already applied prepareOutgoingEvents + the 200-row page cap);
     // hasMore semantics stay with sendSnapshot — done is withheld while
     // hasMore so the phone keeps its "reading" state for follow-up pages.
     const plan = this.snapshotPlan(sinceSeq, r.events);

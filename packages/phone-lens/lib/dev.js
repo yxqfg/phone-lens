@@ -3465,9 +3465,87 @@ function isContextInjectionEvent(ev) {
 	}
 	return false;
 }
-function filterEvents(events) {
+/**
+
+* Strip the PTC program body (`code`) from a `cua_run_code` call's arguments
+
+* before they ride to the phone: the code block embeds every nested CUA
+
+* command and its parameters (often kilobytes), while the phone row only
+
+* needs the human `description` (the nested-call count rides separately as
+
+* ptcCount). Other tools pass through untouched.
+
+*/
+function sanitizeToolArguments(name, args) {
+	if (name !== "cua_run_code") return args;
+	let obj = args;
+	if (typeof args === "string") try {
+		obj = JSON.parse(args);
+	} catch {
+		return args;
+	}
+	if (!obj || typeof obj !== "object" || Array.isArray(obj)) return args;
+	const rec = obj;
+	if (!("code" in rec)) return args;
+	const { code: _code,...rest } = rec;
+	return typeof args === "string" ? JSON.stringify(rest) : rest;
+}
+/**
+
+* Shape the durable event list before it rides to the phone (snapshots and
+
+* history pages):
+
+* - drop context-injection events (isContextInjectionEvent);
+
+* - drop PTC dispatch detail events (`tool/ptc-dispatch` / `-start`): a
+
+*   `cua_run_code` turn can emit hundreds of nested sub-calls — the phone only
+
+*   renders the root tool row;
+
+* - annotate each root `tool/call` with `ptcCount` (how many nested PTC
+
+*   dispatches ran under it) and strip the `cua_run_code` program body from
+
+*   its arguments, on a COPY — never mutating the raw journal rows.
+
+*/
+function prepareOutgoingEvents(events) {
 	if (!Array.isArray(events)) return [];
-	return events.filter((e) => !isContextInjectionEvent(e));
+	const counts = new Map();
+	for (const ev of events) {
+		if (ev?.type !== "tool/ptc-dispatch-start") continue;
+		const rootCallId = ev?.data?.rootCallId;
+		if (typeof rootCallId === "string" && rootCallId) counts.set(rootCallId, (counts.get(rootCallId) ?? 0) + 1);
+	}
+	const out = [];
+	for (const ev of events) {
+		if (isContextInjectionEvent(ev)) continue;
+		if (ev?.type === "tool/ptc-dispatch" || ev?.type === "tool/ptc-dispatch-start") continue;
+		if (ev?.type === "tool/call") {
+			const name = typeof ev?.data?.name === "string" ? ev.data.name : "";
+			const sanitized = sanitizeToolArguments(name, ev?.data?.arguments);
+			const callId = ev?.data?.callId;
+			const n = typeof callId === "string" ? counts.get(callId) : void 0;
+			const hasPtc = !!n && n > 0;
+			if (sanitized !== ev?.data?.arguments || hasPtc) {
+				out.push({
+					...ev,
+					data: {
+						...ev.data,
+						...sanitized !== ev?.data?.arguments ? { arguments: sanitized } : {},
+						...hasPtc ? { ptcCount: n } : {}
+					}
+				});
+				continue;
+			}
+		}
+		out.push(ev);
+	}
+	return out;
 }
 /**
 
@@ -3797,6 +3875,12 @@ var WorkBridge = class WorkBridge {
 	
 	*  `agent/status` flip on a child can be routed to the parent's directory. */
 	subagentParents = new Map();
+	/** rootCallId → count of nested PTC sub-calls (`cua` under `cua_run_code`,
+	
+	*  dsh 0.3.0) observed since the root's pre-execute; folded into the root
+	
+	*  tool/result echo as ptcCount and deleted on root result. */
+	ptcChildCounts = new Map();
 	/** sessionController service (lazily probed; null = not available yet). */
 	sc = null;
 	/** Which service name the probe resolved the controller under. */
@@ -4117,21 +4201,28 @@ var WorkBridge = class WorkBridge {
 		try {
 			const dPre = ctx.on?.(TOOL_PRE_EVENT, (exec, next) => {
 				if (this.enabled()) try {
-					const sid = agentSessionId(exec?.agent);
-					if (sid) this.forward(sid, {
-						type: "session_event",
-						sessionId: sid,
-						event: {
-							type: "tool/call",
-							seq: -1,
-							time: Date.now(),
-							data: {
-								callId: exec.callId,
-								name: exec.name,
-								arguments: exec.arguments
+					const rootCallId = typeof exec?.rootCallId === "string" && exec.rootCallId ? exec.rootCallId : "";
+					const isNested = !!exec?.parent || rootCallId !== "" && rootCallId !== exec.callId;
+					if (isNested) {
+						if (rootCallId) this.ptcChildCounts.set(rootCallId, (this.ptcChildCounts.get(rootCallId) ?? 0) + 1);
+					} else {
+						this.ptcChildCounts.delete(exec.callId);
+						const sid = agentSessionId(exec?.agent);
+						if (sid) this.forward(sid, {
+							type: "session_event",
+							sessionId: sid,
+							event: {
+								type: "tool/call",
+								seq: -1,
+								time: Date.now(),
+								data: {
+									callId: exec.callId,
+									name: exec.name,
+									arguments: sanitizeToolArguments(exec.name, exec.arguments)
+								}
 							}
-						}
-					});
+						});
+					}
 				} catch (error) {
 					this.log("warn", `work tool/call forward failed: ${String(error)}`);
 				}
@@ -4145,6 +4236,11 @@ var WorkBridge = class WorkBridge {
 			const dRes = ctx.on?.(TOOL_RESULT_EVENT, (exec, result) => {
 				if (!this.enabled()) return;
 				try {
+					const rootCallId = typeof exec?.rootCallId === "string" && exec.rootCallId ? exec.rootCallId : "";
+					const isNested = !!exec?.parent || rootCallId !== "" && rootCallId !== exec.callId;
+					if (isNested) return;
+					const ptcCount = this.ptcChildCounts.get(exec.callId) ?? 0;
+					this.ptcChildCounts.delete(exec.callId);
 					const sid = agentSessionId(exec?.agent);
 					if (!sid) return;
 					const failed = result?.isError === true;
@@ -4167,7 +4263,8 @@ var WorkBridge = class WorkBridge {
 									content: Array.isArray(result?.content) ? result.content : [],
 									isError: failed
 								},
-								...failed ? { error: result.error } : {}
+								...failed ? { error: result.error } : {},
+								...ptcCount > 0 ? { ptcCount } : {}
 							}
 						}
 					});
@@ -4682,6 +4779,7 @@ var WorkBridge = class WorkBridge {
 		for (const timer of this.subagentPushTimers.values()) clearTimeout(timer);
 		this.subagentPushTimers.clear();
 		this.subagentParents.clear();
+		this.ptcChildCounts.clear();
 		for (const timer of this.queuePushTimers.values()) clearTimeout(timer);
 		this.queuePushTimers.clear();
 		this.queueRevisions.clear();
@@ -7151,7 +7249,7 @@ var WorkBridge = class WorkBridge {
 			const rec = r ?? {};
 			const rows = Array.isArray(rec.records) ? rec.records : [];
 			return {
-				events: filterEvents(rows.map((x) => x?.event ?? x)),
+				events: prepareOutgoingEvents(rows.map((x) => x?.event ?? x)),
 				hasMore: !!rec.hasMore
 			};
 		} catch (error) {
@@ -7173,7 +7271,7 @@ var WorkBridge = class WorkBridge {
 			const rawEvents = Array.isArray(full?.events) ? full.events : [];
 			const lastSeq$1 = rawEvents.length > 0 ? Number(rawEvents[rawEvents.length - 1]?.seq ?? 0) : 0;
 			const plan$1 = this.snapshotPlan(sinceSeq, rawEvents);
-			this.sendSnapshot(client, sessionId, filterEvents(rawEvents), lastSeq$1, false, plan$1.reset ? void 0 : sinceSeq, {
+			this.sendSnapshot(client, sessionId, prepareOutgoingEvents(rawEvents), lastSeq$1, false, plan$1.reset ? void 0 : sinceSeq, {
 				reqId,
 				kind: plan$1.kind,
 				headSeq: lastSeq$1,

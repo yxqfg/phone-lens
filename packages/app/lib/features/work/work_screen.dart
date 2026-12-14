@@ -8379,9 +8379,13 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
                       primary: false,
                       controller: _inner,
                       physics: const ClampingScrollPhysics(),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: _content(context, c, listenable),
+                      // 内层滚动时缓存整块内容 layer：滚动只平移 offset，
+                      // 不再重绘里面的长思考文本（超长文本见 _textBlock 分段）。
+                      child: RepaintBoundary(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: _content(context, c, listenable),
+                        ),
                       ),
                     ),
                   ),
@@ -8408,14 +8412,14 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             valueListenable: listenable,
             builder: (ctx, text, _) {
               _onStreamGrow(b.liveKey, text.length);
-              return text.isEmpty ? const SizedBox.shrink() : _text(text, c);
+              return text.isEmpty ? const SizedBox.shrink() : _textBlock(text, c);
             },
           ),
         );
       } else {
         for (final n in b.rows) {
           if (n.text.isEmpty) continue;
-          out.add(_text(n.text, c));
+          out.add(_textBlock(n.text, c));
         }
       }
       return out;
@@ -8432,7 +8436,7 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             valueListenable: partLive,
             builder: (ctx, text, _) {
               _onStreamGrow(part.liveKey, text.length);
-              return text.isEmpty ? const SizedBox.shrink() : _text(text, c);
+              return text.isEmpty ? const SizedBox.shrink() : _textBlock(text, c);
             },
           ),
         );
@@ -8442,7 +8446,7 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             .map((r) => r.text)
             .where((t) => t.isNotEmpty)
             .join('\n');
-        if (reasoning.isNotEmpty) out.add(_text(reasoning, c));
+        if (reasoning.isNotEmpty) out.add(_textBlock(reasoning, c));
       }
       for (final t in part.rows.where((r) => r.kind != 'reasoning')) {
         out.add(
@@ -8457,12 +8461,64 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
     return out;
   }
 
+  /// 超长文本分块阈值（字符）。单个 Text 上万字符时，Impeller 的 Paragraph
+  /// 纹理超大：内嵌滚动窗翻动时每帧重绘会非常卡（实测 2.6 万字的思考折叠框
+  /// 卡到翻不动）。按完整行切成小块、每块独立 RepaintBoundary，滚动只平移
+  /// layer 不重绘文本；块间行距与整段一致（不在行内切断换行）。
+  static const int _kTextChunkChars = 1200;
+
+  Widget _textBlock(String text, PLColors c) {
+    if (text.length <= _kTextChunkChars) return _text(text, c);
+    final chunks = <String>[];
+    final buf = StringBuffer();
+    var hasLine = false;
+    void flush() {
+      if (!hasLine) return;
+      chunks.add(buf.toString());
+      buf.clear();
+      hasLine = false;
+    }
+
+    for (final line in text.split('\n')) {
+      if (line.length > _kTextChunkChars) {
+        // 极端长行（整段无换行）：先冲刷当前段，再按字符硬切。
+        flush();
+        for (var i = 0; i < line.length; i += _kTextChunkChars) {
+          final end = i + _kTextChunkChars > line.length
+              ? line.length
+              : i + _kTextChunkChars;
+          chunks.add(line.substring(i, end));
+        }
+        continue;
+      }
+      if (hasLine && buf.length + line.length + 1 > _kTextChunkChars) {
+        flush();
+      }
+      if (hasLine) buf.write('\n');
+      buf.write(line);
+      hasLine = true;
+    }
+    flush();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final chunk in chunks)
+            RepaintBoundary(child: _textLine(chunk, c)),
+        ],
+      ),
+    );
+  }
+
+  Widget _textLine(String text, PLColors c) => Text(
+    text,
+    style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
+  );
+
   Widget _text(String text, PLColors c) => Padding(
     padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
-    child: Text(
-      text,
-      style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
-    ),
+    child: _textLine(text, c),
   );
 }
 
@@ -8533,6 +8589,7 @@ class _ToolRowState extends State<_ToolRow> {
           'query',
           'pattern',
           'url',
+          'description',
         ]) {
           final v = m[k];
           if (v is String && v.isNotEmpty) return v;
@@ -8614,6 +8671,16 @@ class _ToolRowState extends State<_ToolRow> {
                             fontFamily: 'monospace',
                           ),
                         ),
+                        if ((widget.item.ptcCount ?? 0) > 0) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            '${widget.item.ptcCount} 次',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                        ],
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(

@@ -11,7 +11,7 @@ import { PairingStore } from "./store/pairing.js";
 import { AppSettingsStore } from "./store/settings.js";
 import { startLensServer, type LensServerHandle } from "./server/http.js";
 import { ViewHub } from "./server/hub.js";
-import { buildPairingQr } from "./server/qr.js";
+import { buildPairingQr, globalIpv6Addresses } from "./server/qr.js";
 import { WorkBridge } from "./work/bridge.js";
 import type { AttachmentStoreLike } from "./inject/admit.js";
 import { lensDataDir } from "./paths.js";
@@ -392,6 +392,37 @@ export default class PhoneLens extends Service {
         // ASCII QR goes to the real stdout; prefixing it through the logger
         // would mangle the block characters.
         process.stdout.write(`\n[phone-lens] 手机扫码配对(或浏览器打开 http://127.0.0.1:${h.port}/view.html):\n${qr.ascii}\n[phone-lens] 备用地址: ${qr.urls.join("  ")}\n\n`);
+        // 1.3.7: remote (v2) pairing QR — explicit publicHost uses its own
+        // scheme/host/port rules (qr.ts); empty publicHost auto-generates an
+        // IPv6 direct (always http) QR when the host has a global IPv6 address.
+        if (qr.remotePayload) {
+          const r = config.remote;
+          const q = new URLSearchParams(qr.remotePayload.split("?")[1] ?? "");
+          const scheme = q.get("scheme") ?? r.scheme;
+          const payloadHost = q.get("host") ?? r.publicHost;
+          const payloadPort = q.get("port") ?? String(r.publicPort);
+          const displayHost = payloadHost.includes(":") ? `[${payloadHost}]` : payloadHost;
+          const listen = h.remotePort !== null ? `本机监听 ${r.host}:${h.remotePort}` : "远程接入面未启动";
+          process.stdout.write(`[phone-lens] 远程扫码配对(${listen}):\n${qr.remoteAscii ?? ""}\n[phone-lens] 远程地址: ${scheme}://${displayHost}:${payloadPort}\n\n`);
+        }
+        // 1.3.7: auto IPv6 direct warning / hints (remote enabled, no publicHost)
+        if (config.remote.enabled && !config.remote.publicHost) {
+          if (qr.remotePayload) {
+            const q = new URLSearchParams(qr.remotePayload.split("?")[1] ?? "");
+            const v6 = q.get("host") ?? "";
+            const port = q.get("port") ?? "";
+            process.stdout.write(`[phone-lens] 远程直连(IPv6, 未加密 http): http://[${v6}]:${port} —— 仅建议实验/可信网络；公网长期使用请配域名+TLS 反代并填写 remote.publicHost；若手机连不上，请在光猫/路由器和 Windows 防火墙放行 ${port} 入站\n`);
+          } else {
+            process.stdout.write(`[phone-lens] 未找到全局 IPv6 地址，跳过远程直连码\n`);
+          }
+          if (config.remote.host === "127.0.0.1" && globalIpv6Addresses().length > 0) {
+            process.stdout.write(`[phone-lens] 检测到公网 IPv6，但远程面仅监听 127.0.0.1；如需 IPv6 直连请把 remote.host 设为 "::"\n`);
+          }
+        }
+        // 1.3.7: virtual-network (EasyTier etc.) pairing QR
+        if (qr.virtualPayload) {
+          process.stdout.write(`[phone-lens] 虚拟网配对码(手机需接入同一虚拟网，如 EasyTier；手机 App 扫码即可，按局域网策略、可推流预览):\n${qr.virtualAscii ?? ""}\n[phone-lens] 虚拟网地址: http://${qr.virtualHost}:${config.server.port}\n\n`);
+        }
       })
       .catch((error: unknown) => {
         // the thrown message already names the full busy range when every

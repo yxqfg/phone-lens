@@ -192,6 +192,9 @@ window.__ModuleLoader__.load({
 .lm-qr img { width: 148px; height: 148px; image-rendering: pixelated; background: #fff; border-radius: 6px; }
 .lm-qr .code { font-size: 16px; letter-spacing: .18em; }
 .lm-qr .hint { font-size: 10px; color: #7d8da0; text-align: center; line-height: 1.45; }
+.lm-qr-tabs { display: flex; gap: 4px; width: 100%; }
+.lm-qr-tab { flex: 1; padding: 4px 2px; font-size: 11px; border-radius: 7px; background: #1f2937; border: 1px solid #2f3b48; color: #9fb0c3; cursor: pointer; }
+.lm-qr-tab.active { background: #2a5d8f; border-color: #3b7cb5; color: #fff; font-weight: 600; }
 .lm-qr-title { font-size: 13px; color: #dfe7ee; font-weight: 600; }
 .lm-qr a.lm-dl { display: block; margin-top: 4px; font-size: 11px; color: #3b7cb5; text-decoration: none; }
 .lm-qr a.lm-dl:hover { text-decoration: underline; }
@@ -253,7 +256,7 @@ window.__ModuleLoader__.load({
 .lm-seg { display: inline-flex; border: 1px solid var(--dsw-alias-border-l2, rgba(255,255,255,.14)); border-radius: 9px; overflow: hidden; }
 .lm-seg button { padding: 5px 12px; font-size: 12px; border: none; background: transparent; color: var(--dsw-alias-label-secondary, #9fb0c0); cursor: pointer; }
 .lm-seg button + button { border-left: 1px solid var(--dsw-alias-border-l1, rgba(255,255,255,.08)); }
-.lm-seg button.on { background: var(--dsw-alias-button-primary-fill, #3b82f6); color: #fff; }
+.lm-seg button.on { background: var(--dsw-alias-button-primary-fill, #3b82f6); color: var(--dsw-alias-label-primary-foreground, #fff); }
 .lm-seg button:not(.on):hover { color: var(--dsw-alias-label-primary, #e6edf5); }
 .fab-cam { display: inline-flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
 .fab-cam svg { display: block; width: 58%; height: 58%; }
@@ -421,6 +424,7 @@ window.__ModuleLoader__.load({
 			const [link, setLink] = useState("disconnected"); // disconnected | connecting | connected
 			const [fps, setFps] = useState(0);
 			const [qr, setQr] = useState(null);
+			const [qrTab, setQrTab] = useState("lan"); // 1.3.7: 二维码切换(局域网/虚拟网/远程)
 			const [, setTick] = useState(0); // 1s heartbeat: re-renders the QR countdown while pairing is visible
 			const [flash, setFlash] = useState("");
 			// last flash's kind: the recovery paths (stream back on / phone back
@@ -1098,8 +1102,10 @@ window.__ModuleLoader__.load({
 								// = some window is (frames are paused host-side, capture stays live)
 								camOn && !previewOff && !addMode && !streamPaused
 									? h("canvas", { ref: canvasRef, className: "lm-canvas", width: 360, height: 640 })
+									// addMode: 取景已暂停,不再渲染 220px 空占位框(二维码直接顶上来,
+									// 一行状态提示已经说明「取景已暂停」);其余预览不可用状态仍保留占位框
 									: addMode
-										? h("div", { className: "lm-preview-off" }, "添加新设备中，取景已暂停")
+										? null
 										: camOn && previewOff
 											? h("div", { className: "lm-preview-off" }, previewOffline ? "与手机的连接已中断(设备离线)" : "您在手机端已关闭预览功能")
 											: camOn && streamPaused
@@ -1191,7 +1197,10 @@ window.__ModuleLoader__.load({
 								h(
 									"div",
 									{ className: "lm-row" },
-									h("button", { className: "lm-btn primary", disabled: !camOn || previewOff, onClick: shoot }, "◉ 拍照并注入"),
+									// addMode 下取景已暂停、拍照不可用:第一格换成「返回主页」,不再保留失效的拍照钮
+									addMode
+										? h("button", { className: "lm-btn", onClick: exitAddMode }, "← 返回主页")
+										: h("button", { className: "lm-btn primary", disabled: !camOn || previewOff, onClick: shoot }, "◉ 拍照并注入"),
 									// 三态:未连接→刷新配对码;已连接→新增设备;新增设备中→刷新新码
 									h(
 										"button",
@@ -1204,32 +1213,67 @@ window.__ModuleLoader__.load({
 									),
 								),
 								!camOn || addMode
-									? h(
-											"div",
-											{ className: "lm-qr" },
-											addMode ? h("div", { className: "lm-qr-title" }, "添加新设备") : null,
-											qr && qr.pngDataUrl ? h("img", { src: qr.pngDataUrl, alt: "配对二维码" }) : h("div", { className: "hint" }, "二维码加载中…"),
-											qr ? h("div", { className: "code" }, qr.code) : null,
-											h(
-												"div",
-												{ className: "hint" },
-												addMode ? "用新手机扫码配对；配对成功后自动切换为活动设备" : "手机 App 扫码配对;或在 App 内手动输入",
-												h("br", null),
-												qr && qr.urls && qr.urls[0] ? `${qr.urls[0].replace("http://", "")}:${qr.code}` : "",
-												h("br", null),
-												qr
-													? (() => {
-															const s = Math.max(0, Math.floor((qr.expiresAt - Date.now()) / 1000));
-															return s > 0
-																? `有效期剩余 ${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")} · 到期自动更新`
-																: "已到期,正在自动更新…";
-														})()
-													: "",
-											),
-									h("a", { className: "lm-dl", href: "#", onClick: (e) => { e.preventDefault(); void openAppQr(); }, title: "弹出二维码,手机扫码下载" }, "手机还没装 App？点此扫码下载"),
-									// 扫码界面底部:退出新增设备模式,恢复当前活动设备的推流
-									addMode ? h("button", { className: "lm-btn", style: { width: "100%" }, onClick: exitAddMode }, "← 返回主页") : null,
-										)
+									? (() => {
+											const tabs = [];
+											if (qr && qr.pngDataUrl) tabs.push("lan");
+											if (qr && qr.virtualPngDataUrl) tabs.push("vpn");
+											if (qr && qr.remotePngDataUrl) tabs.push("remote");
+											const tab = tabs.includes(qrTab) ? qrTab : "lan";
+											const tabLabel = { lan: "局域网", vpn: "虚拟网", remote: "远程" };
+											let imgSrc = qr && qr.pngDataUrl;
+											let mainLine = addMode ? "用新手机扫码配对；配对成功后自动切换为活动设备" : "手机 App 扫码配对;或在 App 内手动输入";
+											let manual = qr && qr.urls && qr.urls[0] ? `${qr.urls[0].replace("http://", "")}:${qr.code}` : "";
+											let extraHint = "";
+											if (tab === "vpn") {
+												imgSrc = qr.virtualPngDataUrl;
+												mainLine = "手机接入同一虚拟网(EasyTier 等)后扫码即可";
+												manual = qr.virtualHost ? `${qr.virtualHost}:${port}:${qr.code}` : "";
+												extraHint = "按局域网处理，可推流预览";
+											} else if (tab === "remote") {
+												imgSrc = qr.remotePngDataUrl;
+												mainLine = "需在 App 开启「远程连接(实验)」后扫码";
+												manual = "";
+												extraHint = "远程模式不推流预览";
+											}
+											// addMode 紧凑布局:手动地址与补充说明合并一行,无「添加新设备」重复标题
+											const expiryText = qr
+												? (() => {
+														const s = Math.max(0, Math.floor((qr.expiresAt - Date.now()) / 1000));
+														return s > 0
+															? `有效期剩余 ${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")} · 到期自动更新`
+															: "已到期,正在自动更新…";
+													})()
+												: "";
+											const manualLine = addMode ? [manual, extraHint].filter(Boolean).join(" · ") : manual;
+											return h(
+													"div",
+													{ className: "lm-qr" },
+													tabs.length > 1
+														? h(
+																"div",
+																{ className: "lm-qr-tabs" },
+																tabs.map((t) => h("button", { key: t, className: "lm-qr-tab" + (tab === t ? " active" : ""), onClick: () => setQrTab(t) }, tabLabel[t])),
+															)
+														: null,
+													imgSrc ? h("img", { src: imgSrc, alt: "配对二维码" }) : h("div", { className: "hint" }, "二维码加载中…"),
+													qr ? h("div", { className: "code" }, qr.code) : null,
+													h(
+														"div",
+														{ className: "hint" },
+														mainLine,
+														manualLine ? h("br", null) : null,
+														manualLine,
+														!addMode && extraHint ? h("br", null) : null,
+														!addMode ? extraHint : null,
+														expiryText ? h("br", null) : null,
+														expiryText,
+													),
+													// 已连接手机时说明已经装过 App:addMode 下不再重复下载入口;首次配对仍保留
+													addMode
+														? null
+														: h("a", { className: "lm-dl", href: "#", onClick: (e) => { e.preventDefault(); void openAppQr(); }, title: "弹出二维码,手机扫码下载" }, "手机还没装 App？点此扫码下载"),
+												);
+										})()
 									: null,
 								// kind-flag styling, not string sniffing: "照片已注入输入框…"
 								// and friends don't start with "已" — judge by the
@@ -1237,9 +1281,11 @@ window.__ModuleLoader__.load({
 								// (kept in lockstep with the flash state, so it's current
 								// at render time)
 								h("span", { className: "lm-flash" + (flash ? (flashIsErr.current ? " err" : " ok") : "") }, flash),
-								h(
-									"div",
-									{ className: "lm-row" },
+								// addMode 是纯配对界面:收起「收到图片后…」设置入口与设置区,退出后恢复
+								!addMode
+									? h(
+											"div",
+											{ className: "lm-row" },
 															h("button", { className: "lm-btn", onClick: () => {
 																	const next = !settingsOpen;
 																	setSettingsOpen(next);
@@ -1249,8 +1295,9 @@ window.__ModuleLoader__.load({
 																		void saveAppSt({ saveToComposer: true, saveToFolder: false });
 																	}
 																} }, settingsOpen ? "▲ 收起" : "收到图片后…"),
-								),
-								settingsOpen
+										)
+									: null,
+								!addMode && settingsOpen
 									? h(
 											"div",
 											{ className: "lm-settings" },

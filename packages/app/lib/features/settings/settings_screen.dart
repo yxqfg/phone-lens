@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../../core/api.dart';
 import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
+import '../../core/quality_options.dart';
 import '../../core/update_check.dart';
 import '../../ui/background_art.dart';
 import '../../ui/theme_tokens.dart';
@@ -97,9 +98,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ListView(
             children: [
               ListTile(
-                leading: const Icon(Icons.computer_outlined),
+                leading: Icon(
+                  ((active?.isRemote ?? false) || (active?.virtualNet ?? false))
+                      ? Icons.public_outlined
+                      : Icons.computer_outlined,
+                ),
                 title: const Text('连接与配对'),
-                subtitle: Text(active == null ? '未配对任何电脑' : active.name),
+                subtitle: Text(
+                  active == null
+                      ? '未配对任何电脑'
+                      : (active.typeLabel != null
+                            ? '${active.name} · ${active.typeLabel}'
+                            : active.name),
+                ),
                 trailing: ValueListenableBuilder<LensLinkState>(
                   valueListenable: globalLink,
                   builder: (context, link, __) => Row(
@@ -117,7 +128,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: const Icon(Icons.photo_camera_outlined),
                 title: const Text('拍摄与上传'),
                 subtitle: Text(
-                  '画质:${qualityLabel(widget.store.uploadQuality)} · ${previewQualityLabel(widget.store.previewQuality)} · 裁剪 ${(widget.store.defaultCropRatio * 100).round()}%',
+                  '画质:${qualityLabel(widget.store.uploadQuality)} · 视频:${videoQualityEntry(widget.store.videoQuality).$2} · ${previewQualityLabel(widget.store.previewQuality)} · 裁剪 ${(widget.store.defaultCropRatio * 100).round()}%',
                 ),
                 trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
                 onTap: () => _pushSub(CaptureSettingsPage(store: widget.store)),
@@ -150,7 +161,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ListTile(
                 leading: const Icon(Icons.storage_outlined),
                 title: const Text('存储管理'),
-                subtitle: const Text('查看与清理本机缓存、下载与历史图片'),
+                subtitle: const Text('查看与清理本机缓存、下载与历史图片/视频'),
                 trailing: Icon(Icons.chevron_right, color: PLColors.of(context).textTertiary),
                 onTap: () => _pushSub(StorageSettingsPage(
                   store: widget.store,

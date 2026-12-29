@@ -1,17 +1,77 @@
 /** Shared vocabulary for the phone-lens host half. */
 
+/**
+ * Dedicated remote-access surface (1.3.7). Fully off by default: when
+ * `enabled` is false no second listener is created and every existing LAN /
+ * loopback path behaves exactly as before. When enabled it listens on its own
+ * socket (default 127.0.0.1:8792 — meant to sit behind a tunnel / reverse
+ * proxy) and NEVER grants the loopback privilege, so本机路由 (/qr.json、
+ * /view.html、/ws/view、/devices/remove …) stay unreachable there.
+ */
+export interface RemoteConfig {
+  /** Master switch; default false (no remote listener at all). */
+  enabled: boolean;
+  /**
+   * Local listen address for the remote surface (tunnel/reverse-proxy target).
+   * Default "127.0.0.1". IPv6 direct example: set "::" to listen dual-stack
+   * (remember to allow the port through the router/ONT and Windows firewall).
+   */
+  host: string;
+  /** Local listen port for the remote surface. */
+  port: number;
+  /**
+   * Public domain name; empty = auto IPv6 direct QR when the host has a global
+   * IPv6 address (scheme forced to http), else no remote QR is generated.
+   */
+  publicHost: string;
+  /** Public port; 0 = scheme default for domains (https 443 / http 80) or remote.port for IP/IPv6 direct. */
+  publicPort: number;
+  /** Scheme the public URL uses (ignored by the auto IPv6 direct QR, which is always http). */
+  scheme: "https" | "http";
+  /** Extra Host header domain names accepted on the remote surface. */
+  hostAllowlist: string[];
+  /** Trust X-Forwarded-For / CF-Connecting-IP for the pairing rate-limit key. */
+  trustProxy: boolean;
+}
+
+/**
+ * 1.3.7 P2P-only guard: queries EasyTier's CLI (`easytier-cli -p <rpcPortal>
+ * -o json peer`) and blocks clients that opt in (X-LM-P2P-Only / p2pOnly=1)
+ * when their peer `cost` is relay(N)/ring instead of p2p/Local.
+ */
+export interface P2pGuardConfig {
+  /** Master switch; default true. */
+  enabled: boolean;
+  /** EasyTier CLI executable; default "easytier-cli" (win32 retries cliPath + ".exe" on ENOENT). */
+  cliPath: string;
+  /** EasyTier RPC portal; default "127.0.0.1:15888". */
+  rpcPortal: string;
+  /** Poll interval after a successful refresh (ms, default 3000, min 500); failures back off to 15000. */
+  intervalMs: number;
+}
+
 /** Normalized plugin config (see cordis.patch.yml / config.ts defaults). */
 export interface LensConfig {
   server: { host: string; port: number };
   limits: {
     maxUploadBytes: number;
+    /** 1.3.7: independent cap for POST /upload-video (default 100 MiB). */
+    maxVideoUploadBytes: number;
     allowedTypes: string[];
     previewFrameMaxBytes: number;
     maxStoredUploads: number;
   };
-  pairing: { codeTtlMs: number };
+  pairing: {
+    codeTtlMs: number;
+    /** 1.3.7: extra virtual-network hosts for the virtual pairing QR (default []). */
+    extraHosts: string[];
+  };
   preview: { maxWidth: number; maxHeight: number; fps: number; jpegQuality: number };
   target: { mode: "latest" | "pinned"; pinnedSessionId: string | null };
+  /** 1.3.7: remote-access surface (default disabled). */
+  remote: RemoteConfig;
+  /** 1.3.7: P2P-only relay guard (default enabled). */
+  p2pGuard: P2pGuardConfig;
   /** Where the phone App APK can be fetched from (QR + fallback links). */
   app: { downloadUrl: string; giteeUrl: string; githubUrl: string };
 }
@@ -233,6 +293,10 @@ export interface WorkSessionSummary {
   blank?: boolean;
   /** Working directory of the session (grouping key on the phone). */
   cwd?: string;
+  /** dsh 0.4.0+（1.3.7 起可选）: 会话所属 workspace 的 registry id（多目录
+   *  workspace 的显式归属）。宿主从 workspaceRegistry 的 sessionIds 账户
+   *  反查；旧 host 不下发，App 回退按 cwd 分组。 */
+  workspaceId?: string;
   /** 1.2.3: the Agent preset the session was started with (dsh projection
    *  `agentPreset`: standard / ptc / minimal / cordis or a custom id).
    *  Omitted by older hosts and by list rows whose projection is missing —
@@ -240,16 +304,46 @@ export interface WorkSessionSummary {
   preset?: string;
 }
 
-/** One dialogue-content hit of `session_search` (1.2.5): the host's own
- *  sessionController.search returns {sessionId, snippet} only — title/cwd are
- *  joined from the session list so a phone row can render without a local
- *  session entry. */
+/** Semantic field a session-search excerpt came from (dsh 0.4.0
+ *  `SessionSearchField`). `title` matches live on the session title itself;
+ *  the others are dialogue/log content. */
+export type WorkSessionSearchField =
+  | "title"
+  | "prompt"
+  | "response"
+  | "thinking"
+  | "tool-call"
+  | "tool-result";
+
+/** Half-open UTF-16 range `[start, end)` inside the hit's `snippet` that
+ *  matched the query (dsh 0.4.0 searchStream emits exact indexes; the App
+ *  renders them directly, no client-side re-scan). */
+export interface WorkSessionSearchHighlight {
+  start: number;
+  end: number;
+}
+
+/** One dialogue-content hit of `session_search` (1.2.5). dsh 0.4.0
+ *  `searchStream` returns {sessionId, title?, field, snippet, highlights};
+ *  cwd is joined from the session list so a phone row can render without a
+ *  local session entry. Legacy dsh (0.3.x) `search` only returns
+ *  {sessionId, snippet} — field/highlights are then omitted. */
 export interface WorkSessionSearchHit {
   sessionId: string;
   title?: string;
   cwd?: string;
-  /** Best-match excerpt around the query (host truncates to 240 code points). */
+  /** Best-match excerpt around the query (dsh bounds it to ~160 code points). */
   snippet: string;
+  /** Semantic field of the excerpt (omitted on legacy hosts). */
+  field?: WorkSessionSearchField;
+  /** Exact query match ranges inside `snippet` (UTF-16 code units). */
+  highlights?: WorkSessionSearchHighlight[];
+  /** 1.4.0: dsh journal event seq (ctx.sessionSearch SessionSearchMatch.seq).
+   *  Present on within-session (`sessionId`) hits so the App can locate the
+   *  exact round; absent on cross-session / legacy hits. */
+  seq?: number;
+  /** 1.4.0: dsh event timestamp (ms) on within-session hits. */
+  time?: number;
 }
 
 /** One workspace row riding session_list.workspaces (contract A1): the desktop *  workspace-registry entity projected for phone-side grouping. `title` is
@@ -397,6 +491,11 @@ export interface WorkHelloCapabilities {
    *  them. Absent on legacy hosts: the phone keeps its local title/cwd-only
    *  filter and never sends the request. */
   sessionSearch?: boolean;
+  /** 1.4.0: `session_search` accepts `sessionId` for within-session search
+   *  (dsh 0.4.0 ctx.sessionSearch.searchSession) and returns hits carrying
+   *  `seq/time` for exact round locating + the search navigator. Absent on
+   *  legacy hosts: the App falls back to scanning its loaded events locally. */
+  sessionSearchWithin?: boolean;
   /** 需求5: `subagents_req` is served and `subagents` pushes are emitted. The
    *  phone only shows the subagent directory when this flag is present. */
   subagents?: boolean;
@@ -410,6 +509,13 @@ export interface WorkHelloCapabilities {
   /** 1.2.6: `queue_edit` preserves image/file attachment blocks (only the text
    *  block changes). */
   queueEditAttachments?: boolean;
+  /** 1.3.8: lightweight global `interaction_alert` broadcasts reach every
+   *  online connection (even when it is not subscribed to the session) so the
+   *  App can fire a system notification for a new approval/question card. */
+  interactionAlerts?: boolean;
+  /** 1.3.8: the 5-minute phone hold no longer locks the card — a lapsed card
+   *  stays answerable for the 30-minute grace window (`timedOut:true` marks it). */
+  interactionGrace?: boolean;
 }
 
 /** One image referenced by a pending queue item. Metadata only — the bytes stay
@@ -474,11 +580,18 @@ export type WorkServerMessage =
   | { type: "commands_changed" }
   // 1.2.5: answer to `session_search` — dialogue-content hits across sessions.
   // One item per session (best match), capped by the host's own search limit
-  // (dsh SESSION_SEARCH_RESULT_LIMIT = 20). title/cwd are host-joined from the
-  // session list so the phone can render rows for sessions it never opened
-  // (archived/subagent rows may be absent from the phone's own list).
-  // unavailable=true = the deployment does not mount dsh's sessionQuery
-  // provider (or the host is older): the phone falls back to local filtering.
+  // (dsh SESSION_SEARCH_RESULT_LIMIT = 20 for the first page; expanded=true
+  // opens dsh's larger bounded window, up to searchExpandedLimit = 100).
+  // title/cwd are host-joined from the session list so the phone can render
+  // rows for sessions it never opened.
+  // unavailable=true = no usable full-text index: the deployment's dsh doesn't
+  // mount/disable `ctx.sessionSearch` (dsh 0.4.0 done.available === false), the
+  // legacy provider rejected search, or the host is older. The phone falls back
+  // to local title/cwd filtering (and shows a hint when the query was sent).
+  // available/complete/indexState mirror dsh 0.4.0 searchStream's terminal
+  // `done` frame: complete=false means the index is still catching up (partial
+  // results), indexState = indexing/settled/failed. expanded/continuation echo
+  // the paging request (absence = first page).
   | {
       type: "session_search_result";
       reqId: string;
@@ -487,6 +600,15 @@ export type WorkServerMessage =
       hasMore: boolean;
       unavailable?: true;
       error?: string;
+      available?: boolean;
+      complete?: boolean;
+      indexState?: "indexing" | "settled" | "failed";
+      expanded?: true;
+      continuation?: true;
+      /** 1.4.0: echoed when this result answers a within-session search
+       *  (`session_search.sessionId`). */
+      sessionId?: string;
+      within?: true;
     }
   // 1.2.6: host-side pending queue snapshot for the subscribed session. Pushed
   // on subscribe (an empty queue is a deliberate clear, so it is pushed too),
@@ -577,6 +699,10 @@ export type WorkServerMessage =
         displayReason?: string;
         questionCount?: number;
         answerable?: boolean;
+        /** 1.3.8: the 5-minute phone hold has passed but the card is STILL
+         *  answerable during the 30-minute grace window (before the final
+         *  cutoff / desktop settle). Absent or false = inside the normal hold. */
+        timedOut?: boolean;
         expiresAt?: number;
       }[];
       interactionIds?: string[];
@@ -607,14 +733,35 @@ export type WorkServerMessage =
       displayReason?: string;
       /** question kind only: the model's prompts (single/multi select etc.) */
       questions?: WorkQuestionItem[];
-      // 需求4: false ONLY on a replayed card whose 5-minute phone hold already
-      // lapsed (expiredInteractions replay) — the App must render it
-      // read-only; the host refuses any answer for that id. Absent (or true)
-      // = a live card, answerable as usual.
+      // 需求4: false ONLY on a replayed card whose answer window lapsed and the
+      // final cutoff has passed (expiredInteractions replay) — the App must
+      // render it read-only; the host refuses any answer for that id. Absent
+      // (or true) = a live card, answerable as usual (1.3.8: a card whose
+      // 5-minute hold passed is still answerable and carries timedOut:true).
       answerable?: boolean;
+      /** 1.3.8: the 5-minute hold passed — still answerable during the
+       *  30-minute grace window; the App shows a warning + confirm before send. */
+      timedOut?: boolean;
     }
   // the request was settled (either end): phone tears down its card
   | { type: "approval_resolved"; sessionId: string; id: string; outcome?: string }
+  // 1.3.8: lightweight GLOBAL alert (sent to every online connection, even
+  // ones not subscribed to this session) so the App can fire a system
+  // notification. Deliberately carries no question text / tool args.
+  | {
+      type: "interaction_alert";
+      sessionId: string;
+      id: string;
+      kind: "approval" | "question";
+      toolName?: string;
+      questionCount?: number;
+      createdAt: number;
+      expiresAt: number;
+      timedOut?: boolean;
+    }
+  // 1.3.8: the alerted card is no longer answerable (settled / aborted /
+  // final cutoff). Sent globally so every device clears its notification.
+  | { type: "interaction_alert_resolved"; sessionId: string; id: string; outcome?: string }
   // the session was archived on the desktop while the phone sat in it — the
   // phone shows a persistent banner; sends get rejected with the same reason
   | { type: "session_archived"; sessionId: string }
@@ -693,11 +840,25 @@ export interface WorkSubagentRow {
 export type WorkClientMessage =
   | { type: "ping" }
   | { type: "session_list_req"; reqId: string }
-  // 1.2.5: dialogue-content search across sessions (user/assistant messages,
-  // surface=current). Delegated to the host's sessionController.search —
-  // read-only, never activates a matching cold session. The host cancels a
-  // client's previous in-flight search when a newer one arrives.
-  | { type: "session_search"; reqId: string; query: string }
+  // 1.2.5: dialogue-content search across sessions (dsh 0.4.0 searchStream:
+  // titles + user prompts + assistant responses + thinking + tool calls, read
+  // from dsh's own disposable FTS index; never activates a matching cold
+  // session). The host cancels a client's previous in-flight search when a
+  // newer one arrives. Paging (dsh 0.4.0): expanded=true requests the larger
+  // bounded window (100), seen skips already-delivered session ids,
+  // continuation marks a later page/retry of the same query.
+  // 1.4.0: sessionId = within-session search (the phone's search navigator).
+  // Uses dsh 0.4.0 ctx.sessionSearch.searchSession; hits carry exact event
+  // seq/time and are returned sorted by (seq, field). Omitted = cross-session.
+  | {
+      type: "session_search";
+      reqId: string;
+      query: string;
+      expanded?: boolean;
+      seen?: string[];
+      continuation?: boolean;
+      sessionId?: string;
+    }
   // subscribe / unsubscribe (empty sessionId = unsubscribe, normalized to null
   // on the host). sinceSeq (contract 3, optional): the snapshot baseline is
   // filtered to seq > sinceSeq — a phone that already holds durable rows
@@ -848,7 +1009,16 @@ export type WorkClientMessage =
   // renames a session. Validation mirrors dsh: trim + non-blank + exact-unique
   // across workspaces (dsh has no length/charset limit — do not invent one).
   // Fired from an explicit long-press on the group header, never automatically.
-  | { type: "work_rename_workspace"; reqId: string; workspaceId: string; title: string };
+  | { type: "work_rename_workspace"; reqId: string; workspaceId: string; title: string }
+  // 1.2.7: rename a SESSION from the phone — parity with the desktop context
+  // menu "重命名". Forwarded to the host's sessionController.rename
+  // ({sessionId, title}), which resolves the agent first (a cold session is
+  // revived), normalizes the title and appends a durable `session/title`
+  // event with source=user (it also pins the title against automatic
+  // regeneration). Empty/blank titles raise `session/title-invalid`; sessions
+  // have NO uniqueness rule (unlike workspaces). Fired from an explicit long
+  // press + dialog, never automatically (AGENTS.md #22).
+  | { type: "work_rename_session"; reqId: string; sessionId: string; title: string };
 
 /** One selectable permission tier inside the permission card (需求2). */
 export interface WorkPermissionOption {
@@ -895,5 +1065,6 @@ export const ERROR_CODES = {
   LOOPBACK_ONLY: "LOOPBACK_ONLY",
   BAD_HOST: "BAD_HOST",
   BAD_REQUEST: "BAD_REQUEST",
+  P2P_RELAY_BLOCKED: "P2P_RELAY_BLOCKED",
   INTERNAL: "INTERNAL",
 } as const;

@@ -185,6 +185,22 @@ class MainActivity : FlutterActivity() {
                     WorkNotifications.showSessionDone(this, sid, title, body, soundUri)
                     result.success(true)
                 }
+                "showInteraction" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val sid = args?.get("sessionId") as? String ?: ""
+                    val cardId = args?.get("cardId") as? String ?: ""
+                    val title = args?.get("title") as? String ?: "需要你处理"
+                    val body = args?.get("body") as? String ?: ""
+                    val soundUri = args?.get("soundUri") as? String
+                    WorkNotifications.showInteraction(this, sid, cardId, title, body, soundUri)
+                    result.success(true)
+                }
+                "cancelInteraction" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val cardId = args?.get("cardId") as? String ?: ""
+                    WorkNotifications.cancelInteraction(this, cardId)
+                    result.success(true)
+                }
                 "pickRingtone" -> {
                     if (pendingRingtonePick != null) {
                         result.error("BUSY", "a ringtone picker is already open", null)

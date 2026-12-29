@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 import '../../core/api.dart';
 import '../../core/work_cache.dart';
 import '../../core/work_socket.dart';
+import 'search_text.dart';
 
 /// One renderable row of the mirrored conversation.
 class WorkItem {
@@ -69,6 +70,12 @@ class WorkItem {
 
   /// durable seq this row came from (-1 for local/live echoes).
   int? seq;
+
+  /// tool rows only (1.4.0): durable seq of the paired `tool/result` event,
+  /// set when the result folds onto its call row. Search hits on the
+  /// `tool-result` field carry the result event's seq, so the locator maps
+  /// them back to this row. Orphan `(result)` rows already carry it as [seq].
+  int? resultSeq;
 
   /// user rows only: sending → sent → failed (optimistic rows only).
   String? sendState;
@@ -178,9 +185,11 @@ class WorkFileEdit {
 ///
 /// 两个具体形态,语义不同,**不可互相替代**(需求 A4 问题 2 修正):
 /// · [WorkProcessBlock] —— 思考链 + 工具调用,**可折叠**:有自己的展开态
-///   ([WorkStore.isBlockExpanded]),默认收起,主折叠收起时复位;
-/// · [WorkSecondaryOutput] —— 次级输出,**不可折叠**:没有展开态,只受最大
-///   的主折叠控制(主折叠收起即整体隐藏),自身默认带内嵌滑动窗口查看。
+///   ([WorkStore.isBlockExpanded]),默认收起,主折叠收起时复位;思考链文字
+///   保持纯文本(不渲染 Markdown/LaTeX);
+/// · [WorkSecondaryOutput] —— 次级输出(输出正文的一部分,展开后按
+///   Markdown/LaTeX 渲染):同样**可折叠**、默认收起、主折叠收起时复位;
+///   未展开时不构建内容(省解析/布局开销),只显示块头。
 /// 相邻的多个过程块(中间没有次级输出隔断)合并成一个过程块,详见
 /// [WorkProcessBlock.parts]。
 sealed class WorkSegment {
@@ -282,9 +291,11 @@ class WorkProcessBlock extends WorkSegment {
   }
 }
 
-/// 次级输出段:该 step 的次级输出正文。**不可折叠**——没有展开态,列在主
-/// 折叠里面,只被主折叠收起隐藏;自身内容完整、顺序正确、流式增量可用,渲染
-/// 侧放进内嵌滑动窗口(高度由 UI 决定)。
+/// 次级输出段:该 step 的次级输出正文(输出的一部分,展开后按
+/// Markdown/LaTeX 渲染)。**可折叠**——有自己的展开态
+/// ([WorkStore.isBlockExpanded]),默认收起、主折叠收起时复位;未展开时不
+/// 构建内容(省解析/布局开销),展开后放进内嵌滑动窗口(高度由 UI 决定)。
+/// 自身内容完整、顺序正确、流式增量可用。
 class WorkSecondaryOutput extends WorkSegment {
   const WorkSecondaryOutput({
     required super.id,
@@ -309,9 +320,9 @@ class WorkSecondaryOutput extends WorkSegment {
 }
 
 /// 过渡期兼容别名:上一轮的「可折叠块」单一类型。**不要再用同一个可折叠块
-/// 类型硬套两种语义**——次级输出已拆成 [WorkSecondaryOutput](不可折叠),
-/// 过程块是 [WorkProcessBlock](可折叠)。此别名仅为让尚未迁移的 UI 代码继续
-/// 编译。
+/// 类型硬套两种语义**——次级输出已拆成 [WorkSecondaryOutput](次级输出,
+/// 展开后 Markdown/LaTeX 渲染),过程块是 [WorkProcessBlock](思考链+工具)。
+/// 此别名仅为让尚未迁移的 UI 代码继续编译。
 @Deprecated('改用 WorkProcessBlock / WorkSecondaryOutput')
 class WorkBlock {
   const WorkBlock._(this._segment);
@@ -323,7 +334,7 @@ class WorkBlock {
   String get id => _segment.id;
   int? get step => _segment.step;
 
-  /// true = 过程块(思考链 + 工具调用,可折叠);false = 次级输出段(不可折叠)。
+  /// true = 过程块(思考链 + 工具调用);false = 次级输出段(Markdown 输出)。
   bool get process => _segment.process;
   List<WorkItem> get rows => _segment.rows;
   String? get liveKey => _segment.liveKey;
@@ -419,9 +430,9 @@ class WorkTurnGroup {
 
   /// 过渡期兼容别名(UI 侧迁移完成前的桥):旧代码按 `group.blocks` 读分层
   /// 内容,现在同一份数据在 [segments]。新代码一律用 [segments] +
-  /// `is WorkProcessBlock` / `is WorkSecondaryOutput` 判定形态——**次级输出
-  /// 段不可折叠**,不要再对它调 [WorkStore.isBlockExpanded] /
-  /// [WorkStore.setBlockExpanded](那两个方法对 `s*` id 一律 no-op)。
+  /// `is WorkProcessBlock` / `is WorkSecondaryOutput` 判定形态——两种段都
+  /// 可折叠,展开态走 [WorkStore.isBlockExpanded] / [WorkStore.setBlockExpanded]
+  /// (id 前缀 `p` / `s` 都受支持)。
   @Deprecated('改用 segments + WorkProcessBlock/WorkSecondaryOutput 形态判定')
   List<WorkSegment> get blocks => segments;
 
@@ -430,7 +441,7 @@ class WorkTurnGroup {
   List<WorkProcessBlock> get processBlocks =>
       segments.whereType<WorkProcessBlock>().toList(growable: false);
 
-  /// 过渡期兼容别名:[segments] 里不可折叠的次级输出段。
+  /// 过渡期兼容别名:[segments] 里的次级输出段。
   @Deprecated('改用 segments.whereType<WorkSecondaryOutput>()')
   List<WorkSecondaryOutput> get secondaryOutputs =>
       segments.whereType<WorkSecondaryOutput>().toList(growable: false);
@@ -704,6 +715,7 @@ class WorkSessionRow {
     this.running = false,
     this.blank = false,
     this.cwd,
+    this.workspaceId,
     this.preset,
   });
   String sessionId;
@@ -715,28 +727,188 @@ class WorkSessionRow {
   /// Working directory (host-side grouping key).
   String? cwd;
 
+  /// dsh 0.4.0+（1.3.7 起可选）: 会话所属 workspace 的 registry id。存在时
+  /// 分组优先按身份匹配（多目录 workspace 的 cwd 可能不等于主目录）；旧
+  /// host 不下发 → 回退按 [cwd] 匹配。
+  String? workspaceId;
+
   /// 1.2.3 Agent preset hint from session_list (usually absent — the
   /// authoritative read is the create ack / subscribe push / preset_req).
   String? preset;
 }
 
-/// 1.2.5: one dialogue-content hit from the host's `session_search`
-/// (delegated to dsh's sessionController.search — read-only, never activates
-/// the matching cold session). The host joins title/cwd from its own list so
-/// rows can render for sessions this phone never opened.
+/// 1.3.8: one UTF-16 highlight range `[start, end)` inside a content hit's
+/// snippet. dsh 0.4.0 `searchStream` emits exact indexes (host passes them
+/// through untouched); legacy hosts leave the list empty and the UI falls back
+/// to substring highlighting.
+class WorkContentHighlight {
+  const WorkContentHighlight({required this.start, required this.end});
+  final int start;
+  final int end;
+}
+
+/// 1.2.5 / 1.3.8: one dialogue-content hit from the host's `session_search`
+/// (delegated to dsh's session search — read-only, never activates the
+/// matching cold session). The host joins title/cwd from its own list so rows
+/// can render for sessions this phone never opened. dsh 0.4.0 also reports the
+/// semantic field the excerpt came from and exact highlight spans.
 class WorkContentHit {
   const WorkContentHit({
     required this.sessionId,
     this.title,
     this.cwd,
     this.snippet = '',
+    this.field,
+    this.highlights = const [],
+    this.seq,
+    this.time,
   });
   final String sessionId;
   final String? title;
   final String? cwd;
 
-  /// Best-match excerpt around the query (host truncates to 240 code points).
+  /// Best-match excerpt around the query (dsh bounds it to ~160 code points).
   final String snippet;
+
+  /// `title` / `prompt` / `response` / `thinking` / `tool-call` / `tool-result`;
+  /// null on legacy hosts (no field label shown).
+  final String? field;
+
+  /// Exact query-match spans within [snippet]; empty on legacy hosts.
+  final List<WorkContentHighlight> highlights;
+
+  /// 1.4.0: dsh journal event seq / timestamp — present on within-session
+  /// (`session_search.sessionId`) hits, absent on cross-session / legacy hits.
+  final int? seq;
+  final int? time;
+}
+
+/// 1.4.0: one within-session search match (dsh `sessionSearch.searchSession`
+/// or the local fallback scan). `seq` is the durable journal event seq; the
+/// same event can yield two matches (`thinking` + `response` on one
+/// `assistant/message`), so `(seq, field)` is the identity.
+class WorkSearchMatch {
+  const WorkSearchMatch({
+    required this.seq,
+    required this.field,
+    this.time,
+    this.snippet = '',
+    this.highlights = const [],
+  });
+  final int seq;
+  final String field;
+  final int? time;
+  final String snippet;
+  final List<WorkContentHighlight> highlights;
+}
+
+/// 1.4.0: session search-navigator state. Tapping a content hit opens the
+/// session and replaces the normal round rail with a top bar (`x/N`, prev /
+/// next, exit). Null = normal round mode.
+class WorkSessionSearchNavState {
+  const WorkSessionSearchNavState({
+    required this.sessionId,
+    required this.query,
+    this.initialField,
+    this.initialSnippet,
+    this.initialSeq,
+    this.matches = const [],
+    this.index = 0,
+    this.loading = true,
+    this.localFallback = false,
+    this.complete = true,
+    this.truncated = false,
+    this.error,
+    this.unresolved = false,
+  });
+
+  final String sessionId;
+  final String query;
+
+  /// The cross-session hit that opened this navigator — used to pick the
+  /// initial match when the within-session result lands (seq if present,
+  /// otherwise field + snippet).
+  final String? initialField;
+  final String? initialSnippet;
+  final int? initialSeq;
+
+  final List<WorkSearchMatch> matches;
+
+  /// 0-based current match; -1 = no content match (e.g. title-only hit).
+  final int index;
+
+  /// Waiting for the within-session result (or the local fallback scan).
+  final bool loading;
+
+  /// Legacy host (no `sessionSearchWithin`) or within-search failed — the
+  /// matches came from scanning locally loaded events.
+  final bool localFallback;
+
+  /// Index covered the whole session (false while dsh is still indexing).
+  final bool complete;
+
+  /// Host capped the list (hasMore) — the bar shows `N+`.
+  final bool truncated;
+
+  /// Notice shown on the bar (timeout / fallback hint).
+  final String? error;
+
+  /// The current match could not be located in the loaded item list (e.g.
+  /// compacted / fork seq mismatch / beyond history).
+  final bool unresolved;
+
+  WorkSearchMatch? get current =>
+      index >= 0 && index < matches.length ? matches[index] : null;
+
+  bool get empty => !loading && matches.isEmpty;
+
+  /// Opened from a title hit and there is no content match to jump to.
+  bool get titleOnly =>
+      !loading && matches.isEmpty && initialField == 'title';
+
+  WorkSessionSearchNavState copyWith({
+    List<WorkSearchMatch>? matches,
+    int? index,
+    bool? loading,
+    bool? localFallback,
+    bool? complete,
+    bool? truncated,
+    String? error,
+    bool? unresolved,
+  }) {
+    return WorkSessionSearchNavState(
+      sessionId: sessionId,
+      query: query,
+      initialField: initialField,
+      initialSnippet: initialSnippet,
+      initialSeq: initialSeq,
+      matches: matches ?? this.matches,
+      index: index ?? this.index,
+      loading: loading ?? this.loading,
+      localFallback: localFallback ?? this.localFallback,
+      complete: complete ?? this.complete,
+      truncated: truncated ?? this.truncated,
+      error: error ?? this.error,
+      unresolved: unresolved ?? this.unresolved,
+    );
+  }
+}
+
+int _searchFieldRank(String field) {
+  switch (field) {
+    case 'prompt':
+      return 0;
+    case 'thinking':
+      return 1;
+    case 'response':
+      return 2;
+    case 'tool-call':
+      return 3;
+    case 'tool-result':
+      return 4;
+    default:
+      return 5;
+  }
 }
 
 /// Content-search UI state for the ONE active query. `query` echoes what the
@@ -748,21 +920,60 @@ class WorkContentSearchState {
     this.query = '',
     this.items = const [],
     this.searching = false,
+    this.loadingMore = false,
     this.hasMore = false,
+    this.expanded = false,
     this.unavailable = false,
+    this.available = true,
+    this.complete = true,
+    this.indexState,
     this.error,
   });
   final String query;
   final List<WorkContentHit> items;
+
+  /// First-page query (debounce/in-flight): header spinner, empty state hidden.
   final bool searching;
+
+  /// "加载更多" page request in flight: existing items stay visible.
+  final bool loadingMore;
   final bool hasMore;
 
-  /// The deployment does not mount dsh's sessionQuery provider (or the host
-  /// is older): content search is not available, local filtering still works.
+  /// The larger bounded window (dsh `expanded: true`, up to 100 sessions) has
+  /// been requested for the current query; `hasMore` then means "narrow the
+  /// query" rather than "load another page".
+  final bool expanded;
+
+  /// The host launched a search but no usable full-text index exists (dsh
+  /// `done.available === false`, provider disabled, or an old host): content
+  /// search degrades to local title/cwd filtering; the UI shows a hint.
   final bool unavailable;
+
+  /// Index served this result (dsh `done.available`); false on legacy hosts
+  /// that don't report it — kept distinct from [unavailable].
+  final bool available;
+
+  /// Index covered all stored sessions (dsh `done.complete`); false while the
+  /// index is still building/restoring, i.e. results may be partial.
+  final bool complete;
+
+  /// `indexing` / `settled` / `failed` while [complete] is false.
+  final String? indexState;
+
   final String? error;
 
   bool get active => query.isNotEmpty;
+
+  /// A "加载更多" action is offered while the first page has more hits and the
+  /// expanded window has not been requested yet.
+  bool get canLoadMore =>
+      active &&
+      hasMore &&
+      !expanded &&
+      !searching &&
+      !loadingMore &&
+      !unavailable &&
+      error == null;
 }
 
 /// 需求 A6:一次「会话完成」事件(契约 #3)。连续两次 session_list 之间同一/// sessionId 的 running 由 true→false 时由 [WorkStore.sessionDoneEvents] 发出
@@ -781,6 +992,34 @@ class WorkSessionDoneEvent {
   /// registry title → cwd basename → 「未分组」。
   final String workspaceTitle;
   final String? cwd;
+  final DateTime at;
+}
+
+/// 1.3.8:一次「审批/提问卡到达」事件(通知层订阅)——只带身份与摘要,不含
+/// 问题正文/工具参数。两个来源:订阅会话里的 `approval_request`(活卡),以及
+/// 未订阅会话时 host 的全局 `interaction_alert` 轻量广播。
+class WorkInteractionAlertEvent {
+  WorkInteractionAlertEvent({
+    required this.sessionId,
+    required this.cardId,
+    required this.kind,
+    this.toolName,
+    this.questionCount,
+    this.sessionTitle,
+    required this.workspaceTitle,
+    required this.at,
+  });
+  final String sessionId;
+  final String cardId;
+
+  /// 'approval' | 'question'
+  final String kind;
+  final String? toolName;
+  final int? questionCount;
+  final String? sessionTitle;
+
+  /// registry title → cwd basename → 「未分组」。
+  final String workspaceTitle;
   final DateTime at;
 }
 
@@ -919,6 +1158,7 @@ class WorkApproval {
     this.displayReason,
     this.questionCount,
     this.answerable,
+    this.timedOut = false,
     this.expiresAt,
   });
   final String id;
@@ -936,6 +1176,10 @@ class WorkApproval {
   /// 代答(只读镜像);true = 本机可答 —— 此时真卡片应经 approval_request
   /// 落在 [WorkStore.pendingRequests],这里只作镜像。
   final bool? answerable;
+
+  /// 1.3.8:5 分钟应答窗已过,但仍在 30 分钟宽限期内可答(真卡走
+  /// approval_request 的 timedOut,本字段供 approval_state 对账/只读镜像用)。
+  final bool timedOut;
 
   /// host 侧到期毫秒时间戳;null = host 未给。
   final int? expiresAt;
@@ -963,6 +1207,7 @@ class WorkInteraction {
     this.displayReason,
     this.questions = const [],
     this.answerable,
+    this.timedOut = false,
   });
   final String id;
 
@@ -980,6 +1225,10 @@ class WorkInteraction {
   /// 需求4:null = 可答(默认);false = 手机腿已超时,真卡片降级只读态
   /// (answerApproval/answerQuestion 收到「已超时关闭」时本端就地翻转)。
   bool? answerable;
+
+  /// 1.3.8:5 分钟应答窗已过但仍在宽限期内可答(host 重放/approval_state
+  /// 会同步)。UI 用它在卡上加「已超时,仍可作答」提示 + 提交前确认。
+  bool timedOut = false;
 
   /// Local state: this phone already sent an answer (button stays visible but
   /// disabled until approval_resolved arrives).
@@ -1505,6 +1754,18 @@ class WorkStore {
       StreamController<WorkSessionDoneEvent>.broadcast();
   Stream<WorkSessionDoneEvent> get sessionDoneEvents => _sessionDone.stream;
 
+  /// 1.3.8:审批/提问卡到达事件流(通知层订阅)。
+  final StreamController<WorkInteractionAlertEvent> _interactionAlert =
+      StreamController<WorkInteractionAlertEvent>.broadcast();
+  Stream<WorkInteractionAlertEvent> get interactionAlertEvents =>
+      _interactionAlert.stream;
+
+  /// 1.3.8:卡片已结算/失效(phone 作答成功、approval_resolved/alert_resolved、
+  /// approval_state 对账移除、离开会话/detach)——通知层据此取消系统提醒。
+  final StreamController<String> _interactionSettled =
+      StreamController<String>.broadcast();
+  Stream<String> get interactionSettledEvents => _interactionSettled.stream;
+
   final ValueNotifier<String?> subscribedId = ValueNotifier(null);
   final ValueNotifier<bool> loadingSnapshot = ValueNotifier(false);
   final ValueNotifier<String?> snapshotError = ValueNotifier(null);
@@ -1742,9 +2003,6 @@ class WorkStore {
     _turnExpand.removeWhere(
       (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
     );
-    _planExposed.removeWhere(
-      (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
-    );
     _blockExpand.removeWhere(
       (k, _) => !_retainsLiveSession(_sidOfNamespacedKey(k)),
     );
@@ -1945,7 +2203,7 @@ class WorkStore {
   /// 需求 A4:块级展开态,键 `<sessionId>:<groupKey>#<blockId>`(占位组交接
   /// 时另有 `<sessionId>:t<turn>#<blockId>` 前缀供清态)。默认收起;主折叠
   /// 收起时由 [setTurnExpanded] 按两个前缀清空(契约 #2)。
-  /// **只存过程块**(`p<step>`)——次级输出段不可折叠,没有展开态。
+  /// **过程块(`p<step>`)与次级输出段(`s<step>`)都存**——两类块都可折叠。
   final Map<String, bool> _blockExpand = {};
 
   /// A local placeholder and its durable turn use different keys. Carry BOTH
@@ -1959,13 +2217,6 @@ class WorkStore {
     if (override == null) return;
     _turnExpand[toKey] = _turnExpand[toKey] ?? override;
   }
-
-  /// 问题 4：已判定「提问结束」而全量提升正文的回合（键与 [_turnExpand] 相同：
-  /// `<sessionId>:<groupKey>`）。粘性写：一旦该回合在提问待答期间被判定并
-  /// 提升，后续用户回答/模型续写的 refold 仍保持正文在组外，不会折回去
-  /// 闪烁。纯内存态——detach 清空、subscribe 按会话前缀过滤（同 [_turnExpand]
-  /// 的 S2-03 隔离教训）。
-  final Map<String, bool> _planExposed = {};
 
   /// Session-list group fold overrides (group key → user's manual
   /// open/closed), keys are the BARE group key (WorkStore.normPath cwd /
@@ -2002,10 +2253,29 @@ class WorkStore {
   /// the composer's stop button explains itself — nothing can reach the host.
   final ValueNotifier<bool> linkDown = ValueNotifier(false);
 
+  /// 1.3.7 autoSelect 结果报告（工作页横幅）：正在寻找 / 已自动切换 / 未找到。
+  /// setAutoSelectStatus 带自动清除定时器（成功 6s / 失败 8s）。
+  final ValueNotifier<String?> autoSelectStatus = ValueNotifier(null);
+  Timer? _autoSelectStatusTimer;
+  void _setAutoSelectStatus(String? msg, {Duration? clearAfter}) {
+    _autoSelectStatusTimer?.cancel();
+    _autoSelectStatusTimer = null;
+    autoSelectStatus.value = msg;
+    if (msg != null && clearAfter != null) {
+      _autoSelectStatusTimer = Timer(clearAfter, () {
+        if (autoSelectStatus.value == msg) autoSelectStatus.value = null;
+      });
+    }
+  }
+
   /// Mirrors WorkSocket.hostRefused (the live socket swaps on re-attach, so
   /// the UI can't hold the socket's notifier directly): 4003 = the PC side's
   /// beta switch is off, which deserves its own hint, not a generic "未连接".
   final ValueNotifier<bool> hostRefused = ValueNotifier(false);
+
+  /// Mirrors WorkSocket.relayBlocked (4009 relay-blocked)：仅 P2P 直连守卫
+  /// 检测到经中继转发而主动断开。UI 提示专用，不影响自动重连。
+  final ValueNotifier<bool> relayBlocked = ValueNotifier(false);
 
   /// Capability flags from the current host's work_hello. Empty on legacy
   /// hosts. Never infer these from the package version: a profile can contain
@@ -2020,6 +2290,12 @@ class WorkStore {
   /// title/cwd filter and never sends the request (no timeout, no error).
   bool get hostSupportsSessionSearch =>
       hostCapabilities.value['sessionSearch'] == true;
+
+  /// 1.4.0: the host serves within-session `session_search` (`sessionId`) and
+  /// returns event seq/time so the App can locate the exact round. Legacy
+  /// hosts omit it → the App scans its loaded durable events locally instead.
+  bool get hostSupportsSessionSearchWithin =>
+      hostCapabilities.value['sessionSearchWithin'] == true;
 
   /// Pending-queue protocol (host-side send queue): `work_hello.capabilities`
   /// carries `queue` / `queueResume` / `queueEditAttachments`. Legacy hosts
@@ -2057,15 +2333,28 @@ class WorkStore {
   /// OR a still-open turn group (thinking/tool gap between stream attempts).
   bool get modelBusy => agentRunning.value || turnOpen.value;
 
-  /// 1.2.5: content-search state for the session-list search box. One active
-  /// query at a time; `searching` drives the small spinner, `items` the
-  /// 内容匹配 section, `unavailable` the silent-degrade case.
+  /// 1.2.5 / 1.3.8: content-search state for the session-list search box. One
+  /// active query at a time; `searching` drives the small spinner, `items` the
+  /// 内容匹配 section, `loadingMore`/`expanded` the "加载更多" paging flow,
+  /// `unavailable`/`complete`/`indexState` the dsh 0.4.0 index status hints.
   final ValueNotifier<WorkContentSearchState> contentSearch =
       ValueNotifier(const WorkContentSearchState());
   Timer? _contentSearchDebounce;
   Timer? _contentSearchTimeout;
   int _contentSearchGen = 0;
   String? _contentSearchReqId;
+
+  /// The in-flight response is a "加载更多" page that must merge into the
+  /// visible items (rather than replace them). Cleared when the response lands.
+  bool _contentSearchAppending = false;
+
+  /// 1.4.0: session search-navigator state (see [WorkSessionSearchNavState]).
+  /// Null = normal round mode (the rail is shown as usual).
+  final ValueNotifier<WorkSessionSearchNavState?> contentSearchNav =
+      ValueNotifier(null);
+  Timer? _navSearchTimer;
+  int _navSearchGen = 0;
+  String? _navSearchReqId;
 
   /// Non-null = the session being viewed was archived on the desktop while
   /// the phone sat in it: persistent banner in the chat view, sends are
@@ -2087,6 +2376,9 @@ class WorkStore {
 
   String? _host;
   int _port = 0;
+  /// 当前绑定的 scheme（'http' 默认 / 'https' 远程，1.3.7）。换 scheme 即是
+  /// 换链路（ws:// vs wss://），attach 的配置比较必须带上它。
+  String _scheme = 'http';
 
   bool get isEnabled => _store?.workBetaEnabled ?? false;
 
@@ -2149,6 +2441,8 @@ class WorkStore {
     if (_socket != null &&
         _host == s.host &&
         _port == s.port &&
+        _scheme == s.scheme &&
+        _p2pOnly == globalP2pOnly &&
         s.deviceId == _deviceId &&
         s.token == _token) {
       return;
@@ -2161,6 +2455,8 @@ class WorkStore {
       ..addAll(_store?.workGroupExpand ?? {});
     _host = s.host;
     _port = s.port;
+    _scheme = s.scheme;
+    _p2pOnly = globalP2pOnly;
     _deviceId = s.deviceId;
     _token = s.token;
     // 需求6:serverKey 变化则切缓存目录并预热索引(fire-and-forget——未就绪
@@ -2169,6 +2465,7 @@ class WorkStore {
       host: s.host,
       port: s.port,
       deviceId: s.deviceId,
+      scheme: s.scheme,
     );
     if (_cacheServerKey != cacheKey) {
       _cacheServerKey = cacheKey;
@@ -2181,16 +2478,21 @@ class WorkStore {
     _socket = WorkSocket(
       host: s.host,
       port: s.port,
+      scheme: s.scheme,
       deviceId: s.deviceId,
       token: s.token,
       onFrame: _onFrame,
-    )..onDisconnected = _onLinkDown;
+    )
+      ..onDisconnected = _onLinkDown
+      ..beforeReconnect = _beforeWorkReconnect;
     _socket!.hostRefused.addListener(_syncHostRefused);
+    _socket!.relayBlocked.addListener(_syncRelayBlocked);
     _socket!.connect();
   }
 
   String _deviceId = '';
   String _token = '';
+  bool _p2pOnly = true;
 
   void _discardPendingProcessGroup(String requestId, {String? reason}) {
     final sid = subscribedId.value;
@@ -2256,18 +2558,30 @@ class WorkStore {
     _kickDebounce = null;
     linkDown.value = false;
     hostRefused.value = false;
+    relayBlocked.value = false;
+    _autoSelectStatusTimer?.cancel();
+    _autoSelectStatusTimer = null;
+    autoSelectStatus.value = null;
     hostCapabilities.value = {};
     // 1.2.5: 内容搜索状态随链路一起退役(在飞/防抖中的请求全部作废)。
     _contentSearchDebounce?.cancel();
     _contentSearchTimeout?.cancel();
     _contentSearchGen++;
     _contentSearchReqId = null;
+    _contentSearchAppending = false;
     contentSearch.value = const WorkContentSearchState();
+    // 1.4.0: 搜索导航随链路一起退役
+    _navSearchTimer?.cancel();
+    _navSearchTimer = null;
+    _navSearchGen++;
+    _navSearchReqId = null;
+    contentSearchNav.value = null;
     loadingSessions.value = false;
     sessionListError.value = null;
     loadingSnapshot.value = false;
     snapshotError.value = null;
     _socket?.hostRefused.removeListener(_syncHostRefused);
+    _socket?.relayBlocked.removeListener(_syncRelayBlocked);
     _socket?.dispose();
     _socket = null;
     subscribedId.value = null;
@@ -2281,6 +2595,10 @@ class WorkStore {
     processTail.value = ''; // 过程尾部预览同待遇全清
     _processTailTextStarted = false;
     agentRunning.value = false;
+    // 1.3.8:离开链路 → 取消这些卡残留的系统提醒(收不到后续 resolved 了)
+    for (final c in pendingRequests.value) {
+      _emitInteractionSettled(c.id);
+    }
     approvals.value = [];
     pendingRequests.value = [];
     archivedBanner.value = null;
@@ -2328,7 +2646,6 @@ class WorkStore {
     // detach resets EVERY in-memory fold state: expand overrides (also
     // retires any pre-namespace bare keys) and the live-turn marker.
     _turnExpand.clear();
-    _planExposed.clear();
     _liveTurn.clear();
     _liveReasoningByTurn.clear(); // 需求3:归档思维链随 detach 全清
     _liveReasoningSegments.clear();
@@ -2425,6 +2742,7 @@ class WorkStore {
   /// 这些键全部带 `<sessionId>:` 前缀,真正的清理发生在下一次 subscribe
   /// ([_clearProcessStateForSession] 按会话过滤)与 detach(全清)。
   void leaveSession() {
+    exitSearchNav();
     final sid = subscribedId.value;
     subscribedId.value = null;
     sessionPreset.value = null;
@@ -2632,7 +2950,7 @@ class WorkStore {
         // expiresAt)全部缺省容错 —— 旧 host 不带新字段时 answerable 保持
         // null(UI 显示「正在同步待办详情…」而非误判只读)。informationalPending
         // 随 approvals 写入经 _rederiveInformational 自动重算。
-        approvals.value = ((frame['pending'] as List<dynamic>? ?? []))
+        final approvalRows = ((frame['pending'] as List<dynamic>? ?? []))
             .whereType<Map<String, dynamic>>()
             .map(
               (p) => WorkApproval(
@@ -2647,12 +2965,30 @@ class WorkStore {
                 answerable: p['answerable'] is bool
                     ? p['answerable'] as bool
                     : null,
+                // 1.3.8:5 分钟窗已过但宽限期内仍可答 —— App 显示超时提示
+                timedOut: p['timedOut'] == true,
                 expiresAt: p['expiresAt'] is num
                     ? (p['expiresAt'] as num).toInt()
                     : null,
               ),
             )
             .toList();
+        approvals.value = approvalRows;
+        // 1.3.8:把 timedOut 同步到已经渲染的真卡上(5 分钟到点时 host 只推
+        // approval_state,不会再发新的 approval_request)。
+        final timedOutIds = {
+          for (final a in approvalRows)
+            if (a.answerable != false && a.timedOut) a.id,
+        };
+        var timedOutChanged = false;
+        for (final c in pendingRequests.value) {
+          final t = timedOutIds.contains(c.id);
+          if (c.timedOut != t) {
+            c.timedOut = t;
+            timedOutChanged = true;
+          }
+        }
+        if (timedOutChanged) pendingRequests.value = [...pendingRequests.value];
         // contract 4 reconciliation: when the frame carries the host's live
         // interaction ids, drop our settled cards the resolved broadcast
         // failed to reach us for. Old hosts omit the field — leave the cards.
@@ -2660,9 +2996,15 @@ class WorkStore {
           final live = (frame['interactionIds'] as List)
               .map((e) => e.toString())
               .toSet();
-          pendingRequests.value = pendingRequests.value
-              .where((c) => live.contains(c.id))
-              .toList();
+          final before = pendingRequests.value;
+          final after = before.where((c) => live.contains(c.id)).toList();
+          if (after.length != before.length) {
+            pendingRequests.value = after;
+            // 1.3.8:被对账移出的卡也通知通知层取消系统提醒
+            for (final c in before) {
+              if (!live.contains(c.id)) _emitInteractionSettled(c.id);
+            }
+          }
         }
         break;
       case 'approval_request':
@@ -2672,6 +3014,26 @@ class WorkStore {
       case 'approval_resolved':
         if (frame['sessionId'] != subscribedId.value) break;
         _ingestInteractionResolved(frame['id']?.toString() ?? '');
+        break;
+      case 'interaction_alert':
+        // 1.3.8:轻量全局提醒 —— host 发给「未订阅该会话」的连接(含会话
+        // 列表页/别的会话),不按 subscribedId 过滤;只触发系统通知,不建卡。
+        final alertSid = frame['sessionId']?.toString() ?? '';
+        final alertId = frame['id']?.toString() ?? '';
+        if (alertSid.isEmpty || alertId.isEmpty) break;
+        _emitInteractionAlert(
+          sessionId: alertSid,
+          cardId: alertId,
+          kind: frame['kind']?.toString() == 'question' ? 'question' : 'approval',
+          toolName: frame['toolName']?.toString(),
+          questionCount: frame['questionCount'] is num
+              ? (frame['questionCount'] as num).toInt()
+              : null,
+        );
+        break;
+      case 'interaction_alert_resolved':
+        // 1.3.8:全局结算(含未订阅会话的卡)——取消对应系统提醒
+        _emitInteractionSettled(frame['id']?.toString() ?? '');
         break;
       case 'session_archived':
         if (frame['sessionId'] != subscribedId.value) break;
@@ -3030,6 +3392,7 @@ class WorkStore {
                 running: r['running'] == true,
                 blank: r['blank'] == true,
                 cwd: r['cwd']?.toString(),
+                workspaceId: r['workspaceId']?.toString(),
                 preset: r['preset']?.toString(),
               ),
             )
@@ -3098,6 +3461,16 @@ class WorkStore {
 
   /// 通知文案的工作区名:registry title → cwd basename → 「未分组」。
   String _workspaceTitleFor(WorkSessionRow row) {
+    final wid = row.workspaceId;
+    if (wid != null && wid.isNotEmpty) {
+      for (final ws in workspaces.value) {
+        if (ws.workspaceId != wid) continue;
+        final t = ws.title?.trim() ?? '';
+        if (t.isNotEmpty) return t;
+        final base = cwdBaseName(ws.path);
+        if (base != null && base.isNotEmpty) return base;
+      }
+    }
     final cwd = row.cwd;
     if (cwd != null && cwd.isNotEmpty) {
       final key = normPath(cwd);
@@ -3130,10 +3503,12 @@ class WorkStore {
     }
   }
 
-  /// 1.2.5: dialogue-content search entry (the session-list search box calls
-  /// this on every change). Responsibilities kept HERE, not in the widget:
-  /// - <2 chars or a legacy host → clear state immediately (local title/cwd
-  ///   filtering is the UI's own job; no request, no error);
+  /// 1.2.5 / 1.3.8: dialogue-content search entry (the session-list search box
+  /// calls this on every change). Responsibilities kept HERE, not in the widget:
+  /// - empty query or a legacy host → clear state immediately (local title/cwd
+  ///   filtering is the UI's own job; no request, no error). Single-character
+  ///   queries ARE sent: dsh 0.4.0's FTS index matches CJK single chars and
+  ///   word fragments;
   /// - 400ms debounce + generation counter: a newer keystroke invalidates the
   ///   in-flight query (its late result must never overwrite the newer one);
   /// - the result frame is matched by reqId in [_onFrame]; a 12s watchdog
@@ -3144,8 +3519,9 @@ class WorkStore {
     _contentSearchDebounce?.cancel();
     _contentSearchTimeout?.cancel();
     final gen = ++_contentSearchGen;
-    if (q.length < 2 || !hostSupportsSessionSearch) {
-      // 短词/旧 host:整块内容搜索区不渲染(静默降级)——本地标题/目录过滤
+    _contentSearchAppending = false;
+    if (q.isEmpty || !hostSupportsSessionSearch) {
+      // 空词/旧 host:整块内容搜索区不渲染(静默降级)——本地标题/目录过滤
       // 仍由列表自己的 _query 完成。这里不能留下 query(否则 UI 会显示
       // 「没有匹配的对话内容」,把「不支持」误报成「没命中」)。
       contentSearch.value = const WorkContentSearchState();
@@ -3167,6 +3543,54 @@ class WorkStore {
     });
   }
 
+  /// 1.3.8: "加载更多" — request dsh 0.4.0's larger bounded window
+  /// (`expanded: true`) while skipping already-delivered session ids (`seen`).
+  /// Existing rows stay visible while the page is in flight; the response
+  /// merges into [contentSearch]. No-op unless a first page with hasMore is
+  /// on screen (old hosts never offer this action: they don't echo expanded).
+  void loadMoreContentSearch() {
+    final st = contentSearch.value;
+    if (!st.canLoadMore || !hostSupportsSessionSearch) return;
+    _contentSearchDebounce?.cancel();
+    _contentSearchTimeout?.cancel();
+    final gen = ++_contentSearchGen;
+    final reqId = _newReqId();
+    _contentSearchReqId = reqId;
+    _contentSearchAppending = true;
+    contentSearch.value = WorkContentSearchState(
+      query: st.query,
+      items: st.items,
+      hasMore: st.hasMore,
+      expanded: st.expanded,
+      available: st.available,
+      complete: st.complete,
+      indexState: st.indexState,
+      loadingMore: true,
+    );
+    _send({
+      'type': 'session_search',
+      'reqId': reqId,
+      'query': st.query,
+      'expanded': true,
+      'seen': [for (final it in st.items) it.sessionId],
+      'continuation': true,
+    });
+    _contentSearchTimeout = Timer(const Duration(seconds: 12), () {
+      if (gen != _contentSearchGen) return;
+      _contentSearchAppending = false;
+      contentSearch.value = WorkContentSearchState(
+        query: st.query,
+        items: st.items,
+        hasMore: st.hasMore,
+        expanded: st.expanded,
+        available: st.available,
+        complete: st.complete,
+        indexState: st.indexState,
+        error: '搜索超时，请检查电脑端连接',
+      );
+    });
+  }
+
   /// Clear the content-search state (empty box / leaving the list). Cancels
   /// the debounce and the watchdog; any late result frame is dropped by the
   /// reqId/gen checks.
@@ -3175,42 +3599,440 @@ class WorkStore {
     _contentSearchTimeout?.cancel();
     _contentSearchGen++;
     _contentSearchReqId = null;
+    _contentSearchAppending = false;
     contentSearch.value = const WorkContentSearchState();
+  }
+
+  /// 1.4.0: open a content-search hit in the conversation. Enters the session
+  /// (cold-safe [subscribe]), requests a within-session search carrying the
+  /// exact event seq (dsh `ctx.sessionSearch.searchSession`), and drives
+  /// [contentSearchNav]. Legacy hosts (no `sessionSearchWithin`), or a
+  /// within-search error/unavailable, fall back to scanning the locally loaded
+  /// durable events.
+  void openContentHit({required WorkContentHit hit, required String query}) {
+    final sid = hit.sessionId;
+    final q = query.trim();
+    _navSearchTimer?.cancel();
+    _navSearchTimer = null;
+    final gen = ++_navSearchGen;
+    _navSearchReqId = null;
+    final canWithin = hostSupportsSessionSearchWithin && q.isNotEmpty;
+    contentSearchNav.value = WorkSessionSearchNavState(
+      sessionId: sid,
+      query: q,
+      initialField: hit.field,
+      initialSnippet: hit.snippet,
+      initialSeq: hit.seq,
+      loading: true,
+      localFallback: !canWithin,
+    );
+    // Enter the session; same-session subscribe keeps the existing items and
+    // only asks for a delta, so calling it unconditionally is safe.
+    subscribe(sid);
+    if (!canWithin) {
+      runLocalSearchNav();
+      return;
+    }
+    final reqId = _newReqId();
+    _navSearchReqId = reqId;
+    _send({
+      'type': 'session_search',
+      'reqId': reqId,
+      'query': q,
+      'sessionId': sid,
+    });
+    _navSearchTimer = Timer(const Duration(seconds: 12), () {
+      if (gen != _navSearchGen) return;
+      final nav = contentSearchNav.value;
+      if (nav == null ||
+          nav.sessionId != sid ||
+          !nav.loading ||
+          nav.localFallback) {
+        return;
+      }
+      _navFallbackLocal(gen, nav, notice: '搜索超时，已改用本地匹配');
+    });
+  }
+
+  /// 1.4.0 fallback: scan the locally loaded durable events for the active
+  /// navigator's query. No-op unless the navigator is loading in local-fallback
+  /// mode; once the scan completes [WorkSessionSearchNavState.loading] flips
+  /// false and this is a no-op until a new navigator opens.
+  void runLocalSearchNav() {
+    final nav = contentSearchNav.value;
+    if (nav == null || !nav.localFallback || !nav.loading) return;
+    final matches = _scanLocalMatches(nav.query);
+    if (matches.isEmpty &&
+        loadingSnapshot.value &&
+        snapshotPhase.value != WorkSnapshotPhase.done) {
+      return; // wait for the snapshot; the UI retries when items land
+    }
+    if (matches.isEmpty &&
+        items.value.isEmpty &&
+        snapshotPhase.value != WorkSnapshotPhase.done &&
+        snapshotPhase.value != WorkSnapshotPhase.idle) {
+      return;
+    }
+    final index = matches.isEmpty ? -1 : _resolveInitialMatchIndex(nav, matches);
+    contentSearchNav.value = nav.copyWith(
+      matches: matches,
+      index: index,
+      loading: false,
+      complete: true,
+      truncated: false,
+      unresolved: false,
+    );
+  }
+
+  /// 1.4.0: move the search navigator to the previous/next match (wraps).
+  void stepSearchNav(int delta) {
+    final nav = contentSearchNav.value;
+    if (nav == null || nav.loading || nav.matches.isEmpty) return;
+    final n = nav.matches.length;
+    final base = nav.index < 0 ? 0 : nav.index;
+    final next = ((base + delta) % n + n) % n;
+    contentSearchNav.value = nav.copyWith(index: next, unresolved: false);
+  }
+
+  /// Pick a match directly (e.g. tapping an entry in the match sheet).
+  void setSearchNavIndex(int i) {
+    final nav = contentSearchNav.value;
+    if (nav == null || i < 0 || i >= nav.matches.length) return;
+    contentSearchNav.value = nav.copyWith(index: i, unresolved: false);
+  }
+
+  void markSearchNavUnresolved(bool v) {
+    final nav = contentSearchNav.value;
+    if (nav == null || nav.unresolved == v) return;
+    contentSearchNav.value = nav.copyWith(unresolved: v);
+  }
+
+  /// 1.4.0: leave the search navigator, STAYING in the current session — the
+  /// normal round rail comes back and the highlight clears.
+  void exitSearchNav() {
+    _navSearchTimer?.cancel();
+    _navSearchTimer = null;
+    _navSearchGen++;
+    _navSearchReqId = null;
+    if (contentSearchNav.value != null) {
+      contentSearchNav.value = null;
+    }
+  }
+
+  void _navFallbackLocal(
+    int gen,
+    WorkSessionSearchNavState nav, {
+    String? notice,
+  }) {
+    if (gen != _navSearchGen) return;
+    _navSearchTimer?.cancel();
+    _navSearchTimer = null;
+    _navSearchReqId = null;
+    contentSearchNav.value = nav.copyWith(
+      localFallback: true,
+      loading: true,
+      matches: const [],
+      index: 0,
+      error: notice,
+      complete: true,
+      truncated: false,
+      unresolved: false,
+    );
+    runLocalSearchNav();
+  }
+
+  void _ingestSearchNavResult(Map<String, dynamic> frame) {
+    _navSearchTimer?.cancel();
+    _navSearchTimer = null;
+    _navSearchReqId = null;
+    final nav = contentSearchNav.value;
+    if (nav == null) return;
+    final err = frame['error']?.toString();
+    if (frame['unavailable'] == true || (err != null && err.isNotEmpty)) {
+      _navFallbackLocal(_navSearchGen, nav, notice: err);
+      return;
+    }
+    final matches = <WorkSearchMatch>[];
+    final seen = <String>{};
+    for (final raw in frame['items'] as List<dynamic>? ?? const []) {
+      if (raw is! Map) continue;
+      final field = raw['field']?.toString() ?? '';
+      final seq = (raw['seq'] as num?)?.toInt();
+      if (field.isEmpty || seq == null || seq < 0) continue;
+      final key = '$seq|$field';
+      if (!seen.add(key)) continue;
+      final snippet = raw['snippet']?.toString() ?? '';
+      matches.add(
+        WorkSearchMatch(
+          seq: seq,
+          field: field,
+          time: (raw['time'] as num?)?.toInt(),
+          snippet: snippet,
+          highlights: _parseHighlightRanges(
+            raw['highlights'],
+            snippet.length,
+          ),
+        ),
+      );
+    }
+    matches.sort((a, b) {
+      final bySeq = a.seq.compareTo(b.seq);
+      if (bySeq != 0) return bySeq;
+      return _searchFieldRank(a.field).compareTo(_searchFieldRank(b.field));
+    });
+    final index = matches.isEmpty
+        ? -1
+        : _resolveInitialMatchIndex(nav, matches);
+    contentSearchNav.value = nav.copyWith(
+      matches: matches,
+      index: index,
+      loading: false,
+      complete: frame['complete'] != false,
+      truncated: frame['hasMore'] == true,
+      unresolved: false,
+    );
+  }
+
+  List<WorkContentHighlight> _parseHighlightRanges(
+    dynamic rawList,
+    int maxLength,
+  ) {
+    if (rawList is! List) return const [];
+    final out = <WorkContentHighlight>[];
+    for (final raw in rawList) {
+      if (raw is! Map) continue;
+      final start = (raw['start'] as num?)?.toInt();
+      final end = (raw['end'] as num?)?.toInt();
+      if (start != null &&
+          end != null &&
+          start >= 0 &&
+          end > start &&
+          end <= maxLength) {
+        out.add(WorkContentHighlight(start: start, end: end));
+      }
+    }
+    out.sort(
+      (a, b) => a.start != b.start
+          ? a.start.compareTo(b.start)
+          : a.end.compareTo(b.end),
+    );
+    return out;
+  }
+
+  int _resolveInitialMatchIndex(
+    WorkSessionSearchNavState nav,
+    List<WorkSearchMatch> matches,
+  ) {
+    if (matches.isEmpty) return -1;
+    final initSeq = nav.initialSeq;
+    final initField = nav.initialField;
+    if (initSeq != null) {
+      for (var i = 0; i < matches.length; i++) {
+        final m = matches[i];
+        if (m.seq == initSeq &&
+            (initField == null || m.field == initField)) {
+          return i;
+        }
+      }
+    }
+    String norm(String s) => s.replaceAll(RegExp(r'\s+'), '').trim();
+    final initSnippet = norm(nav.initialSnippet ?? '');
+    if (initSnippet.isNotEmpty) {
+      var best = -1;
+      var bestScore = -1;
+      for (var i = 0; i < matches.length; i++) {
+        final m = matches[i];
+        if (initField != null && m.field != initField) continue;
+        final s = norm(m.snippet);
+        if (s.isEmpty) continue;
+        if (s == initSnippet) return i;
+        if (s.contains(initSnippet) || initSnippet.contains(s)) {
+          final score = s.length < initSnippet.length
+              ? s.length
+              : initSnippet.length;
+          if (score > bestScore) {
+            bestScore = score;
+            best = i;
+          }
+        }
+      }
+      if (best >= 0) return best;
+    }
+    if (initField != null && initField != 'title') {
+      for (var i = 0; i < matches.length; i++) {
+        if (matches[i].field == initField) return i;
+      }
+    }
+    return 0;
+  }
+
+  /// 1.4.0 local fallback scan: rebuild search matches from the loaded durable
+  /// events. Mirrors the fields dsh's FTS indexes (prompt / response /
+  /// thinking / tool-call / tool-result); the exact seq comes from the event.
+  List<WorkSearchMatch> _scanLocalMatches(String query) {
+    final q = query.trim();
+    if (q.isEmpty) return const [];
+    final out = <WorkSearchMatch>[];
+    final seen = <String>{};
+    void addMatch(int seq, String field, String text, int? time) {
+      if (seq < 0 || text.isEmpty) return;
+      final ranges = workSearchQueryRanges(text, q);
+      if (ranges.isEmpty) return;
+      final key = '$seq|$field';
+      if (!seen.add(key)) return;
+      final first = ranges.first;
+      var start = first.start - 80;
+      if (start < 0) start = 0;
+      var end = first.end + 80;
+      if (end > text.length) end = text.length;
+      final snippet = text.substring(start, end);
+      final highlights = <WorkContentHighlight>[];
+      for (final r in ranges) {
+        if (r.end <= start || r.start >= end) continue;
+        final s = (r.start < start ? start : r.start) - start;
+        final e = (r.end > end ? end : r.end) - start;
+        if (e > s) highlights.add(WorkContentHighlight(start: s, end: e));
+      }
+      out.add(
+        WorkSearchMatch(
+          seq: seq,
+          field: field,
+          time: time,
+          snippet: snippet,
+          highlights: highlights,
+        ),
+      );
+    }
+
+    for (final ev in _pendingEvents) {
+      final type = ev['type']?.toString();
+      final seq = (ev['seq'] as num?)?.toInt() ?? -1;
+      if (seq < 0) continue;
+      final time = (ev['time'] as num?)?.toInt();
+      final data = ev['data'];
+      final map = data is Map ? data : null;
+      switch (type) {
+        case 'user/message':
+          {
+            final msg = (map?['message'] as Map?) ?? map;
+            final source = msg?['source'];
+            final sourceKind = source is Map
+                ? source['kind']?.toString()
+                : null;
+            if (sourceKind != null && sourceKind != 'user') break;
+            addMatch(seq, 'prompt', _messageText(msg), time);
+            break;
+          }
+        case 'assistant/message':
+        case 'assistant/attempt':
+          {
+            final msg = map?['message'];
+            addMatch(seq, 'response', _messageText(msg), time);
+            final thinking = _reasoningBlocks(msg).join('\n');
+            if (thinking.isNotEmpty) {
+              addMatch(seq, 'thinking', thinking, time);
+            }
+            break;
+          }
+        case 'tool/call':
+          {
+            final name = map?['name']?.toString() ?? '';
+            final raw = map?['arguments'];
+            final argText = raw is String
+                ? raw
+                : (raw == null ? '' : jsonEncode(raw));
+            final text = name.isEmpty
+                ? argText
+                : (argText.isEmpty ? name : '$name $argText');
+            addMatch(seq, 'tool-call', text, time);
+            break;
+          }
+        case 'tool/result':
+          {
+            final msg = map?['message'];
+            var text = _messageText(msg);
+            if (text.isEmpty) text = _prettyJson(msg) ?? '';
+            addMatch(seq, 'tool-result', text, time);
+            break;
+          }
+        default:
+          break;
+      }
+    }
+    out.sort((a, b) {
+      final bySeq = a.seq.compareTo(b.seq);
+      if (bySeq != 0) return bySeq;
+      return _searchFieldRank(a.field).compareTo(_searchFieldRank(b.field));
+    });
+    return out;
   }
 
   void _ingestSessionSearchResult(Map<String, dynamic> frame) {
     final reqId = frame['reqId']?.toString();
+    if (reqId != null && reqId == _navSearchReqId) {
+      _ingestSearchNavResult(frame);
+      return;
+    }
     if (reqId == null || reqId != _contentSearchReqId) {
       // late answer to a superseded query
       return;
     }
     _contentSearchTimeout?.cancel();
+    final appending = _contentSearchAppending;
+    _contentSearchAppending = false;
     final query = frame['query']?.toString() ?? contentSearch.value.query;
     if (frame['unavailable'] == true) {
       contentSearch.value = WorkContentSearchState(
         query: query,
         unavailable: true,
+        available: false,
       );
       return;
     }
-    final items = <WorkContentHit>[];
+    final pageItems = <WorkContentHit>[];
     for (final raw in frame['items'] as List<dynamic>? ?? const []) {
       if (raw is! Map) continue;
       final sid = raw['sessionId']?.toString() ?? '';
       if (sid.isEmpty) continue;
-      items.add(
+      final highlights = <WorkContentHighlight>[];
+      for (final rawRange in raw['highlights'] as List<dynamic>? ?? const []) {
+        if (rawRange is! Map) continue;
+        final start = (rawRange['start'] as num?)?.toInt();
+        final end = (rawRange['end'] as num?)?.toInt();
+        if (start != null && end != null && start >= 0 && end > start) {
+          highlights.add(WorkContentHighlight(start: start, end: end));
+        }
+      }
+      pageItems.add(
         WorkContentHit(
           sessionId: sid,
           title: raw['title']?.toString(),
           cwd: raw['cwd']?.toString(),
           snippet: raw['snippet']?.toString() ?? '',
+          field: raw['field']?.toString(),
+          highlights: highlights,
         ),
       );
+    }
+    final prev = contentSearch.value;
+    final items = <WorkContentHit>[];
+    if (appending && prev.query == query) {
+      items.addAll(prev.items);
+      final seen = {for (final it in items) it.sessionId};
+      for (final it in pageItems) {
+        if (seen.add(it.sessionId)) items.add(it);
+      }
+    } else {
+      items.addAll(pageItems);
     }
     contentSearch.value = WorkContentSearchState(
       query: query,
       items: items,
       hasMore: frame['hasMore'] == true,
+      expanded: frame['expanded'] == true,
+      available: frame['available'] != false,
+      complete: frame['complete'] != false,
+      indexState: frame['indexState']?.toString(),
       error: frame['error']?.toString(),
     );
   }
@@ -3369,6 +4191,84 @@ class WorkStore {
     return null;
   }
 
+  /// 1.2.7: rename one SESSION (`work_rename_session`, {sessionId, title} —
+  /// host types.ts / bridge handler / this sender stay byte-identical). The
+  /// host forwards to dsh's sessionController.rename → a durable
+  /// `session/title` event (source user; it also pins the title against
+  /// automatic regeneration). Sessions have NO uniqueness rule. Optimistic
+  /// like [renameWorkspace]: the row flips instantly; a failed ack rolls
+  /// back ONLY if the optimistic value is still in place (a concurrent
+  /// desktop rename / fresh session_list must not be clobbered). Returns
+  /// null on success, else the host's rejection reason.
+  Future<String?> renameSession(
+    String sessionId,
+    String title, {
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final id = sessionId.trim();
+    final next = title.trim();
+    if (id.isEmpty || next.isEmpty) return '会话名称不能为空';
+    WorkSessionRow? target;
+    for (final s in sessions.value) {
+      if (s.sessionId == id) {
+        target = s;
+        break;
+      }
+    }
+    if (target == null) return '会话不存在';
+    _replaceSessionTitle(id, next);
+    final res = await _request(
+      {'type': 'work_rename_session', 'sessionId': id, 'title': next},
+      timeout: timeout,
+      statusFrame: true,
+    );
+    if (res == null || res['ok'] != true) {
+      _restoreSessionTitle(id, target.title, onlyIfCurrent: next);
+      return res?['reason']?.toString() ?? '重命名会话超时，电脑端可能需要升级插件';
+    }
+    // The host echoes the title dsh actually stored (trimmed/normalized).
+    final serverTitle = res['title']?.toString().trim() ?? '';
+    if (serverTitle.isNotEmpty) _replaceSessionTitle(id, serverTitle);
+    return null;
+  }
+
+  void _replaceSessionTitle(String sessionId, String? title) {
+    sessions.value = [
+      for (final s in sessions.value)
+        if (s.sessionId == sessionId) _copySessionRow(s, title: title) else s,
+    ];
+  }
+
+  /// Rollback helper: restore [title] only while the row still carries the
+  /// optimistic [onlyIfCurrent] value (see [renameSession]).
+  void _restoreSessionTitle(
+    String sessionId,
+    String? title, {
+    required String onlyIfCurrent,
+  }) {
+    sessions.value = [
+      for (final s in sessions.value)
+        if (s.sessionId == sessionId && (s.title ?? '') == onlyIfCurrent)
+          _copySessionRow(s, title: title)
+        else
+          s,
+    ];
+  }
+
+  /// Copy-on-write row (the notifier needs a new list; rebuilding the touched
+  /// row keeps consumers that compare identities/stale instances honest).
+  WorkSessionRow _copySessionRow(WorkSessionRow s, {required String? title}) {
+    return WorkSessionRow(
+      sessionId: s.sessionId,
+      title: title,
+      updatedAt: s.updatedAt,
+      running: s.running,
+      blank: s.blank,
+      cwd: s.cwd,
+      preset: s.preset,
+    );
+  }
+
   void _replaceWorkspaceTitle(String workspaceId, String title) {
     workspaces.value = [
       for (final w in workspaces.value)
@@ -3411,6 +4311,20 @@ class WorkStore {
     final kind = frame['kind']?.toString() == 'question'
         ? 'question'
         : 'approval';
+    final answerable = frame['answerable'] is bool
+        ? frame['answerable'] as bool
+        : null;
+    final timedOut = frame['timedOut'] == true;
+    // 1.3.8:终态只读的重放卡(answerable:false)绝不进 pendingRequests——它由
+    // approval_state 的只读镜像渲染,进了这张表会被当成可答卡/真提问消费。
+    if (answerable == false) {
+      final list = pendingRequests.value.where((r) => r.id != id).toList();
+      if (list.length != pendingRequests.value.length) {
+        pendingRequests.value = list;
+      }
+      _emitInteractionSettled(id);
+      return;
+    }
     final questions = ((frame['questions'] as List<dynamic>? ?? []))
         .whereType<Map<String, dynamic>>()
         .map(
@@ -3434,29 +4348,81 @@ class WorkStore {
         )
         .where((q) => q.id.isNotEmpty && q.question.isNotEmpty)
         .toList();
+    final toolName = frame['toolName']?.toString();
+    final sid = frame['sessionId']?.toString() ?? subscribedId.value ?? '';
     final list = pendingRequests.value.where((r) => r.id != id).toList()
       ..add(
         WorkInteraction(
           id: id,
           kind: kind,
-          toolName: frame['toolName']?.toString(),
+          toolName: toolName,
           callId: frame['callId']?.toString(),
           reason: frame['reason']?.toString(),
           displayReason: frame['displayReason']?.toString(),
           questions: questions,
+          answerable: answerable,
+          timedOut: timedOut,
         ),
       );
     pendingRequests.value = list;
+    // 1.3.8:活卡到达 → 通知层(按 cardId 去重,重连/残留重放不会重复响)
+    _emitInteractionAlert(
+      sessionId: sid,
+      cardId: id,
+      kind: kind,
+      toolName: toolName,
+      questionCount: kind == 'question' ? questions.length : null,
+    );
   }
 
   /// Either end settled it — tear the card down (AGENTS.md #22 parity with
   /// the desktop: a card tapped twice must never double-fire).
   void _ingestInteractionResolved(String id) {
     if (id.isEmpty) return;
+    _emitInteractionSettled(id);
     final list = pendingRequests.value.where((r) => r.id != id).toList();
     if (list.length != pendingRequests.value.length) {
       pendingRequests.value = list;
     }
+  }
+
+  WorkSessionRow? _sessionRowFor(String sessionId) {
+    for (final r in sessions.value) {
+      if (r.sessionId == sessionId) return r;
+    }
+    return null;
+  }
+
+  /// 1.3.8:把「审批/提问卡到达」发给通知层(只带身份+摘要,不含内容)。
+  void _emitInteractionAlert({
+    required String sessionId,
+    required String cardId,
+    required String kind,
+    String? toolName,
+    int? questionCount,
+  }) {
+    if (sessionId.isEmpty || cardId.isEmpty) return;
+    if (_interactionAlert.isClosed) return;
+    final row = _sessionRowFor(sessionId);
+    _interactionAlert.add(
+      WorkInteractionAlertEvent(
+        sessionId: sessionId,
+        cardId: cardId,
+        kind: kind,
+        toolName: toolName,
+        questionCount: questionCount,
+        sessionTitle: row?.title,
+        workspaceTitle: row == null ? '未分组' : _workspaceTitleFor(row),
+        at: DateTime.now(),
+      ),
+    );
+  }
+
+  /// 1.3.8:卡片已结算/失效 → 通知层取消系统提醒。
+  void _emitInteractionSettled(String cardId) {
+    if (cardId.isEmpty) return;
+    if (_interactionSettled.isClosed) return;
+    _interactionSettled.add(cardId);
   }
 
   /// Allow/reject an approval card. Local-only optimistic: [WorkInteraction.answered]
@@ -3490,6 +4456,7 @@ class WorkStore {
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
+    _emitInteractionSettled(card.id);
     return WorkAnswerOutcome();
   }
 
@@ -3518,6 +4485,7 @@ class WorkStore {
     }
     card.answered = true;
     pendingRequests.value = [...pendingRequests.value];
+    _emitInteractionSettled(card.id);
     return WorkAnswerOutcome();
   }
 
@@ -3571,6 +4539,10 @@ class WorkStore {
       return;
     }
     final gen = ++_subscribeGen;
+    // 1.4.0: 切换会话时清掉上一次的搜索导航（同一会话重入/openContentHit
+    // 先写 nav 再 subscribe，sessionId 相同不会误清）。
+    final nav = contentSearchNav.value;
+    if (nav != null && nav.sessionId != sessionId) exitSearchNav();
     final previousSid = subscribedId.value;
     // 需求 A4 问题 7:先记保留集,再清保留集之外的 live 态——本会话(以及
     // 最近访问过的几个会话)的 live 回合/段/块 notifier 一律存活,重进后
@@ -3596,6 +4568,10 @@ class WorkStore {
     _processTailTextStarted = false;
     agentRunning.value = false;
     lastTurnEnd.value = null;
+    // 1.3.8:切会话即离开旧会话 → 取消旧卡残留的系统提醒
+    for (final c in pendingRequests.value) {
+      _emitInteractionSettled(c.id);
+    }
     approvals.value = [];
     pendingRequests.value = [];
     // 需求2:权限快照随切会话清空(会话命名空间规则同 currentModel——挂着的
@@ -3666,7 +4642,6 @@ class WorkStore {
     // ':'. _liveTurn is keyed by bare sessionId. 真正的淘汰走保留集
     // ([_clearLiveStateOutsideRetained],已在方法开头跑过)。
     _turnExpand.removeWhere((k, _) => !k.startsWith('$sessionId:'));
-    _planExposed.removeWhere((k, _) => !k.startsWith('$sessionId:'));
     // 需求3:归档思维链 key 是 `<sessionId>:t<turn>`,同前缀规则过滤(其他
     // 会话的条目随切会话死亡,本会话条目存活——与 _liveTurn 同哲学)。
     _liveReasoningByTurn.removeWhere((k, _) => !k.startsWith('$sessionId:'));
@@ -4468,10 +5443,88 @@ class WorkStore {
   /// which clears this again.
   void _onLinkDown() {
     linkDown.value = true;
+    // 已连接后掉线：autoSelect 立刻探测其他已配对电脑（首连失败走
+    // WorkSocket.beforeReconnect，见 _beforeWorkReconnect）。
+    unawaited(_maybeAutoSelectReceiver());
+  }
+
+  /// WorkSocket 定时重连前的钩子：前两次退避先自救（避免每次断线都触发
+  /// 3s×N 探测把重连拖慢），第 3 次起才尝试 autoSelect。
+  Future<bool> _beforeWorkReconnect(int attempt) async {
+    if (attempt < 3) return false;
+    return _maybeAutoSelectReceiver();
+  }
+
+  /// 「自动选择可用连接」的工作页分支（2026-12-27 需求5）：当前 receiver
+  /// 不可达时探测其他已配对电脑，命中则切 active + attach 重建 socket。
+  /// 取景页有同一套逻辑（共用 LensStore.pickReachableReceiver）；15 秒冷却
+  /// 防止两台都不可达时来回切换。返回 true = 已切换（本 socket 已被
+  /// attach 重建，调用方不要再重连自己）。
+  ///
+  /// 1.3.7 修复：切网后单次探测会落空且不再重试 → 改为窗口内重试（并行探测），
+  /// 并用 autoSelectStatus 给用户可见的寻找/成功/失败提示。
+  DateTime? _autoSelectCooldownUntil;
+  bool _autoSelecting = false;
+
+  Future<bool> _maybeAutoSelectReceiver() async {
+    final store = _store;
+    if (store == null || !store.autoSelect) return false;
+    if (_autoSelecting) return false;
+    if (store.servers().length < 2) return false;
+    final until = _autoSelectCooldownUntil;
+    if (until != null && DateTime.now().isBefore(until)) return false;
+    final current = store.server;
+    if (current == null) return false;
+    _autoSelecting = true;
+    var notifiedSearching = false;
+    try {
+      final hit = await store.pickReachableReceiverRetrying(
+        sharedLensApi.reachable,
+        isCancelled: () =>
+            _store != store ||
+            !store.autoSelect ||
+            store.server?.id != current.id ||
+            (_socket?.isConnected ?? false),
+        onRetryWait: () {
+          if (notifiedSearching || _store != store) return;
+          notifiedSearching = true;
+          _setAutoSelectStatus('当前电脑不可达，正在自动寻找可用连接…');
+        },
+      );
+      if (hit == null) {
+        if (_store == store &&
+            store.autoSelect &&
+            store.server?.id == current.id &&
+            !(_socket?.isConnected ?? false)) {
+          _setAutoSelectStatus(
+            '自动选择连接：未找到可用的已配对电脑',
+            clearAfter: const Duration(seconds: 8),
+          );
+        } else if (_store == store) {
+          _setAutoSelectStatus(null);
+        }
+        return false;
+      }
+      _autoSelectCooldownUntil = DateTime.now().add(const Duration(seconds: 15));
+      await store.setActive(hit.id);
+      attach(store); // host/port/token 变化 → 重建 socket（本实例随之 dispose）
+      linkDown.value = false;
+      _setAutoSelectStatus(
+        '已自动切换到 ${hit.name}${hit.typeLabel != null ? ' · ${hit.typeLabel}' : ''}',
+        clearAfter: const Duration(seconds: 6),
+      );
+      return true;
+    } finally {
+      _autoSelecting = false;
+    }
   }
 
   void _syncHostRefused() {
     hostRefused.value = _socket?.hostRefused.value ?? false;
+  }
+
+  void _syncRelayBlocked() {
+    relayBlocked.value = _socket?.relayBlocked.value ?? false;
   }
 
   /// Pull the newest tail events after a stream end / turn end / cancel, so
@@ -4680,13 +5733,15 @@ class WorkStore {
     // the row instead of appending a duplicate.
     final commandRowsByRid = <String, WorkItem>{};
     // Turn folding: tool calls + intermediate narration fold into a
-    // WorkTurnGroup behind a summary line. 问题 4 是窄修，不是桌面
-    // foldedReplies='all' 的完全对齐：普通回合在 turn/end 时把「所有有正文
-    // 且不含工具调用块的 assistant 消息」提升为答案（带 tool-call 的文本是
-    // 过程叙述，留在组内；一条纯文本都没有时回退「最后一条非空 note」，
-    // work_fold_test ④）；只有停在阻塞式提问 (ask_user_question — 卡片待答
-    // 期间 turn/end 不会到) 的回合，才由 _exposePlan 当场全量提升 assistant
-    // 正文，避免整段方案被折叠头吞掉。
+    // WorkTurnGroup behind a summary line. 答案口径（问题 4 之后的 0.4.0 修正）：
+    // 普通回合在 turn/end 时把「所有有正文且不含工具调用块的 assistant 消息」
+    // 提升为答案（带 tool-call 的文本是过程叙述，留在组内；一条纯文本都没有
+    // 时回退「最后一条非空 note」，work_fold_test ④）；停在阻塞式提问
+    // (ask_user_question) 的回合，额外把**与提问工具同 step** 的 assistant
+    // 正文（即提问时的方案/说明，带 tool-call 块）提升到组外，避免方案被
+    // 折叠头吞掉——但只限提问所在 step，回答续写后的 0.4.0 进度更新句
+    // （带 tool-call）仍留在组内折叠。两种判定都只依赖 durable 事件里的
+    // step（[_askSteps]），live 与冷加载/退出重进结果一致，不维护粘性内存态。
     WorkTurnGroup? current;
     final closedGroups = <WorkTurnGroup>[];
     // Loose rows folded while NO durable group was open (their turn/start
@@ -4724,38 +5779,41 @@ class WorkStore {
       g.endTime = endTime;
       _deriveFileEdits(g);
       _countCategories(g);
-      // 问题 4：先按提问/已判定粘性决定是否全量提升正文。提问阻塞的回合在
-      // 待答期间已被提升过——closeGroup（回答完、续写结束后的 turn/end）必须
-      // 延续同一归属，否则整段方案会在回合闭合瞬间折回组内。
-      _exposePlan(g);
-      final exposed = _planExposed[_turnExpandKey(g.key)] == true;
-      // 答案口径（2026-11-29 真机数据修正）：回合内**所有**「有正文且不含
-      // 工具调用块」的 assistant 消息都属于回答内容，全部提升到组外；带
-      // tool-call 的文本是过程叙述，留在组内折叠。
+      // 答案口径（2026-11-29 真机数据修正 + 2026-12-29 0.4.0 进度更新修正）：
+      // 回合内**所有**「有正文且不含工具调用块」的 assistant 消息都属于回答
+      // 内容，全部提升到组外；带 tool-call 的文本是过程叙述，留在组内折叠。
+      // 唯一例外：与提问工具同 step 的 assistant 正文（提问随附的方案/说明，
+      // 带 tool-call）也提升——只认 ask step，不按「粘性全量提升」把回答续写
+      // 后的进度句一起搬出（0.4.0 progress-updates 让每步都有进度句，旧的全量
+      // 粘性逻辑会把它们全平铺成顶层气泡，即用户报的「有时不折叠」）。
       // 不再采用桌面 latestAnswer 的「只看最后一个 step」：真实长任务里模型
       // 常「先给结论（step18，9458 字）→ 调工具收尾（step19）→ 再说一句
       // 结束语（step20，170 字）」，只取最后一步会让收起态只剩结束语，真正
       // 的结论被折进过程组（手机窄屏尤其致命）。
-      // 两处例外：
-      // 1) exposed（问题 4 全量提升）完全沿用旧路径，此规则不参与；
-      // 2) 一条纯文本回答都没有的回合（纯工具步 / 异常收尾）→ 回退旧规则
-      //    「最后一条非空 note」，宁可保守也不让答案气泡整条消失。
+      // 一条纯文本回答都没有的回合（纯工具步 / 异常收尾）→ 回退旧规则
+      // 「最后一条非空 note」，宁可保守也不让答案气泡整条消失。
+      final askSteps = _askSteps(g);
       final promoted = <WorkItem>[];
-      if (!exposed) {
-        for (final n in g.notes) {
-          if (n.text.trim().isNotEmpty && !n.hasToolCall) promoted.add(n);
-        }
-        if (promoted.isEmpty) {
-          for (final n in g.notes.reversed) {
-            if (n.text.isNotEmpty) {
-              promoted.add(n);
-              break;
-            }
+      for (final n in g.notes) {
+        // 只提升 assistant 正文行；agent/error 等过程行留在组内折叠
+        // （P4-④ 中断/超时回合断言「连接中断」留在组内）。
+        if (n.kind != 'assistant' || n.text.trim().isEmpty) continue;
+        // 无 step 的旧数据/单测若同回合有带 step 的提问行，按「未知 step」
+        // 一并视作方案正文；真实 0.4.0 durable 行都带 step。
+        final isAskPlan = askSteps.isNotEmpty &&
+            (n.step == null || askSteps.contains(n.step));
+        if (!n.hasToolCall || isAskPlan) promoted.add(n);
+      }
+      if (promoted.isEmpty) {
+        for (final n in g.notes.reversed) {
+          if (n.text.isNotEmpty) {
+            promoted.add(n);
+            break;
           }
         }
-        g.notes.removeWhere(promoted.contains);
-        g.answer.addAll(promoted);
       }
+      g.notes.removeWhere(promoted.contains);
+      g.answer.addAll(promoted);
       rows.add(
         WorkItem(
           key: 'turnwrap-${g.key}',
@@ -4764,11 +5822,7 @@ class WorkStore {
           seq: g.startSeq,
         ),
       );
-      if (exposed) {
-        rows.addAll(g.answer);
-      } else {
-        rows.addAll(promoted);
-      }
+      rows.addAll(promoted);
       closedGroups.add(g);
     }
 
@@ -5284,6 +6338,10 @@ class WorkStore {
               row.toolOk = !failed;
               row.resultText = resultText;
               row.ptcCount ??= (map?['ptcCount'] as num?)?.toInt();
+              // 1.4.0: remember the tool/result event's durable seq so a
+              // within-session `tool-result` search hit can resolve to this
+              // call row.
+              if (seq >= 0) row.resultSeq = seq;
               // 需求 A4:结果帧带 step,回填调用行(调用帧缺 step 时补上,
               // 已有非空 step 不覆盖——同一调用不会跨 step)。
               row.step ??= (map?['step'] as num?)?.toInt();
@@ -5495,8 +6553,8 @@ class WorkStore {
     //    the loose rows, then emit the wrapper — every echo re-folds from
     //    scratch, so the header counts grow live with each tool call. NOT
     //    closeGroup(): no endReason/endTime, no closedGroups entry. 问题 4:
-    //    这里必须补 _exposePlan——回合卡在 ask_user_question 上时 turn/end
-    //    不会到达，不提升的话整段方案正文会一直留在折叠头里。
+    //    这里必须补 _promoteAskPlan——回合卡在 ask_user_question 上时 turn/end
+    //    不会到达，不提升与提问同 step 的方案正文就会一直留在折叠头里。
     // 2) NO durable group but a live turn is streaming (its turn/start fell
     //    outside the paging window): synthesize one from the loose rows.
     //    Rows carrying a DIFFERENT turn number (previous turn's tail) flush
@@ -5531,9 +6589,10 @@ class WorkStore {
           seq: g.startSeq,
         ),
       );
-      // 问题 4 主症状修复点：open 回合（提问待答）也把正文提升到组外——
-      // 提升行按 items 顺序排在折叠头之后，界面沿用 _AssistantBubble。
-      _exposePlan(g);
+      // 问题 4 主症状修复点：open 回合（提问待答）也把提问 step 的方案正文
+      // 提升到组外——提升行按 items 顺序排在折叠头之后，界面沿用
+      // _AssistantBubble；新 step 的进度句不匹配 ask step，留在组内折叠。
+      _promoteAskPlan(g);
       if (g.answer.isNotEmpty) rows.addAll(g.answer);
     } else if (liveTurn != null &&
         !closedGroups.any((cg) => cg.turn == liveTurn)) {
@@ -5566,8 +6625,8 @@ class WorkStore {
         ),
       );
       // 同为提问待答的承载形态（turn/start 落在分页窗口外）：合成组也要
-      // 全量提升正文，否则长回合的方案同样被折叠头吞掉。
-      _exposePlan(synth);
+      // 提升提问 step 的方案正文，否则方案被折叠头吞掉。
+      _promoteAskPlan(synth);
       if (synth.answer.isNotEmpty) rows.addAll(synth.answer);
     } else {
       // No durable group and no live turn: a tool echo can still beat the
@@ -5970,7 +7029,8 @@ class WorkStore {
   /// · reasoningRows + toolRows 按 step 归并为**过程块** [WorkProcessBlock]
   ///   (同 step 内 durable 按 seq;seq<0 保持插入序且 reasoning 先于 tool);
   /// · notes 全量进**次级输出段** [WorkSecondaryOutput](不排除 !hasToolCall
-  ///   ——open 期正文不消失);次级输出不可折叠,没有展开态;
+  ///   ——open 期正文不消失);次级输出同样可折叠、默认收起,展开后由 UI
+  ///   按 Markdown/LaTeX 渲染;
   /// · 有过程、无同 step note 且块 notifier 非空的 step 生成 synthetic 次级段;
   /// · durable 文本定稿的 step 标记 durable,并把 notifier 单调提升到不短于
   ///   durable(之后同 step 的 live delta 由 [_flushStreamBuffer] 丢弃);
@@ -6259,34 +7319,57 @@ class WorkStore {
   }
 
   /// 问题 4：本回合停在「等用户」上——提问工具结尾，或待答提问卡属于本组。
+  /// 只作为「无 step 旧数据」的降级判据（有 step 的回合按 [_askSteps] 判定，
+  /// 用户回答后 _pausedOnUser 变 false 也不会把已提升的方案折回去——closeGroup
+  /// 同样按 ask step 提升）。
   bool _pausedOnUser(WorkTurnGroup g) =>
       _isAskTrailer(g) || _hasPendingQuestion(g);
 
-  /// 问题 4（窄修，非桌面 foldedReplies='all' 完全对齐）：只有提问阻塞/待答
-  /// 的回合才把 assistant 正文行全量提升到组外——回答性文本不折叠，只折
-  /// 工具调用/过程。普通回合由 closeGroup 提升「所有无 tool-call 的正文」
-  /// （一条都没有时回退「最后一条非空 note」，work_fold_test ④）。判定
-  /// 成立或历史上已判定（[_planExposed] 粘性）即生效；只搬 kind=='assistant'
-  /// 的 note，agent/error 等过程行留在组内。提升行仍是顶层 assistant
-  /// WorkItem，排在 turnwrap 之后，界面沿用 _AssistantBubble，无需新渲染
-  /// 分支。
-  void _exposePlan(WorkTurnGroup g) {
-    final key = _turnExpandKey(g.key);
-    if (_planExposed[key] != true && !_pausedOnUser(g)) return;
-    _planExposed[key] = true;
-    for (final n in g.notes.where((n) => n.kind == 'assistant')) {
-      g.answer.add(n);
+  /// 提问所在 step 集合：组内 `ask_user_question` 工具行的 step。0.4.0 的
+  /// `assistant/message` 与 `tool/call` 都带同一个 step——与提问同 step 的
+  /// assistant 正文就是随提问给出的方案/说明（通常带 tool-call 块），必须
+  /// 留在组外（问题 4）；回答续写后的 step 更大，不算 ask step。
+  Set<int> _askSteps(WorkTurnGroup g) => {
+    for (final t in g.toolRows)
+      if (_askTools.contains(t.toolName) && t.step != null) t.step!,
+  };
+
+  /// 问题 4（提问回合的方案正文提升）：open/合成回合（turn/end 未到）在
+  /// tail 装配时调用。只搬**与提问工具同 step** 的 assistant 正文到组外；
+  /// 0.4.0 progress-updates 让回答续写后的每一步都带进度句（带 tool-call），
+  /// 这些 step 不匹配 ask step，留在 notes 里跟着折叠进次级输出段。
+  ///
+  /// 旧数据没有 step（旧 host / 单测）时退回旧语义：仅在 `_pausedOnUser`
+  /// 当下全量提升；不再维护「已判定」粘性内存态——回合闭合后的归属完全由
+  /// closeGroup 按 durable step 重建（冷热一致）。
+  /// 提升行仍是顶层 assistant WorkItem，排在 turnwrap 之后，界面沿用
+  /// _AssistantBubble，无需新渲染分支。
+  void _promoteAskPlan(WorkTurnGroup g) {
+    final askSteps = _askSteps(g);
+    final legacyPaused = askSteps.isEmpty && _pausedOnUser(g);
+    if (askSteps.isEmpty && !legacyPaused) return;
+    final promote = <WorkItem>[];
+    for (final n in g.notes) {
+      if (n.kind != 'assistant') continue;
+      if (askSteps.isNotEmpty) {
+        if (n.step == null || askSteps.contains(n.step)) promote.add(n);
+      } else if (legacyPaused) {
+        promote.add(n);
+      }
     }
-    g.notes.removeWhere((n) => n.kind == 'assistant');
+    if (promote.isEmpty) return;
+    final promoted = promote.toSet();
+    g.notes.removeWhere(promoted.contains);
+    g.answer.addAll(promote);
   }
 
   /// Expand rule: the user's manual tap wins — an override survives every
   /// refold (groups are rebuilt, this store map is not). EVERYTHING else,
   /// running or closed, stays collapsed. Collapsing only hides the PROCESS
   /// (tool rows, error notes): a normal turn promotes its final answer out
-  /// at turn/end, and a turn paused on a blocking question promotes ALL
-  /// assistant reply rows out (_exposePlan) even though it stays open — so
-  /// the visible transcript keeps its 正文 either way.
+  /// at turn/end, and a turn with a blocking question promotes the
+  /// ask-step plan rows out (_promoteAskPlan) even though it stays open — so
+  /// the visible transcript keeps its 正文/方案 either way.
   bool isTurnExpanded(WorkTurnGroup g) {
     return _turnExpand[_turnExpandKey(g.key)] ?? false;
   }
@@ -6309,33 +7392,32 @@ class WorkStore {
   /// 需求 A4:块展开态(默认收起)。键 `<sid>:<groupKey>#<blockId>`;占位组
   /// 交接成 `t<turn>` 后块展开态允许丢失(契约 #2,默认收起即可)。
   ///
-  /// **只有过程块(思考链 + 工具调用,id 前缀 `p`)可折叠**——次级输出段
-  /// ([WorkSecondaryOutput],id 前缀 `s`)没有展开态,直接列在主折叠里面,
-  /// 只被主折叠收起隐藏(需求 A4 问题 2 修正)。传入次级输出段 id 一律
-  /// 返回 false / 写入被忽略,避免攒下永远不生效的僵尸展开态。
+  /// **过程块(`p*`)与次级输出段(`s*`)都可折叠**——两类段都有自己的展开态,
+  /// 默认收起;次级输出展开后才渲染 Markdown/LaTeX(见 `_WorkBlockTile`),
+  /// 折叠态不构建内容。未知 id 一律返回 false / 写入被忽略。
   bool isBlockExpanded(String groupKey, String blockId) =>
-      _isProcessBlockId(blockId) &&
+      _isKnownBlockId(blockId) &&
       (_blockExpand['${subscribedId.value ?? ''}:$groupKey#$blockId'] ?? false);
 
   /// 块头 tap:只写内存(组每次 refold 重建,展开态必须挂在 store 上)。
-  /// 次级输出段 id 被忽略(不可折叠)。
+  /// 过程块与次级输出段都支持(id 前缀 `p` / `s`);未知 id 忽略。
   void setBlockExpanded(String groupKey, String blockId, bool expanded) {
-    if (!_isProcessBlockId(blockId)) return;
+    if (!_isKnownBlockId(blockId)) return;
     _blockExpand['${subscribedId.value ?? ''}:$groupKey#$blockId'] = expanded;
     _publishItems();
   }
 
-  /// 过程块 id 判定(`p<step>` / `pn`)。次级输出段 `s<step>` 不可折叠。
-  static bool _isProcessBlockId(String blockId) =>
-      blockId.startsWith('p');
+  /// 可折叠块 id 判定(`p<step>`/`pn` 过程块,`s<step>`/`sn` 次级输出段)。
+  static bool _isKnownBlockId(String blockId) =>
+      blockId.startsWith('p') || blockId.startsWith('s');
 
   /// 主折叠 tap(契约 #2 扩展):
   /// · 写 `<sid>:<groupKey>`;本地发送占位组(`localRequestId != null`)且
   ///   turn 已知时同时写 `<sid>:t<turn>`——占位组换键成 durable 回合后展开
   ///   态不丢;
-  /// · 收起时按 `<sid>:<groupKey>#` 与 `<sid>:t<turn>#` 两个前缀清**过程块**
-  ///   展开态(主折叠收起 = 所有次级折叠自动重置为收起,需求 A5)。次级输出
-  ///   段不可折叠,没有展开态,随主折叠整体隐藏;
+  /// · 收起时按 `<sid>:<groupKey>#` 与 `<sid>:t<turn>#` 两个前缀清**所有块**
+  ///   的展开态(主折叠收起 = 所有次级折叠自动重置为收起,需求 A5;过程块与
+  ///   次级输出一样复位);
   /// · 只 publish 一次。
   void setTurnExpanded(String groupKey, bool expanded) {
     final sid = subscribedId.value ?? '';
@@ -8055,6 +9137,7 @@ class WorkStore {
   }) {
     final q = query.toLowerCase();
     final drafts = <String, _SessionGroupDraft>{};
+    final byWorkspaceId = <String, String>{};
     for (final ws in workspaces) {
       final key = normPath(ws.path);
       if (key.isEmpty) continue;
@@ -8065,19 +9148,31 @@ class WorkStore {
         repPath: ws.path,
         registry: true,
       );
+      if (ws.workspaceId.isNotEmpty) byWorkspaceId[ws.workspaceId] = key;
     }
     for (final r in rows) {
       // 桌面 tree.ts sessionVisible() parity:blank 会话(create 后从未
       // turn/start 的暂存会话)只在桌面「当前选中」时可见;列表页没有选中
       // 态 → 一律不渲染。dsh 要到首个 turn/start 才把会话落盘,退出未发言
-      // 的空白会话后,它就成了电脑端看不到、readSession 也读不到(订阅必
-      // 超时)的「伪会话」——列出来只会让用户点进一个加载失败的壳。
+      // 的空白会话后,它就成了电脑端看不到、readSession 也读不到的「伪会话」
+      // ——列出来只会让用户点进一个加载失败的壳。
       // 注意:只在这里(渲染分组)过滤,不剪 sessions.value —— 聊天页标题/
       // cwd 查询与缓存 markComplete 仍需要这一行。
       if (r.blank) continue;
-      final cwd = r.cwd;
-      final key = (cwd != null && cwd.isNotEmpty) ? normPath(cwd) : '';
-      final d = key.isNotEmpty ? drafts[key] : null;
+      // 0.4.0+ 优先按宿主下发的 workspaceId（多目录 workspace 的 cwd 可能
+      // 不等于主目录）；没有或对不上时回退按 cwd 匹配（旧 host 口径不变）。
+      String? matchedKey;
+      final wid = r.workspaceId;
+      if (wid != null && wid.isNotEmpty) {
+        final k = byWorkspaceId[wid];
+        if (k != null && drafts.containsKey(k)) matchedKey = k;
+      }
+      if (matchedKey == null) {
+        final cwd = r.cwd;
+        final key = (cwd != null && cwd.isNotEmpty) ? normPath(cwd) : '';
+        if (key.isNotEmpty && drafts.containsKey(key)) matchedKey = key;
+      }
+      final d = matchedKey != null ? drafts[matchedKey] : null;
       if (d != null) {
         d.members.add(r);
       } else {

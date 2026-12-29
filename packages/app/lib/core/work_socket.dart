@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'api.dart' show globalP2pOnly;
 import 'camera_socket.dart' show LensLinkState;
 import 'global_link.dart';
 
@@ -19,10 +20,12 @@ import 'global_link.dart';
 ///   AND every callback checks `identical(ws, _ws)`);
 /// - never `await sink.close()` — a black-holed LAN peer must not wedge us.
 class WorkSocket {
-  WorkSocket({required this.host, required this.port, required this.deviceId, required this.token, required this.onFrame});
+  WorkSocket({required this.host, required this.port, required this.deviceId, required this.token, required this.onFrame, this.scheme = 'http'});
 
   final String host;
   final int port;
+  /// 'http'（默认，ws://）或 'https'（远程，wss://）。
+  final String scheme;
   final String deviceId;
   final String token;
 
@@ -34,11 +37,21 @@ class WorkSocket {
   /// "未连接" (the phone side is on, but the PC side is off — a state the
   /// user can actually fix, unlike a flaky link).
   final ValueNotifier<bool> hostRefused = ValueNotifier(false);
+
+  /// True while the host closed us with 4009 "relay-blocked": 「仅 P2P 直连」
+  /// 开启且电脑端检测到当前 EasyTier 连接经中继转发（非 P2P）——不是网络
+  /// 故障，重连循环继续跑，打洞直连恢复后自动接回。
+  final ValueNotifier<bool> relayBlocked = ValueNotifier(false);
   /// Fired once per teardown caused by the LINK dying (dispose() suppresses
   /// it): the store raises an in-chat "connection lost" banner, since the
   /// streaming row and the stop button would otherwise look alive while
   /// nothing can reach the host.
   void Function()? onDisconnected;
+
+  /// 定时重连前的钩子（autoSelect）：参数是连续失败次数，返回 true 表示
+  /// 钩子已接管（切换到了别的 receiver，本 socket 已被 detach）。工作页
+  /// 用它把「自动选择可用连接」接入重连链路；取景页不走这条路径。
+  Future<bool> Function(int attempt)? beforeReconnect;
 
   WebSocketChannel? _ws;
   StreamSubscription<dynamic>? _sub;
@@ -79,7 +92,9 @@ class WorkSocket {
     if (_connecting || _ws != null) return;
     _closedByUser = false;
     _connecting = true;
-    final url = Uri.parse('ws://$host:$port/ws/work?deviceId=$deviceId&token=$token');
+    final wsScheme = scheme == 'https' ? 'wss' : 'ws';
+    final p2pQuery = globalP2pOnly ? '&p2pOnly=1' : '';
+    final url = Uri.parse('$wsScheme://$host:$port/ws/work?deviceId=$deviceId&token=$token$p2pQuery');
     WebSocketChannel? ws;
     try {
       ws = WebSocketChannel.connect(url);
@@ -123,6 +138,7 @@ class WorkSocket {
     _pongSeen = false;
     _sendDrops = 0;
     hostRefused.value = false;
+    relayBlocked.value = false;
     globalWorkLink.value = LensLinkState.connected;
     _ping = Timer.periodic(_pingEvery, (_) => _tick());
     _sub = ws.stream.listen(
@@ -159,6 +175,13 @@ class WorkSocket {
           _teardown(reconnect: false);
           _hostRefused = true;
           hostRefused.value = true;
+          return;
+        }
+        if (ws?.closeCode == 4009) {
+          // 仅 P2P 直连：电脑端检测到经中继转发，主动断开；继续按退避重连，
+          // 打洞直连恢复后自动接回。
+          relayBlocked.value = true;
+          _teardown(reconnect: true);
           return;
         }
         _teardown(reconnect: !_closedByUser);
@@ -251,8 +274,23 @@ class WorkSocket {
     final delay = Duration(milliseconds: (500 * (_attempt + 1)).clamp(500, 5000));
     _reconnect = Timer(delay, () {
       _reconnect = null;
-      connect();
+      unawaited(_reconnectNow());
     });
+  }
+
+  /// 定时重连的一次尝试：先给 [beforeReconnect] 一次接管机会（autoSelect
+  /// 可能在别的 receiver 上重建了链路），否则按原语义 dial。
+  Future<void> _reconnectNow() async {
+    final hook = beforeReconnect;
+    if (hook != null) {
+      try {
+        if (await hook(_attempt)) return;
+      } catch (_) {
+        // 钩子异常绝不能打断重连循环
+      }
+    }
+    if (_disposed || _ws != null || _connecting) return;
+    await connect();
   }
 
   /// Foreground/route-return kick: retry NOW instead of waiting out the timer.

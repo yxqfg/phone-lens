@@ -5,6 +5,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/api.dart';
 import '../../core/background_service.dart';
+import '../../core/quality_options.dart';
 import '../../core/camera_socket.dart';
 import '../../core/global_link.dart';
 import '../../core/notification_service.dart';
@@ -65,6 +66,8 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
   String? _hostVersion;
   String? _appVersion;
   bool _probingVersion = false;
+  /// 电脑端 /status 返回的 p2pGuard 状态（旧 host 没有该字段 → null）。
+  Map<String, dynamic>? _p2pGuard;
 
   @override
   void initState() {
@@ -85,9 +88,24 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
     try {
       final info = await _api.status(s);
       if (!mounted) return;
-      setState(() => _hostVersion = info['version'] as String?);
+      // 1.3.7: 连接经虚拟网卡进来（EasyTier 等）→ 回填记录的「远程(虚拟网)」
+      // 标志（手动输入/历史遗留的 10.x 记录也就能显示地球图标 + 标注）。
+      if (info['viaVirtual'] == true && !s.virtualNet) {
+        await widget.store.markServerVirtual(s.id);
+        if (!mounted) return;
+      }
+      setState(() {
+        _hostVersion = info['version'] as String?;
+        final g = info['p2pGuard'];
+        _p2pGuard = g is Map ? Map<String, dynamic>.from(g) : null;
+      });
     } catch (_) {
-      if (mounted) setState(() => _hostVersion = null);
+      if (mounted) {
+        setState(() {
+          _hostVersion = null;
+          _p2pGuard = null;
+        });
+      }
     } finally {
       _probingVersion = false;
     }
@@ -95,6 +113,18 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
       final pi = await PackageInfo.fromPlatform();
       if (mounted) setState(() => _appVersion = pi.version);
     } catch (_) {}
+  }
+
+  String get _p2pHint {
+    var hint = '检测到经中继转发时自动断开；局域网/域名直连不受影响';
+    if (!widget.store.p2pOnly) return hint;
+    final g = _p2pGuard;
+    if (g == null) {
+      hint += '\n旧版电脑端不支持此守卫';
+    } else if (g['enabled'] == true && g['available'] == false) {
+      hint += '\n电脑端未检测到 easytier-cli，暂时无法判断是否中转';
+    }
+    return hint;
   }
 
   Future<void> _serverActions(PairedServer s) async {
@@ -217,16 +247,24 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
               children: [
                 for (final s in servers)
                   ListTile(
+                    // 1.3.7: 远程/虚拟网记录用地球图标区分普通局域网电脑
+                    // （图标＋副标题双标识：远程(未加密)/远程/远程(虚拟网)）
                     leading: Icon(
-                      activeId == s.id
-                          ? Icons.computer
-                          : Icons.computer_outlined,
+                      (s.isRemote || s.virtualNet)
+                          ? (activeId == s.id
+                              ? Icons.public
+                              : Icons.public_outlined)
+                          : (activeId == s.id
+                              ? Icons.computer
+                              : Icons.computer_outlined),
                       color: activeId == s.id
                           ? PLColors.of(context).success
                           : null,
                     ),
                     title: Text(s.name),
-                    subtitle: Text('${s.host}:${s.port}'),
+                    subtitle: Text(
+                      '${s.scheme == 'https' ? 'https://' : ''}${s.authority}:${s.port}${s.typeLabel != null ? ' · ${s.typeLabel}' : ''}',
+                    ),
                     trailing: activeId == s.id ? linkChip(link) : null,
                     onTap: () => _serverActions(s),
                   ),
@@ -289,10 +327,31 @@ class _ConnectionSettingsPageState extends State<ConnectionSettingsPage> {
           const SectionHeader('配对通道'),
           SwitchListTile(
             title: const Text('自动选择可用连接'),
-            subtitle: const Text('当前电脑不可达(如切换网络)时,自动扫描并切换到可用的已配对电脑;默认关闭'),
+            subtitle: const Text('当前电脑不可达时自动切换到其他已配对电脑'),
             value: widget.store.autoSelect,
             onChanged: (v) async {
               await widget.store.setAutoSelect(v);
+              if (mounted) setState(() {});
+            },
+          ),
+          SwitchListTile(
+            title: const Text('仅 P2P 直连（避免中转流量）'),
+            subtitle: Text(_p2pHint),
+            value: widget.store.p2pOnly,
+            onChanged: (v) async {
+              await widget.store.setP2pOnly(v);
+              // 立即重建工作长连接/取景 socket 以套用新策略
+              WorkStore.instance.attach(widget.store);
+              if (mounted) setState(() {});
+              widget.onChanged();
+            },
+          ),
+          SwitchListTile(
+            title: const Text('远程连接(实验)'),
+            subtitle: const Text('允许扫码/输入远程地址（https 域名、反向代理）'),
+            value: widget.store.remoteEnabled,
+            onChanged: (v) async {
+              await widget.store.setRemoteEnabled(v);
               if (mounted) setState(() {});
             },
           ),
@@ -326,14 +385,8 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
     3000: '3 秒',
   };
 
-  /// 上传画质选项：(存储值, 档位名, 说明)。说明保持一行、只讲关键差异。
-  static const _uploadQualityOptions = <(String, String, String)>[
-    (LensStore.qualityHigh, '原图', '原始尺寸'),
-    (LensStore.qualityMedium, '高', '2048px,细节最全;传输慢、费用高'),
-    (LensStore.qualityLow, '中(默认)', '1280px,覆盖多数需求'),
-    (LensStore.qualityVeryLow, '低', '960px,省流量'),
-    (LensStore.qualityUltraLow, '极低', '320px,细节不可辨'),
-  ];
+  // 上传画质档位共享 core/quality_options.dart（取景页快捷画质钮同源）；
+  // 推流画质仍只属于本页。
 
   /// 推流画质选项：(存储值, 档位名, 说明)。
   static const _previewQualityOptions = <(String, String, String)>[
@@ -344,10 +397,10 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
   ];
 
   (String, String, String) get _uploadQualityEntry =>
-      _uploadQualityOptions.firstWhere(
-        (e) => e.$1 == widget.store.uploadQuality,
-        orElse: () => _uploadQualityOptions[2],
-      );
+      uploadQualityEntry(widget.store.uploadQuality);
+
+  (String, String, String) get _videoQualityEntry =>
+      videoQualityEntry(widget.store.videoQuality);
 
   (String, String, String) get _previewQualityEntry =>
       _previewQualityOptions.firstWhere(
@@ -357,6 +410,8 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
 
   String get _uploadQualityLabel => _uploadQualityEntry.$2;
   String get _uploadQualityHint => _uploadQualityEntry.$3;
+  String get _videoQualityLabel => _videoQualityEntry.$2;
+  String get _videoQualityHint => _videoQualityEntry.$3;
   String get _previewQualityLabel => _previewQualityEntry.$2;
   String get _previewQualityHint => _previewQualityEntry.$3;
 
@@ -413,7 +468,7 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
   Future<void> _pickUploadQuality() async {
     final v = await _pickQuality(
       title: '上传画质',
-      options: _uploadQualityOptions,
+      options: uploadQualityOptions,
       current: widget.store.uploadQuality,
     );
     if (v == null || v == widget.store.uploadQuality) return;
@@ -429,6 +484,17 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
     );
     if (v == null || v == widget.store.previewQuality) return;
     await widget.store.setPreviewQuality(v);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _pickVideoQuality() async {
+    final v = await _pickQuality(
+      title: '视频画质',
+      options: videoQualityOptions,
+      current: widget.store.videoQuality,
+    );
+    if (v == null || v == widget.store.videoQuality) return;
+    await widget.store.setVideoQuality(v);
     if (mounted) setState(() {});
   }
 
@@ -572,6 +638,27 @@ class _CaptureSettingsPageState extends State<CaptureSettingsPage> {
               style: TextStyle(color: PLColors.of(context).textSecondary),
             ),
             onTap: _pickUploadQuality,
+          ),
+          const SectionHeader('视频画质'),
+          ListTile(
+            leading: const Icon(Icons.videocam_outlined),
+            title: const Text('视频画质'),
+            subtitle: Text(_videoQualityHint),
+            trailing: Text(
+              _videoQualityLabel,
+              style: TextStyle(color: PLColors.of(context).textSecondary),
+            ),
+            onTap: _pickVideoQuality,
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+              '控制取景页录像(长按快门 1.5 秒)的分辨率;录像只保存到电脑端保存目录,不会注入对话。',
+              style: TextStyle(
+                color: PLColors.of(context).textTertiary,
+                fontSize: 12,
+              ),
+            ),
           ),
           const SectionHeader('推流画质'),
           ListTile(
@@ -722,8 +809,8 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
         children: [
           const SectionHeader('历史保留方式'),
           for (final entry in const [
-            (LensStore.historyUploadOnly, '仅上传', '仅保留发送记录,不在本机存储图片'),
-            (LensStore.historyKeepImage, '图片留档', '历史条目附带图片,可查看并保存至系统相册'),
+            (LensStore.historyUploadOnly, '仅上传', '仅保留发送记录,不在本机存储图片/视频'),
+            (LensStore.historyKeepImage, '图片/视频留档', '历史条目附带图片或视频,可查看并保存至系统相册'),
             (LensStore.historyNoTrace, '不留任何痕迹', '不在本机保留任何发送记录'),
           ])
             RadioListTile<String>(
@@ -743,7 +830,7 @@ class _HistorySettingsPageState extends State<HistorySettingsPage> {
           ListTile(
             leading: const Icon(Icons.auto_delete_outlined),
             title: const Text('定期自动清除历史'),
-            subtitle: const Text('按周期删除全部发送记录与留档图片;不影响配对与连接记忆'),
+            subtitle: const Text('按周期删除全部发送记录与留档图片/视频;不影响配对与连接记忆'),
             trailing: Text(
               _cleanLabel,
               style: TextStyle(color: PLColors.of(context).textSecondary),
@@ -799,7 +886,7 @@ String previewQualityLabel(String quality) => switch (quality) {
 /// History-mode label helper for the history entry's summary line.
 String historyModeLabel(String mode) => switch (mode) {
   LensStore.historyUploadOnly => '仅上传',
-  LensStore.historyKeepImage => '图片留档',
+  LensStore.historyKeepImage => '图片/视频留档',
   LensStore.historyNoTrace => '不留任何痕迹',
   _ => mode,
 };
@@ -980,9 +1067,9 @@ class _GlassDockSettingsPageState extends State<GlassDockSettingsPage> {
           SwitchListTile(
             secondary: const Icon(Icons.blur_on),
             title: const Text('毛玻璃'),
-            // 2026-12-12:作用范围从输入栏扩到对话页的顶栏、跳转/回底按钮和
-            // 所有弹出卡片(含命令面板),副标题如实写出来。
-            subtitle: const Text('作用于对话页的输入栏、顶部栏、跳转按钮与弹出卡片；关闭后退回普通卡片'),
+            // 2026-12-12:作用范围从输入栏扩到对话页的顶栏、跳转/回底按钮
+            // (1.4.0 校正:弹出卡片/命令面板已改为不透明卡面,不受透明度滑条影响)。
+            subtitle: const Text('作用于对话页的输入栏、顶部栏与跳转/回底按钮；关闭后退回普通卡片'),
             value: s.workGlassDock,
             onChanged: (v) async {
               await s.setWorkGlassDock(v);

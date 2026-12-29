@@ -7,6 +7,11 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+/// IPv6 字面量在 URL 的 authority 里必须带方括号：2408:… → [2408:…]。
+/// 存盘/比较用裸 host（不带括号），只在拼 URL 时包一次。
+String authorityForHost(String host) =>
+    host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+
 /// One paired receiver (one PC). Each record carries its own device identity
 /// + token issued by that receiver; exactly one record is active at a time.
 class PairedServer {
@@ -17,22 +22,56 @@ class PairedServer {
   String name;
   String host;
   int port;
+
+  /// 传输方案：'lan'（默认，局域网直连）或 'remote'（远程：域名/反代/虚拟
+  /// 局域网）。1.3.7 新增；旧记录缺省回退 'lan'，旧连接路径逐行不变。
+  final String transport;
+
+  /// 'http'（默认）或 'https'；WebSocket 侧由它推导 ws/wss。
+  final String scheme;
   String deviceId;
   String deviceName;
   String deviceModel;
   String token;
-  String get baseUrl => 'http://$host:$port';
+  bool get isRemote => transport == 'remote';
+
+  /// 1.3.7: 经虚拟网（EasyTier 等）连接的记录标志。transport 仍为 'lan'
+  /// （免远程开关、可推流预览、共用局域网设备身份），仅用于 UI 标识
+  /// 「远程(虚拟网)」。来源：扫虚拟网配对码（lan=1）直接置 true；手动输入/
+  /// 历史遗留的 10.x 记录由 host /status 的 viaVirtual 字段回填（只升不降）。
+  bool virtualNet;
+
+  /// 连接类型标签：null = 普通局域网电脑；远程记录 = 远程(未加密)/远程；
+  /// 虚拟网记录 = 远程(虚拟网)。
+  String? get typeLabel {
+    if (isRemote) return scheme == 'http' ? '远程(未加密)' : '远程';
+    if (virtualNet) return '远程(虚拟网)';
+    return null;
+  }
+
+  /// URL authority（IPv6 字面量带方括号；域名/IPv4 原样）。
+  String get authority => authorityForHost(host);
+  String get baseUrl => '$scheme://$authority:$port';
+  String get wsBase => '${scheme == 'https' ? 'wss' : 'ws'}://$authority:$port';
 
   PairedServer({
     required this.id,
     required this.name,
-    required this.host,
+    required String host,
     required this.port,
     required this.deviceId,
     required this.deviceName,
     required this.deviceModel,
     required this.token,
-  });
+    String scheme = 'http',
+    String transport = 'lan',
+    bool virtual = false,
+  }) : host = (host.startsWith('[') && host.endsWith(']'))
+           ? host.substring(1, host.length - 1)
+           : host,
+       scheme = scheme == 'https' ? 'https' : 'http',
+       transport = transport == 'remote' ? 'remote' : 'lan',
+       virtualNet = virtual;
 
   Map<String, String> get authHeaders => {
     'X-LM-Device': deviceId,
@@ -48,6 +87,9 @@ class PairedServer {
     'deviceName': deviceName,
     'deviceModel': deviceModel,
     'token': token,
+    'scheme': scheme,
+    'transport': transport,
+    'virtual': virtualNet,
   };
 
   static PairedServer? fromJson(Map<String, dynamic>? json) {
@@ -66,6 +108,9 @@ class PairedServer {
       deviceName: json['deviceName'] as String? ?? 'phone',
       deviceModel: json['deviceModel'] as String? ?? '',
       token: token,
+      scheme: json['scheme'] as String? ?? 'http',
+      transport: json['transport'] as String? ?? 'lan',
+      virtual: json['virtual'] == true,
     );
   }
 }
@@ -74,7 +119,13 @@ class PairResult {
   final PairedServer server;
   final PreviewParams preview;
   final int maxUploadBytes;
-  PairResult(this.server, this.preview, this.maxUploadBytes);
+  final int maxVideoUploadBytes;
+  PairResult(
+    this.server,
+    this.preview,
+    this.maxUploadBytes, {
+    this.maxVideoUploadBytes = LensStore.defaultMaxVideoUploadBytes,
+  });
 }
 
 class PreviewParams {
@@ -101,7 +152,22 @@ class UploadReceipt {
 class LensApi {
   final http.Client _http = http.Client();
 
+  /// Auth + P2P policy headers. `X-LM-P2P-Only: 1` tells the host to reject /
+  /// close this connection while EasyTier reports it is relayed (non-P2P).
+  /// Older hosts ignore the unknown header (1.3.7 守卫，默认开)。
+  Map<String, String> _authHeaders(PairedServer server) => {
+    ...server.authHeaders,
+    if (globalP2pOnly) 'X-LM-P2P-Only': '1',
+  };
+
+  Map<String, String> get _p2pOnlyHeader => {
+    if (globalP2pOnly) 'X-LM-P2P-Only': '1',
+  };
+
   /// Pair with a receiver using the one-shot code from the QR payload.
+  ///
+  /// [scheme]/[transport] 默认 http/lan（旧行为）；远程配对传
+  /// scheme:'https' + transport:'remote'（1.3.7）。
   Future<PairResult> pair({
     required String host,
     required int port,
@@ -109,11 +175,17 @@ class LensApi {
     required String deviceId,
     required String deviceName,
     required String deviceModel,
+    String scheme = 'http',
+    String transport = 'lan',
   }) async {
+    final sch = scheme == 'https' ? 'https' : 'http';
+    final rawHost = (host.startsWith('[') && host.endsWith(']'))
+        ? host.substring(1, host.length - 1)
+        : host;
     final resp = await _http
         .post(
-          Uri.parse('http://$host:$port/pair'),
-          headers: {'content-type': 'application/json'},
+          Uri.parse('$sch://${authorityForHost(rawHost)}:$port/pair'),
+          headers: {'content-type': 'application/json', ..._p2pOnlyHeader},
           body: jsonEncode({
             'code': code,
             'device': {
@@ -152,13 +224,15 @@ class LensApi {
     return PairResult(
       PairedServer(
         id: deviceId,
-        name: '$host:$port',
-        host: host,
+        name: rawHost.contains(':') ? '[$rawHost]:$port' : '$rawHost:$port',
+        host: rawHost,
         port: port,
         deviceId: deviceId,
         deviceName: deviceName,
         deviceModel: deviceModel,
         token: token,
+        scheme: sch,
+        transport: transport,
       ),
       PreviewParams(
         (preview['maxWidth'] as num?)?.toInt() ?? 854,
@@ -167,6 +241,9 @@ class LensApi {
         (preview['jpegQuality'] as num?)?.toInt() ?? 70,
       ),
       (limits['maxUploadBytes'] as num?)?.toInt() ?? 10 * 1024 * 1024,
+      maxVideoUploadBytes:
+          (limits['maxVideoUploadBytes'] as num?)?.toInt() ??
+          LensStore.defaultMaxVideoUploadBytes,
     );
   }
 
@@ -195,7 +272,7 @@ class LensApi {
     final resp = await (client ?? _http)
         .post(
           uri,
-          headers: {'content-type': mediaType, ...server.authHeaders},
+          headers: {'content-type': mediaType, ..._authHeaders(server)},
           body: bytes,
         )
         .timeout(const Duration(seconds: 30));
@@ -224,9 +301,84 @@ class LensApi {
     );
   }
 
+  /// Upload one recorded video to the isolated `POST /upload-video` route.
+  /// Streams the file straight off disk (never loads a 30-60MB video into
+  /// memory) and uses a longer timeout than photos — remote links are slow.
+  Future<UploadReceipt> uploadVideo(
+    PairedServer server, {
+    required String filePath,
+    required String name,
+    String mediaType = 'video/mp4',
+    String? uploadId,
+    http.Client? client,
+  }) async {
+    final uri = Uri.parse('${server.baseUrl}/upload-video').replace(
+      queryParameters: {
+        'name': name,
+        if (uploadId != null) 'uploadId': uploadId,
+      },
+    );
+    final file = File(filePath);
+    final length = await file.length();
+    final req = http.StreamedRequest('POST', uri);
+    req.headers.addAll({'content-type': mediaType, ..._authHeaders(server)});
+    req.contentLength = length;
+    // feed the file chunks into the request sink; close() signals end of body
+    file.openRead().listen(
+      req.sink.add,
+      onDone: () {
+        try {
+          req.sink.close();
+        } catch (_) {}
+      },
+      onError: (Object e) {
+        debugPrint('[lens-mate] upload-video read failed: $e');
+        try {
+          req.sink.close();
+        } catch (_) {}
+      },
+      cancelOnError: true,
+    );
+    final timeout = server.isRemote
+        ? const Duration(minutes: 6)
+        : const Duration(seconds: 120);
+    final http.StreamedResponse resp;
+    try {
+      resp = await (client ?? _http).send(req).timeout(timeout);
+    } catch (e) {
+      try {
+        await req.sink.close();
+      } catch (_) {}
+      rethrow;
+    }
+    final text = await resp.stream
+        .bytesToString()
+        .timeout(const Duration(seconds: 60));
+    Map<String, dynamic> body;
+    try {
+      body = jsonDecode(text) as Map<String, dynamic>;
+    } catch (_) {
+      return UploadReceipt(ok: false, errorCode: 'HTTP_${resp.statusCode}');
+    }
+    if (resp.statusCode != 200) {
+      final err = body['error'] as Map<String, dynamic>?;
+      return UploadReceipt(
+        ok: false,
+        reason: err?['message'] as String?,
+        errorCode: err?['code'] as String? ?? 'UPLOAD_FAILED',
+      );
+    }
+    return UploadReceipt(
+      ok: true,
+      attachmentId: body['attachmentId'] as String?,
+      reason: body['deliverReason'] as String?,
+      errorCode: '',
+    );
+  }
+
   Future<Map<String, dynamic>> status(PairedServer server) async {
     final resp = await _http
-        .get(Uri.parse('${server.baseUrl}/status'), headers: server.authHeaders)
+        .get(Uri.parse('${server.baseUrl}/status'), headers: _authHeaders(server))
         .timeout(const Duration(seconds: 5));
     if (resp.statusCode != 200) {
       // non-JSON error page (reverse proxy 502 HTML, …) must not leak a raw
@@ -252,7 +404,7 @@ class LensApi {
     final resp = await _http
         .get(
           Uri.parse('${server.baseUrl}/app-settings'),
-          headers: server.authHeaders,
+          headers: _authHeaders(server),
         )
         .timeout(const Duration(seconds: 5));
     if (resp.statusCode != 200) {
@@ -273,7 +425,7 @@ class LensApi {
     final resp = await _http
         .post(
           Uri.parse('${server.baseUrl}/app-settings'),
-          headers: {'content-type': 'application/json', ...server.authHeaders},
+          headers: {'content-type': 'application/json', ..._authHeaders(server)},
           body: jsonEncode({
             if (saveToComposer != null) 'saveToComposer': saveToComposer,
             if (saveToFolder != null) 'saveToFolder': saveToFolder,
@@ -302,7 +454,7 @@ class LensApi {
     final uri = Uri.parse('${server.baseUrl}/fs/dirs')
         .replace(queryParameters: {'path': path});
     final resp = await _http
-        .get(uri, headers: server.authHeaders)
+        .get(uri, headers: _authHeaders(server))
         .timeout(const Duration(seconds: 6));
     if (resp.statusCode != 200) {
       throw LensApiError('DIRS_FAILED', 'HTTP ${resp.statusCode}');
@@ -320,7 +472,7 @@ class LensApi {
       final resp = await _http
           .get(
             Uri.parse('${server.baseUrl}/status'),
-            headers: server.authHeaders,
+            headers: _authHeaders(server),
           )
           .timeout(const Duration(seconds: 3));
       return resp.statusCode == 200;
@@ -350,6 +502,8 @@ class LensApi {
   /// the answering port, or null when none did. The stored port is skipped:
   /// it is already known unreachable (that is what triggered the scan).
   Future<PairedServer?> rescanPort(PairedServer s) async {
+    // 远程/非 http 记录不做 8791~8800 端口回扫（远程域名与反代端口不是这套规则）
+    if (s.isRemote || s.scheme != 'http') return null;
     for (final p in fallbackPorts) {
       if (p == s.port) continue;
       final probe = PairedServer(
@@ -361,6 +515,9 @@ class LensApi {
         deviceName: s.deviceName,
         deviceModel: s.deviceModel,
         token: s.token,
+        scheme: s.scheme,
+        transport: s.transport,
+        virtual: s.virtualNet,
       );
       if (await reachable(probe)) return probe;
     }
@@ -453,6 +610,11 @@ class HostDirListing {
 /// subpages) still build their own. NEVER dispose this instance.
 final LensApi sharedLensApi = LensApi();
 
+/// 「仅 P2P 直连」全局开关镜像（1.3.7 补丁，默认 true）。LensStore.p2pOnly
+/// 是持久化真源，main() 启动时同步过来；LensApi 的 HTTP 头与两个 WS URL
+/// 都读这个全局值，无需把 store 贯穿到连接层。
+bool globalP2pOnly = true;
+
 /// Device-local persistence: multiple paired receivers (one active),
 /// chosen target session, send history.
 class LensStore {
@@ -476,6 +638,10 @@ class LensStore {
   static const _kDeviceName = 'lens.deviceName';
   static const _kLimits = 'lens.limits';
   static const _kUploadQuality = 'lens.uploadQuality';
+  static const _kVideoQuality = 'lens.videoQuality';
+  static const _kRemoteEnabled = 'lens.remoteEnabled';
+  static const _kRemoteDeviceId = 'lens.remoteDeviceId';
+  static const _kP2pOnly = 'lens.p2pOnly';
   // 「工作(Beta)」master switch: the whole work tab (session mirror + remote
   // control) stays OUT of the app (no tab, no socket, nothing) until the user
   // opts in here. Default off — beta code must never lean on main features.
@@ -509,6 +675,56 @@ class LensStore {
 
   Future<void> setUploadQuality(String v) =>
       _prefs.setString(_kUploadQuality, v);
+
+  // 视频画质（设置 → 拍摄与上传 → 视频画质，1.3.7）：决定录像分辨率
+  // 档位（camera 的 ResolutionPreset），不做录制后转码。默认 720P。
+  static const videoQuality360 = '360p';
+  static const videoQuality720 = '720p';
+  static const videoQuality1080 = '1080p';
+
+  /// 未知存储值退化 720P（与 uploadQuality 同一容错口径）。
+  String get videoQuality {
+    final v = _prefs.getString(_kVideoQuality);
+    if (v == videoQuality360 || v == videoQuality720 || v == videoQuality1080) {
+      return v!;
+    }
+    return videoQuality720;
+  }
+
+  Future<void> setVideoQuality(String v) => _prefs.setString(
+    _kVideoQuality,
+    (v == videoQuality360 || v == videoQuality720 || v == videoQuality1080)
+        ? v
+        : videoQuality720,
+  );
+
+  /// 远程连接总开关（设置 → 连接与配对）：默认开启（1.4.0 起）。关闭时
+  /// 扫码不接收远程二维码(v=2)、手动输入不接受 https:// 前缀，保持旧局域网
+  /// 行为。注意：这只是手机端准入开关，host 的 remote 独立监听面仍默认关闭，
+  /// 需在电脑端插件配置里开启 remote 才会生成远程码。
+  bool get remoteEnabled => _prefs.getBool(_kRemoteEnabled) ?? true;
+  Future<void> setRemoteEnabled(bool v) =>
+      _prefs.setBool(_kRemoteEnabled, v);
+
+  /// 远程配对的独立 deviceId：与局域网 deviceId 分开，避免同一手机在
+  /// 同一台 PC 上用两条路径配对时 host 端按 deviceId 覆盖互顶 token。
+  String get remoteDeviceId => _prefs.getString(_kRemoteDeviceId) ?? '';
+  Future<void> setRemoteDeviceId(String v) =>
+      _prefs.setString(_kRemoteDeviceId, v);
+
+  /// 「仅 P2P 直连」（避免 EasyTier 等组网走中继消耗中转流量）：默认开启。
+  /// 开启时请求带 `X-LM-P2P-Only: 1`、WS 带 `p2pOnly=1`，电脑端检测到该
+  /// 连接经中继（非 P2P）会主动断开（HTTP 503 P2P_RELAY_BLOCKED / WS 4009），
+  /// 等打洞直连恢复后自动重连。局域网/域名直连不受影响。
+  bool get p2pOnly {
+    final v = _prefs.get(_kP2pOnly);
+    return v is bool ? v : true;
+  }
+
+  Future<void> setP2pOnly(bool v) async {
+    globalP2pOnly = v;
+    await _prefs.setBool(_kP2pOnly, v);
+  }
 
   static const _kPreviewQuality = 'lens.previewQuality';
 
@@ -549,6 +765,12 @@ class LensStore {
   String get deviceName => _prefs.getString(_kDeviceName) ?? 'phone';
   Future<void> setDeviceName(String v) => _prefs.setString(_kDeviceName, v);
 
+  /// Video upload ceiling negotiated at pairing (host limits; 1.3.7).
+  /// Older hosts omit it → 100MB default.
+  static const defaultMaxVideoUploadBytes = 100 * 1024 * 1024;
+  int get maxVideoUploadBytes =>
+      _limits()?['maxVideoUploadBytes'] ?? defaultMaxVideoUploadBytes;
+
   /// Upload limit last advertised by the active receiver (serverInfo).
   int get maxUploadBytes => _limits()?['maxUploadBytes'] ?? 10 * 1024 * 1024;
 
@@ -558,13 +780,20 @@ class LensStore {
     return {
       if (raw['maxUploadBytes'] != null)
         'maxUploadBytes': (raw['maxUploadBytes'] as num).toInt(),
+      if (raw['maxVideoUploadBytes'] != null)
+        'maxVideoUploadBytes': (raw['maxVideoUploadBytes'] as num).toInt(),
     };
   }
 
-  Future<void> saveLimits(int maxUploadBytes) => _prefs.setString(
-    _kLimits,
-    jsonEncode({'maxUploadBytes': maxUploadBytes}),
-  );
+  Future<void> saveLimits(int maxUploadBytes, {int? maxVideoUploadBytes}) =>
+      _prefs.setString(
+        _kLimits,
+        jsonEncode({
+          'maxUploadBytes': maxUploadBytes,
+          if (maxVideoUploadBytes != null)
+            'maxVideoUploadBytes': maxVideoUploadBytes,
+        }),
+      );
 
   /// Tap-to-focus + long-press lock on the viewfinder. Off by default (pure
   /// mode: no focus interaction, plain auto-focus).
@@ -594,8 +823,9 @@ class LensStore {
       _prefs.setInt(_kWakeFocusDelayMs, wakeFocusSteps.contains(v) ? v : 1500);
 
   /// Auto-select an available paired receiver when the current one becomes
-  /// unreachable. Off by default; the user opts in from Settings.
-  bool get autoSelect => _prefs.getBool(_kAutoSelect) ?? false;
+  /// unreachable. 1.4.0 起默认开启（未落盘即视为开启）；显式关过的用户
+  /// 保持关闭。
+  bool get autoSelect => _prefs.getBool(_kAutoSelect) ?? true;
   Future<void> setAutoSelect(bool v) => _prefs.setBool(_kAutoSelect, v);
 
   /// 「工作(Beta)」开关. The work tab mounts live when this flips on (no app
@@ -1036,9 +1266,19 @@ class LensStore {
   /// `ValueKey('view-${server.id}')` nor the stored active pointer); only a
   /// brand-new host:port mints a fresh unique record id. Legacy blobs whose
   /// single record carries id == deviceId stay readable as-is (no migration).
+  ///
+  /// 1.3.7: the key also carries scheme + transport, so the same host:port
+  /// can hold one LAN record (http) and one remote record (https) side by
+  /// side — they must never overwrite each other.
   Future<void> addServer(PairedServer s) async {
     final all = servers();
-    final idx = all.indexWhere((x) => x.host == s.host && x.port == s.port);
+    final idx = all.indexWhere(
+      (x) =>
+          x.host == s.host &&
+          x.port == s.port &&
+          x.scheme == s.scheme &&
+          x.transport == s.transport,
+    );
     final PairedServer stored;
     if (idx >= 0) {
       stored = PairedServer(
@@ -1050,6 +1290,9 @@ class LensStore {
         deviceName: s.deviceName,
         deviceModel: s.deviceModel,
         token: s.token,
+        scheme: s.scheme,
+        transport: s.transport,
+        virtual: s.virtualNet || all[idx].virtualNet,
       );
       all[idx] = stored;
     } else {
@@ -1062,6 +1305,9 @@ class LensStore {
         deviceName: s.deviceName,
         deviceModel: s.deviceModel,
         token: s.token,
+        scheme: s.scheme,
+        transport: s.transport,
+        virtual: s.virtualNet,
       );
       all.add(stored);
     }
@@ -1114,7 +1360,86 @@ class LensStore {
     );
   }
 
+  /// 1.3.7: host /status 回报该连接经虚拟网卡进来（viaVirtual）时回填记录
+  /// 标志（只升不降）——让手动输入/历史遗留的 10.x 记录也显示「远程(虚拟网)」。
+  Future<void> markServerVirtual(String id) async {
+    final all = servers();
+    var changed = false;
+    for (final s in all) {
+      if (s.id == id && !s.virtualNet) {
+        s.virtualNet = true;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    await _prefs.setString(
+      _kServers,
+      jsonEncode(all.map((e) => e.toJson()).toList()),
+    );
+  }
+
   Future<void> setActive(String id) => _prefs.setString(_kActive, id);
+
+  /// autoSelect 候选：已配对电脑里排除当前 active 的那台，按存储顺序。
+  /// 纯派生（单测直测）；真实探测在 [pickReachableReceiverWith]。
+  List<PairedServer> autoSelectCandidates() {
+    final current = server;
+    if (current == null) return const [];
+    return servers().where((s) => s.id != current.id).toList();
+  }
+
+  /// autoSelect：并行探测全部候选，按候选顺序返回第一个可达的已配对电脑
+  /// （永不探测当前 active——它正是不可达的那台）。取景页与工作页共用同一
+  /// 实现；[probe] 由调用方提供（生产 = LensApi.reachable，测试 = fake）。
+  ///
+  /// 1.3.7 修复：串行逐个探测时，切网后前几个旧局域网地址各要等满 3 秒超时，
+  /// 轮到最后可达的虚拟网/远程记录要 10 秒以上且只试一轮——改为并行探测
+  /// （总耗时≈单个超时）+ [pickReachableReceiverRetrying] 在窗口内重试。
+  Future<PairedServer?> pickReachableReceiverWith(
+    Future<bool> Function(PairedServer server) probe,
+  ) async {
+    final candidates = autoSelectCandidates();
+    if (candidates.isEmpty) return null;
+    final results = await Future.wait(candidates.map((s) async {
+      try {
+        return await probe(s);
+      } catch (_) {
+        return false;
+      }
+    }));
+    for (var i = 0; i < candidates.length; i++) {
+      if (results[i]) return candidates[i];
+    }
+    return null;
+  }
+
+  /// 1.3.7 autoSelect 重试：切网（WiFi→流量）后 EasyTier 重新握手/打洞、
+  /// 虚拟网或远程通道恢复都要几秒到几十秒，单轮探测大概率全部落空（打洞
+  /// 过渡期经中继时还会被「仅 P2P 直连」守卫 503 挡掉）。在 [window] 内
+  /// 每隔 [interval] 重探一轮，命中即返回；[isCancelled] 返回 true（用户
+  /// 手动切了连接 / 现链路已恢复 / 页面销毁）则提前结束。
+  Future<PairedServer?> pickReachableReceiverRetrying(
+    Future<bool> Function(PairedServer server) probe, {
+    Duration window = const Duration(seconds: 45),
+    Duration interval = const Duration(milliseconds: 2500),
+    bool Function()? isCancelled,
+    void Function()? onRetryWait,
+  }) async {
+    final deadline = DateTime.now().add(window);
+    while (true) {
+      if (isCancelled?.call() ?? false) return null;
+      final hit = await pickReachableReceiverWith(probe);
+      if (hit != null) return hit;
+      if (!DateTime.now().isBefore(deadline)) return null;
+      if (isCancelled?.call() ?? false) return null;
+      onRetryWait?.call();
+      await Future<void>.delayed(interval);
+    }
+  }
+
+  /// 生产入口：探测走 GET /status（3 秒超时）。
+  Future<PairedServer?> pickReachableReceiver(LensApi api) =>
+      pickReachableReceiverWith(api.reachable);
 
   /// Legacy single-server key → list + active pointer.
   void _migrateLegacy() {

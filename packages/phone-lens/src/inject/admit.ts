@@ -16,6 +16,15 @@ export function magicMatches(mediaType: string, head: Buffer): boolean {
 }
 
 /**
+ * MP4 container sniff (1.3.7, POST /upload-video): an ISOBMFF file starts with
+ * a box whose 4-byte big-endian size is followed by the `ftyp` box type.
+ * Enforced on top of the declared Content-Type, never instead of it.
+ */
+export function isMp4(buf: Buffer): boolean {
+  return buf.length >= 12 && buf.toString("latin1", 4, 8) === "ftyp";
+}
+
+/**
  * Persist one image through the durable attachment seam.
  * Falls back to a content-addressed file when the dsh attachments service is
  * not mounted (standalone dev / unusual profile), so uploads never vanish.

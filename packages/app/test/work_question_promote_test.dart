@@ -406,4 +406,128 @@ void main() {
       expect(assistantTexts(), isEmpty);
     });
   });
+
+  // 0.4.0 progress-updates 回归：模型几乎每个 step 都输出「带 tool-call 的
+  // 1-2 句进度」。提问回合只能提升与 ask 同 step 的方案正文；回答续写后的
+  // 进度句必须留在组内折叠（旧实现 _planExposed 粘性全量提升会把它们全部
+  // 平铺成顶层气泡，退出 App 重进（detach 清内存态）才恢复折叠）。
+  group('进度更新回归（0.4.0）', () {
+    Map<String, dynamic> amStep(
+      int seq,
+      int turn,
+      int step,
+      String text, {
+      String? tool,
+    }) =>
+        {
+          'turn': turn,
+          'step': step,
+          'message': {
+            'role': 'assistant',
+            'content': [
+              {'type': 'text', 'text': text},
+              if (tool != null)
+                {
+                  'type': 'tool-call',
+                  'toolCallId': 'tc$seq',
+                  'name': tool,
+                  'arguments': '{}',
+                },
+            ],
+          },
+          'usage': {'inputTokens': 10, 'outputTokens': 5},
+        };
+
+    Map<String, dynamic> tcStep(int seq, int turn, int step, String callId, String name) => {
+          'turn': turn,
+          'step': step,
+          'callId': callId,
+          'name': name,
+          'arguments': '{}',
+        };
+
+    final durableEvents = [
+      ev(1, 'turn/start', {'turn': 1}),
+      // step 1：普通进度叙述（带 tool-call）
+      ev(2, 'assistant/message', amStep(2, 1, 1, '进度一：先看设备状态。', tool: 'pwsh')),
+      ev(3, 'tool/call', tcStep(3, 1, 1, 'c1', 'pwsh')),
+      // step 2：提问 step（方案正文 + ask tool-call 同一条消息）
+      ev(4, 'assistant/message', amStep(4, 1, 2, '方案：请选择 A 或 B。', tool: 'ask_user_question')),
+      ev(5, 'tool/call', tcStep(5, 1, 2, 'q1', 'ask_user_question')),
+      // 用户回答 → 模型续写：step 3 仍是带 tool-call 的进度句
+      ev(6, 'tool/result', {
+        'turn': 1,
+        'step': 2,
+        'callId': 'q1',
+        'message': {
+          'role': 'tool',
+          'source': {'kind': 'tool', 'callId': 'q1'},
+          'toolCallId': 'q1',
+          'content': [
+            {'type': 'text', 'text': 'A'}
+          ],
+          'isError': false,
+        },
+      }),
+      ev(7, 'assistant/message', amStep(7, 1, 3, '进度二：正在执行。', tool: 'pwsh')),
+      ev(8, 'tool/call', tcStep(8, 1, 3, 'c2', 'pwsh')),
+      // step 4：无 tool-call 的终答（正常口径提升）
+      ev(9, 'assistant/message', amStep(9, 1, 4, '全部完成。')),
+      ev(10, 'turn/end', {'turn': 1, 'reason': {'kind': 'completed'}}),
+    ];
+
+    List<String> secondaryTexts(WorkTurnGroup g) => [
+          for (final s in g.segments.whereType<WorkSecondaryOutput>())
+            for (final r in s.rows) r.text,
+        ];
+
+    test('P4-⑩ live：提问 step 方案提升，续写 step 的进度句留在组内折叠', () {
+      work.sendSinkForTest = (_) {};
+      work.subscribe('S');
+      for (final e in durableEvents) {
+        work.debugIngestEventForTest(e);
+      }
+
+      final wrap = turnWraps().single;
+      final g = wrap.group!;
+      expect(g.endReason, 'completed');
+      expect(g.answer.map((a) => a.text).toList(), ['方案：请选择 A 或 B。', '全部完成。']);
+      expect(g.notes.map((n) => n.text).toList(), ['进度一：先看设备状态。', '进度二：正在执行。'],
+          reason: '带 tool-call 的进度句只属于过程叙述，留在组内折叠');
+      expect(assistantTexts(), ['方案：请选择 A 或 B。', '全部完成。'],
+          reason: '顶层只出现提问方案与终答，不出现进度气泡');
+      expect(secondaryTexts(g), ['进度一：先看设备状态。', '进度二：正在执行。'],
+          reason: '进度句进次级输出段（在主折叠内，默认收起）');
+    });
+
+    test('P4-⑪ 冷加载：快照单趟折叠与 live 同归属（冷热一致）', () {
+      work.detach();
+      work.subscribe('S');
+      work.feedFrameForTest({
+        'type': 'session_snapshot',
+        'sessionId': 'S',
+        'hasMore': false,
+        'events': durableEvents,
+      });
+
+      final g = turnWraps().single.group!;
+      expect(g.answer.map((a) => a.text).toList(), ['方案：请选择 A 或 B。', '全部完成。']);
+      expect(g.notes.map((n) => n.text).toList(), ['进度一：先看设备状态。', '进度二：正在执行。']);
+      expect(assistantTexts(), ['方案：请选择 A 或 B。', '全部完成。']);
+      expect(secondaryTexts(g), ['进度一：先看设备状态。', '进度二：正在执行。']);
+    });
+
+    test('P4-⑫ 提问待答 open 阶段：只提升 ask step 的方案，之前的进度句不提前平铺', () {
+      work.sendSinkForTest = (_) {};
+      work.subscribe('S');
+      for (final e in durableEvents.take(5)) {
+        work.debugIngestEventForTest(e);
+      }
+      final g = turnWraps().single.group!;
+      expect(g.open, isTrue);
+      expect(g.answer.map((a) => a.text).toList(), ['方案：请选择 A 或 B。']);
+      expect(g.notes.map((n) => n.text).toList(), ['进度一：先看设备状态。']);
+      expect(assistantTexts(), ['方案：请选择 A 或 B。']);
+    });
+  });
 }

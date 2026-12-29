@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../core/api.dart';
+import '../../core/gallery_pick.dart';
 import '../../core/global_link.dart';
 import '../../core/wallpaper.dart';
 import '../../ui/theme_tokens.dart';
@@ -51,7 +52,7 @@ class _WallpaperSettingsPageState extends State<WallpaperSettingsPage> {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     setState(() => _busy = true);
     try {
-      final bytes = await picked.readAsBytes();
+      final bytes = await readPickedBytes(picked);
       final file = await installWallpaper(
         bytes,
         aspectRatio: size.aspectRatio,

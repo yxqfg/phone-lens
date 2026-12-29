@@ -85,10 +85,13 @@ class WorkCache {
   static const _flushDebounce = Duration(milliseconds: 800);
   static const _indexFlushDebounce = Duration(milliseconds: 250);
 
-  /// serverKey = host:port:deviceId 的稳定短哈希(FNV-1a,跨启动稳定——
-  /// String.hashCode 不保证跨运行一致,不能用)。
-  static String serverKeyFor({required String host, required int port, required String deviceId}) {
-    return 's${_fnv1a('$host:$port:$deviceId').toRadixString(16).padLeft(8, '0')}';
+  /// serverKey = [scheme:]host:port:deviceId 的稳定短哈希(FNV-1a,跨启动稳定——
+  /// String.hashCode 不保证跨运行一致,不能用)。默认 http 省略 scheme 前缀，
+  /// 旧局域网缓存目录 key 逐字节不变；https（1.3.7 远程）单独一档，避免同
+  /// host:port 的局域网/远程会话缓存串用。
+  static String serverKeyFor({required String host, required int port, required String deviceId, String scheme = 'http'}) {
+    final material = scheme == 'http' ? '$host:$port:$deviceId' : '$scheme://$host:$port:$deviceId';
+    return 's${_fnv1a(material).toRadixString(16).padLeft(8, '0')}';
   }
 
   static int _fnv1a(String s) {

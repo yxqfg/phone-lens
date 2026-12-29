@@ -26,6 +26,9 @@ export const VIEW_HTML = `<!doctype html>
   aside { width: 240px; border-left: 1px solid #232c36; padding: 12px; overflow: auto; }
   aside h2 { font-size: 12px; margin: 0 0 8px; color: #9fb0c3; text-transform: uppercase; letter-spacing: .08em; }
   #qrimg { width: 100%; image-rendering: pixelated; background: #fff; padding: 8px; border-radius: 8px; }
+  .qr-tabs { display: flex; gap: 4px; margin: 0 0 8px; }
+  .qr-tab { flex: 1; padding: 5px 4px; font-size: 12px; border-radius: 8px; background: #1f2937; border: 1px solid #2f3b48; color: #9fb0c3; cursor: pointer; }
+  .qr-tab.active { background: #2a5d8f; border-color: #3b7cb5; color: #fff; font-weight: 600; }
   .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
   .row code { background: #1d242d; padding: 2px 8px; border-radius: 6px; letter-spacing: .12em; font-size: 15px; }
   .row a { color: #3b7cb5; text-decoration: none; }
@@ -50,9 +53,15 @@ export const VIEW_HTML = `<!doctype html>
   <div id="stage"><canvas width="854" height="480"></canvas><div id="hint">等待手机连接…</div></div>
   <aside>
     <h2>配对</h2>
+    <div id="qrtabs" class="qr-tabs" style="display:none">
+      <button id="qr-tab-lan" class="qr-tab active">局域网</button>
+      <button id="qr-tab-vpn" class="qr-tab">虚拟网</button>
+      <button id="qr-tab-remote" class="qr-tab">远程</button>
+    </div>
     <img id="qrimg" alt="配对二维码">
     <div class="row"><code id="paircode"></code><button id="refresh">刷新</button></div>
     <div class="row" id="urls"></div>
+    <div class="row"><span id="qhint" style="color:#7d8da0;font-size:11px"></span></div>
     <div class="row"><a href="https://github.com/yxqfg/phone-lens/releases/latest/download/app-release.apk" target="_blank" rel="noopener">📱 手机还没装 App？点此下载（Android APK）</a></div>
     <h2 style="margin-top:14px">快门</h2>
     <div class="row">
@@ -95,23 +104,82 @@ function log(msg, cls) {
 // and a 30s drift/sleep safety net. These timers only ever READ /qr.json —
 // no write endpoint is ever called automatically (AGENTS.md #22).
 let qrExpireTimer = null;
+let qrData = null;
+let qrTab = 'lan';
+const QR_TABS = ['lan', 'vpn', 'remote'];
+function qrTabAvailable(j, t) {
+  if (!j) return false;
+  if (t === 'lan') return !!j.pngDataUrl;
+  if (t === 'vpn') return !!j.virtualPngDataUrl;
+  if (t === 'remote') return !!j.remotePngDataUrl;
+  return false;
+}
+// 1.3.7: 只占一块二维码位；多个码（局域网/虚拟网/远程）用顶部切换条切换，
+// 切换条只在可用码 >1 时显示、高度紧凑（不挤占取景/侧栏空间）。
+function renderQr() {
+  const j = qrData;
+  if (!j) return;
+  const avail = QR_TABS.filter((t) => qrTabAvailable(j, t));
+  if (!avail.includes(qrTab)) qrTab = avail[0] || 'lan';
+  $('qrtabs').style.display = avail.length > 1 ? 'flex' : 'none';
+  for (const t of QR_TABS) {
+    const b = $('qr-tab-' + t);
+    if (!b) continue;
+    b.style.display = avail.includes(t) ? '' : 'none';
+    b.className = 'qr-tab' + (qrTab === t ? ' active' : '');
+  }
+  $('paircode').textContent = j.code || '';
+  let src = '', hint = '', urls = [];
+  if (qrTab === 'vpn') {
+    src = j.virtualPngDataUrl || '';
+    let vhost = j.virtualHost || '';
+    if (!vhost && j.virtualPayload) {
+      try { vhost = new URLSearchParams(String(j.virtualPayload).split('?')[1] || '').get('host') || ''; } catch (e) {}
+    }
+    hint = '虚拟网地址: ' + (vhost || '见二维码') + '（手机接入同一虚拟网(EasyTier 等)后扫码即可，按局域网处理）';
+    if (vhost) urls = ['http://' + vhost + ':' + (location.port || '8791')];
+  } else if (qrTab === 'remote') {
+    src = j.remotePngDataUrl || '';
+    let rurl = '';
+    if (j.remotePayload) {
+      try {
+        const p = new URLSearchParams(String(j.remotePayload).split('?')[1] || '');
+        const rhost = p.get('host') || '';
+        const rscheme = p.get('scheme') || 'https';
+        const rport = p.get('port') || '';
+        if (rhost) rurl = rscheme + '://' + (rhost.indexOf(':') >= 0 ? '[' + rhost + ']' : rhost) + ':' + rport;
+      } catch (e) {}
+    }
+    hint = '远程地址: ' + (rurl || '见二维码') + '（需在 App 开启「远程连接(实验)」后扫码）';
+  } else {
+    src = j.pngDataUrl || '';
+    urls = j.urls || [];
+  }
+  $('qrimg').src = src;
+  $('qhint').textContent = hint;
+  $('qhint').parentElement.style.display = hint ? 'flex' : 'none';
+  // R8-04: build the link rows via textContent — the innerHTML join let a
+  // crafted url string inject markup into this page
+  const urlsBox = $('urls');
+  urlsBox.textContent = '';
+  for (const u of urls) {
+    const s = document.createElement('span');
+    s.style.color = '#7d8da0';
+    s.textContent = String(u);
+    urlsBox.appendChild(s);
+    urlsBox.appendChild(document.createElement('br'));
+  }
+}
+for (const t of QR_TABS) {
+  const b = $('qr-tab-' + t);
+  if (b) b.addEventListener('click', () => { qrTab = t; renderQr(); });
+}
 async function refreshQr() {
   try {
     const r = await fetch('/qr.json');
     const j = await r.json();
-    $('qrimg').src = j.pngDataUrl;
-    $('paircode').textContent = j.code;
-    // R8-04: build the link rows via textContent — the innerHTML join let a
-    // crafted url string inject markup into this page
-    const urlsBox = $('urls');
-    urlsBox.textContent = '';
-    for (const u of (j.urls || [])) {
-      const s = document.createElement('span');
-      s.style.color = '#7d8da0';
-      s.textContent = String(u);
-      urlsBox.appendChild(s);
-      urlsBox.appendChild(document.createElement('br'));
-    }
+    qrData = j;
+    renderQr();
     // R8-03: rotate before the code dies — one-time codes burn after their
     // TTL, so a page left open used to show a dead QR forever
     if (typeof j.expiresAt === 'number' && j.expiresAt > 0) {

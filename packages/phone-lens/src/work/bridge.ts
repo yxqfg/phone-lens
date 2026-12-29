@@ -7,6 +7,7 @@ import type { AppSettingsStore } from "../store/settings.js";
 import type { WorkClientMessage, WorkServerMessage, WorkCommandInfo, WorkSkillInfo, WorkDeviceRow, WorkMentionFile, WorkMentionSession, WorkSessionSearchHit, WorkSessionStats, WorkSessionSummary, WorkQuestionItem, WorkStreamFrame, WorkWorkspaceRow, WorkSubagentRow, PermissionSnapshot, WorkPermissionOption, WorkQueueItem, WorkQueueImage, WorkQueueFile } from "../types.js";
 import { BUILTIN_COMMAND_TOKENS, commandAliases, commandInputMode, resolveCommandToken, standaloneSplitPlan } from "./command-mode.js";
 import { CommandAttemptCache, type CommandAttemptOutcome } from "./command-attempts.js";
+import { workspaceRowDirectory, workspaceRowsFromList } from "./workspace-rows.js";
 
 /**
  * 「工作(Beta)」bridge: mirrors dsh sessions to the phone over /ws/work and
@@ -106,6 +107,11 @@ function sanitizeToolArguments(name: string, args: unknown): unknown {
  * - annotate each root `tool/call` with `ptcCount` (how many nested PTC
  *   dispatches ran under it) and strip the `cua_run_code` program body from
  *   its arguments, on a COPY — never mutating the raw journal rows.
+ * - trim model-stream replay payloads the phone never reads: `data.stream`
+ *   on `assistant/message` / `assistant/attempt` (dsh 0.4.0 journals the
+ *   complete streamed chunk list there — ~45% of the session bytes in a real
+ *   0.4.0-rc.1 session) and `message.source.replayState` (provider replay
+ *   bookkeeping), again on a COPY.
  */
 function prepareOutgoingEvents(events: any[]): any[] {
   if (!Array.isArray(events)) return [];
@@ -138,6 +144,29 @@ function prepareOutgoingEvents(events: any[]): any[] {
             ...(hasPtc ? { ptcCount: n } : {}),
           },
         });
+        continue;
+      }
+    }
+    // Trim 0.4.0 replay payloads (copy, never mutate the journal row).
+    const d = ev?.data;
+    if (d && typeof d === "object") {
+      const hasStream =
+        (ev?.type === "assistant/message" || ev?.type === "assistant/attempt") &&
+        "stream" in d;
+      const src = d?.message?.source;
+      const hasReplay =
+        src && typeof src === "object" && "replayState" in src;
+      if (hasStream || hasReplay) {
+        const { stream: _stream, ...restData } = d;
+        let nextData: any = restData;
+        if (hasReplay) {
+          const { replayState: _replayState, ...restSrc } = src;
+          nextData = {
+            ...restData,
+            message: { ...d.message, source: restSrc },
+          };
+        }
+        out.push({ ...ev, data: nextData });
         continue;
       }
     }
@@ -432,22 +461,27 @@ export class WorkBridge {
       frame: WorkServerMessage;
       phoneSettle: (value: unknown) => void;
       timer: ReturnType<typeof setTimeout>;
+      /** 1.3.8: final cutoff timer — after the 30-min grace window the card is
+       *  parked in expiredInteractions and leaves the answerable table. */
+      finalTimer?: ReturnType<typeof setTimeout>;
       /** Wall clock when the entry was minted — buildApprovalState derives the
        *  row's expiresAt (createdAt + INTERACTION_TIMEOUT_MS) from it (需求4). */
       createdAt: number;
-      /** Set when the phone leg's 5-min hold expired: a late answer can no
-       *  longer win the race and must be rejected, not ack-true'd into a dead
-       *  end whose approval_resolved would never come (recheck-1 §5). */
+      /** 1.3.8: when the 5-min hold passed (the answer window became a grace
+       *  window). Kept answerable until desktop settles or finalTimer fires. */
+      timedAt?: number;
+      /** Set when the 5-min hold passed. 1.3.8: the card is STILL answerable —
+       *  this only drives the App's "已超时，仍可作答" warning + confirmation. */
       timedOut?: boolean;
     }
   >();
   /**
-   * 需求4: cards whose 5-minute phone hold ALREADY lapsed, parked here by the
-   * timeout callback instead of being discarded. A phone that subscribes
-   * after the desktop raised the request still gets the card's CONTENT —
+   * 需求4: cards parked here after their answer window FULLY closed (the
+   * 5-minute hold + 30-minute grace are over, or in legacy hosts the 5-minute
+   * hold). A phone that subscribes afterwards still gets the card's CONTENT —
    * replayed as the same approval_request frame stamped answerable:false
    * (read-only; answerInteraction refuses the id). Entries die at expiresAt
-   * (EXPIRED_RETENTION_MS after the lapse, pruned by pollPendingInput) or
+   * (EXPIRED_RETENTION_MS after parking, pruned by pollPendingInput) or
    * earlier when finish()/teardown clears them.
    */
   private expiredInteractions = new Map<string, { sessionId: string; frame: WorkServerMessage; expiresAt: number }>();
@@ -1086,14 +1120,19 @@ export class WorkBridge {
   }
 
   /**
-   * The phone-leg answer surface: hold until `answerInteraction` resolves it,
-   * the desktop leg (raced via next()) settles first, or 5 minutes pass —
-   * a phone must never be the reason a turn hangs forever.
+   * 1.3.8: the phone-side answer window is no longer a hard lock. After this
+   * hold passes the card is marked timedOut (App shows a warning + confirm)
+   * but REMAINS answerable during the grace window (EXPIRED_RETENTION_MS)
+   * until the desktop leg settles or the final cutoff fires — a phone-only
+   * user must not be forced to abort the whole turn.
    */
   private static INTERACTION_TIMEOUT_MS = 300_000;
 
-  /** 需求4: how long a lapsed card stays replayable (answerable:false) in
-   *  expiredInteractions after its 5-minute phone hold expired. */
+  /**
+   * 需求4 + 1.3.8: the grace window after the 5-min hold (still answerable),
+   * then the read-only replay retention once the final cutoff parks the card
+   * in expiredInteractions (answerable:false).
+   */
   private static EXPIRED_RETENTION_MS = 30 * 60_000;
 
   /** Snapshot baseline split threshold (recheck-4 §3.2): slices on EVENT
@@ -1142,15 +1181,25 @@ export class WorkBridge {
     }
 
     // start the desktop leg FIRST (synchronously enter the chain), then race
+    // C1 (1.3.8): keep the rejection instead of flattening it to "unavailable".
+    // For approval "unavailable" is a legal fail-closed outcome (dsh normalizes
+    // anything to it), but a question answer MUST be an object: an aborted
+    // ask_user_question has to reject so dsh reports ASK_ABORTED, not feed
+    // `undefined` into `result.answers.map` (the TypeError that used to be
+    // written into the durable tool/result on cancel).
     let desktop: Promise<unknown>;
     try {
       desktop = Promise.resolve(next());
     } catch (error) {
-      desktop = Promise.resolve("unavailable");
+      desktop = Promise.reject(error);
     }
-    desktop = desktop.catch(() => "unavailable");
+    type DesktopOutcome = { ok: true; value: unknown } | { ok: false; error: unknown };
+    const desktopOutcome: Promise<DesktopOutcome> = desktop.then(
+      (value) => ({ ok: true as const, value }),
+      (error) => (kind === "approval" ? ({ ok: true as const, value: "unavailable" } as DesktopOutcome) : ({ ok: false as const, error } as DesktopOutcome)),
+    );
 
-    const raced = new Promise<unknown>((resolve) => {
+    const raced = new Promise<unknown>((resolve, reject) => {
       let settled = false;
       this.log("info", `race ${kind} enter sid=${sessionId.slice(0, 12)} id=${id}`);
       const finish = (outcome: unknown, extra: "phone" | "desktop") => {
@@ -1158,6 +1207,7 @@ export class WorkBridge {
         settled = true;
         this.log("info", `race ${kind} settled via ${extra} outcome=${typeof outcome === "string" ? outcome : "answers"}`);
         clearTimeout(timer);
+        clearTimeout(finalTimer);
         this.pendingInteractions.delete(id);
         // 需求4: the request settled — a lapsed (answerable:false) copy must
         // stop replaying too, otherwise a phone subscribing later would see a
@@ -1166,14 +1216,33 @@ export class WorkBridge {
         // lane-01 R5: cards ride forward(sessionId) — resolve notices follow
         // the same route instead of spamming every other session's phones
         // (their App filters the frame out anyway; pure dead bytes).
+        const resolvedOutcome = typeof outcome === "string" ? outcome : "answered";
         this.forward(sessionId, {
           type: "approval_resolved",
           sessionId,
           id,
           ...(typeof outcome === "string" ? { outcome } : outcome && typeof outcome === "object" ? { outcome: "answered" } : {}),
         } satisfies WorkServerMessage);
+        // 1.3.8: global alert cleanup (clients not subscribed to this session
+        // never saw approval_resolved, so their notification needs its own).
+        this.broadcastInteractionResolved(sessionId, id, resolvedOutcome);
         if (extra === "phone") this.settleDesktopRemoteLeg(kind, req, outcome);
         resolve(outcome);
+      };
+      // C1 (1.3.8): the waterfall itself rejected — e.g. the turn was cancelled
+      // while the request was pending. Clean up exactly like finish(), then
+      // reject so dsh sees a real abort instead of a malformed "answer".
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.log("warn", `race ${kind} rejected via desktop: ${String(error).slice(0, 120)}`);
+        clearTimeout(timer);
+        clearTimeout(finalTimer);
+        this.pendingInteractions.delete(id);
+        this.expiredInteractions.delete(id);
+        this.forward(sessionId, { type: "approval_resolved", sessionId, id, outcome: "cancelled" } satisfies WorkServerMessage);
+        this.broadcastInteractionResolved(sessionId, id, "cancelled");
+        reject(error);
       };
       const entry: {
         sessionId: string;
@@ -1181,7 +1250,9 @@ export class WorkBridge {
         frame: WorkServerMessage;
         phoneSettle: (value: unknown) => void;
         timer: ReturnType<typeof setTimeout>;
+        finalTimer?: ReturnType<typeof setTimeout>;
         createdAt: number;
+        timedAt?: number;
         timedOut?: boolean;
       } = {
         sessionId,
@@ -1192,55 +1263,68 @@ export class WorkBridge {
         createdAt: Date.now(),
       };
       // phone leg: resolves with a VALID answer (set by answerInteraction) or
-      // null (timeout). Must never hold dispose open.
+      // null at the FINAL cutoff. Must never hold dispose open.
+      // 1.3.8: the 5-minute hold no longer locks the card. It only marks the
+      // entry timedOut (App shows "已超过 5 分钟，仍可作答" + confirm) and keeps
+      // it answerable for the grace window; the finalTimer below is the real
+      // cutoff.
       const timer = setTimeout(() => {
-        // mark the entry BEFORE settling: a late answer racing this timeout
-        // must be rejected instead of ack-true'd into a dead end (H13)
         entry.timedOut = true;
-        // R6-02: drop the entry from the pending table NOW — the very next
-        // approval_state broadcast drops this id from interactionIds and the
-        // App's contract-4 reconcile (work_store.dart) clears the card, instead
-        // of the card lingering for the desktop leg's full (possibly unbounded)
-        // tail. The entry object itself stays alive in this closure: when the
-        // desktop leg eventually settles, finish() forwards approval_resolved
-        // (a no-op on a phone that already cleared the card) and its delete()
-        // of an absent id is harmless.
+        entry.timedAt = Date.now();
+        this.log("info", `race ${kind} timed out (still answerable) sid=${sessionId.slice(0, 12)} id=${id}`);
+        this.pushApprovalState(sessionId);
+      }, WorkBridge.INTERACTION_TIMEOUT_MS);
+      if (typeof timer.unref === "function") timer.unref();
+      // final cutoff (5-min hold + 30-min grace): now the phone leg really
+      // gives up — park the card in the read-only expired table for
+      // EXPIRED_RETENTION_MS replay, drop it from the answerable table, then
+      // let the desktop leg settle the race (phoneSettle(null) → await desktop).
+      const finalTimer = setTimeout(() => {
+        if (settled) return;
+        entry.timedOut = true;
+        entry.timedAt = entry.timedAt ?? Date.now();
         this.pendingInteractions.delete(id);
-        // 需求4: park the card in the expired table instead of discarding it —
-        // a phone that subscribes afterwards still sees WHAT was asked (the
-        // same approval_request frame replayed with answerable:false) for the
-        // next EXPIRED_RETENTION_MS; pollPendingInput prunes it at expiresAt.
         this.expiredInteractions.set(id, {
           sessionId,
           frame,
           expiresAt: Date.now() + WorkBridge.EXPIRED_RETENTION_MS,
         });
         this.pushApprovalState(sessionId);
+        this.broadcastInteractionResolved(sessionId, id, "expired");
         entry.phoneSettle(null);
-      }, WorkBridge.INTERACTION_TIMEOUT_MS);
-      if (typeof timer.unref === "function") timer.unref();
+      }, WorkBridge.INTERACTION_TIMEOUT_MS + WorkBridge.EXPIRED_RETENTION_MS);
+      if (typeof finalTimer.unref === "function") finalTimer.unref();
       entry.timer = timer;
+      entry.finalTimer = finalTimer;
       this.pendingInteractions.set(id, entry);
       const phoneP = new Promise<{ value: unknown; from: "phone" }>((resolvePhone) => {
         entry.phoneSettle = (value: unknown) => resolvePhone({ value, from: "phone" });
       });
-      const desktopP = desktop.then((value) => ({ value, from: "desktop" as const }));
+      const desktopP = desktopOutcome.then((outcome) => ({ outcome, from: "desktop" as const }));
       void Promise.race([phoneP, desktopP]).then(async (first) => {
         if (first.from === "phone") {
           if (first.value == null) {
-            // phone leg timed out without an answer: stop competing, let the
+            // phone leg gave up at the final cutoff: stop competing, let the
             // desktop (or the waterfall's fail-closed tail) settle it
-            finish(await desktop, "desktop");
+            const outcome = await desktopOutcome;
+            if (outcome.ok) finish(outcome.value, "desktop");
+            else fail(outcome.error);
           } else {
             finish(first.value, "phone");
           }
         } else {
-          finish(first.value, "desktop");
+          const outcome = first.outcome;
+          if (outcome.ok) finish(outcome.value, "desktop");
+          else fail(outcome.error);
         }
       });
       // announce the card after the race is armed so an instant phone answer
       // can never fall through the cracks
       this.forward(sessionId, frame);
+      // 1.3.8: lightweight global alert for clients NOT subscribed to this
+      // session (subscribers already got the full approval_request above), so
+      // any device/any page can raise a system notification.
+      this.broadcastInteractionAlert(sessionId, id, frame, entry.createdAt);
     });
     // lane-10 L3: state().pendingInput only ever carries the bare kind string
     // (host maps getPendingRemoteEvents → "approval"/"question"/"other"), so
@@ -1417,13 +1501,9 @@ export class WorkBridge {
     if (!entry || entry.sessionId !== msg.sessionId) {
       return this.ack(client, msg.reqId, false, "该请求已结束（可能在电脑端已处理）");
     }
-    // H13: the phone leg already timed out — the desktop leg owns the outcome
-    // now, so this answer can no longer win the race. Reject it: an ack true
-    // here would grey out the card while its approval_resolved only arrives
-    // when the desktop eventually settles (recheck-1 §5's stale-card window).
-    if (entry.timedOut === true) {
-      return this.ack(client, msg.reqId, false, "该请求已超时关闭，请在电脑端处理");
-    }
+    // 1.3.8: a card whose 5-minute hold passed is still answerable during the
+    // grace window (entry stays in pendingInteractions until the final cutoff
+    // or the desktop leg settles) — no timedOut rejection here any more.
     if (msg.type === "approval_answer") {
       if (entry.kind !== "approval") return this.ack(client, msg.reqId, false, "请求类型不匹配");
       if (msg.outcome !== "allowed-once" && msg.outcome !== "rejected") {
@@ -1463,12 +1543,11 @@ export class WorkBridge {
    */
   private replayPendingInteractions(client: WorkClient): void {
     for (const entry of this.pendingInteractions.values()) {
-      // R6-02: a timed-out card is dead — its id was already dropped from the
-      // pending table (the reconcile broadcast cleared the App's card), so
-      // re-dealing it on reconnect would resurrect a card no answer can settle
-      // (answerInteraction rejects timed-out ids).
-      if (entry.timedOut === true) continue;
-      if (entry.sessionId === client.sessionId) this.sendTo(client, entry.frame);
+      if (entry.sessionId !== client.sessionId) continue;
+      // 1.3.8: entries past the 5-min hold are STILL answerable during the
+      // grace window — replay them with timedOut:true so the App shows the
+      // warning, instead of skipping them (the old R6-02 skip is gone).
+      this.sendTo(client, entry.timedOut === true ? ({ ...entry.frame, timedOut: true } as WorkServerMessage) : entry.frame);
     }
     for (const expired of this.expiredInteractions.values()) {
       if (expired.sessionId !== client.sessionId) continue;
@@ -1490,7 +1569,10 @@ export class WorkBridge {
     this.pendingApprovals.clear();
     // held interaction promises fall through to their desktop leg / timer —
     // the waterfall still settles, just without a phone in the race
-    for (const entry of this.pendingInteractions.values()) clearTimeout(entry.timer);
+    for (const entry of this.pendingInteractions.values()) {
+      clearTimeout(entry.timer);
+      if (entry.finalTimer) clearTimeout(entry.finalTimer);
+    }
     this.pendingInteractions.clear();
     // 需求4: lapsed-card copies die with the taps too (a re-enable starts from
     // a clean slate; nothing keeps replaying cards from a disabled bridge)
@@ -1760,7 +1842,7 @@ export class WorkBridge {
   private buildApprovalState(sessionId: string): Extract<WorkServerMessage, { type: "approval_state" }> {
     const pending: Extract<WorkServerMessage, { type: "approval_state" }>["pending"] = [];
     for (const [id, entry] of this.pendingInteractions) {
-      if (entry.sessionId !== sessionId || entry.timedOut === true) continue;
+      if (entry.sessionId !== sessionId) continue;
       const fr = entry.frame.type === "approval_request" ? entry.frame : null;
       if (!fr) continue;
       pending.push({
@@ -1772,7 +1854,15 @@ export class WorkBridge {
         ...(fr.displayReason !== undefined ? { displayReason: fr.displayReason } : {}),
         ...(Array.isArray(fr.questions) ? { questionCount: fr.questions.length } : {}),
         answerable: true,
-        expiresAt: entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS,
+        // 1.3.8: past the 5-min hold the card stays answerable (grace window)
+        // and is flagged timedOut so the App warns + confirms before sending.
+        ...(entry.timedOut === true ? { timedOut: true } : {}),
+        // inside the hold → end of the 5-min window; past the hold → the final
+        // cutoff at the end of the 30-min grace window.
+        expiresAt:
+          entry.timedOut === true
+            ? (entry.timedAt ?? entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS) + WorkBridge.EXPIRED_RETENTION_MS
+            : entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS,
       });
     }
     for (const [id, expired] of this.expiredInteractions) {
@@ -1825,6 +1915,54 @@ export class WorkBridge {
   }
 
   private broadcast(msg: WorkServerMessage): void {
+    const text = JSON.stringify(msg);
+    for (const c of this.clients) {
+      if (c.ws.readyState === c.ws.OPEN) {
+        try {
+          c.ws.send(text);
+        } catch {}
+      }
+    }
+  }
+
+  /**
+   * 1.3.8: lightweight global alert for clients NOT subscribed to this session
+   * (subscribers receive the full approval_request via forward()). Carries only
+   * what a system notification needs — never question text or tool args.
+   */
+  private broadcastInteractionAlert(sessionId: string, id: string, frame: WorkServerMessage, createdAt: number): void {
+    if (frame.type !== "approval_request") return;
+    const questionCount = Array.isArray(frame.questions) ? frame.questions.length : undefined;
+    const expiresAt = createdAt + WorkBridge.INTERACTION_TIMEOUT_MS;
+    const alert: WorkServerMessage = {
+      type: "interaction_alert",
+      sessionId,
+      id,
+      kind: frame.kind,
+      ...(frame.toolName !== undefined ? { toolName: frame.toolName } : {}),
+      ...(questionCount !== undefined ? { questionCount } : {}),
+      createdAt,
+      expiresAt,
+    };
+    const text = JSON.stringify(alert);
+    for (const c of this.clients) {
+      if (c.sessionId === sessionId) continue; // full frame already forwarded
+      if (c.ws.readyState === c.ws.OPEN) {
+        try {
+          c.ws.send(text);
+        } catch {}
+      }
+    }
+  }
+
+  /** 1.3.8: global alert cleanup (settled / aborted / final cutoff). */
+  private broadcastInteractionResolved(sessionId: string, id: string, outcome?: string): void {
+    const msg: WorkServerMessage = {
+      type: "interaction_alert_resolved",
+      sessionId,
+      id,
+      ...(outcome !== undefined ? { outcome } : {}),
+    };
     const text = JSON.stringify(msg);
     for (const c of this.clients) {
       if (c.ws.readyState === c.ws.OPEN) {
@@ -2211,14 +2349,19 @@ export class WorkBridge {
         commandInputModes: true,
         coldCommandResume: true,
         commandIdempotency: true,
-        // 1.2.5: 对话内容搜索已实现但【暂不启用】——dsh 当前版本的
-        // sessionQuery 索引默认 `openAt: never`,搜索会被
-        // SESSION_QUERY_SEARCH_DISABLED 拒绝(手机端看到一坨英文报错)。
-        // 等官方把索引作为正式功能默认开启(或用户主动配置)后,把这一行改回
-        // `sessionSearch: true` 即可——App 侧的能力位门禁/静默降级路径已就位,
-        // 不需要改 App / 重装 APK。设为 false 而非删除:能力位仍在协议里,
-        // 便于灰度/测试时单点打开。
-        sessionSearch: false,
+        // 1.2.5 / 1.3.8: 对话内容搜索（dsh 0.4.0 起正式启用）。
+        // dsh 0.4.0 把旧 sessionController.search 换成了 `searchStream`
+        // （独立 ctx.sessionSearch SQLite FTS5 索引，默认挂载并后台构建，桌面
+        // 侧边栏搜索走同一索引）——能力位改回 true，App 端按字段/高亮/索引
+        // 构建状态渲染。若目标 dsh 没挂索引（done.available:false）或没有
+        // searchStream/search，host 回 unavailable=true，App 给降级提示；
+        // 旧 host 缺这个能力位时 App 仍会静默只做本地筛选。
+        sessionSearch: true,
+        // 1.4.0: within-session search (`session_search.sessionId`) served
+        // through dsh 0.4.0 ctx.sessionSearch.searchSession — hits carry
+        // event seq/time so the App can jump to the matching round and drive
+        // the search navigator. Old hosts omit it → App local-scan fallback.
+        sessionSearchWithin: true,
         // 需求5: direct-child subagent directory (`subagents_req` + pushes).
         // Legacy hosts omit the flag and the phone hides the section.
         subagents: true,
@@ -2228,6 +2371,10 @@ export class WorkBridge {
         queue: true,
         queueResume: true,
         queueEditAttachments: true,
+        // 1.3.8: global interaction_alert broadcasts (system notification on
+        // any page/session) + the grace window (timedOut cards stay answerable).
+        interactionAlerts: true,
+        interactionGrace: true,
       },
     });
     // reconnect handshake: cards that were live when the phone dropped come
@@ -2289,6 +2436,9 @@ export class WorkBridge {
         return;
       case "work_rename_workspace":
         void this.handleWorkRenameWorkspace(client, msg);
+        return;
+      case "work_rename_session":
+        void this.handleWorkRenameSession(client, msg);
         return;
       case "history_page":
         void this.handleHistoryPage(client, msg);
@@ -2471,11 +2621,11 @@ export class WorkBridge {
     return this.ack(client, msg.reqId, true, undefined, { count: this.interactionCount(msg.sessionId) });
   }
 
-  /** Live (non-lapsed) + lapsed interactive card count for one session (需求4). */
+  /** Live (incl. grace-window) + parked read-only interactive card count. */
   private interactionCount(sessionId: string): number {
     let n = 0;
     for (const e of this.pendingInteractions.values()) {
-      if (e.sessionId === sessionId && e.timedOut !== true) n++;
+      if (e.sessionId === sessionId) n++;
     }
     for (const e of this.expiredInteractions.values()) {
       if (e.sessionId === sessionId) n++;
@@ -2641,25 +2791,95 @@ export class WorkBridge {
         this.ack(client, msg.reqId, true);
         return;
       case "session_search": {
-        // mock parity: a deterministic content hit so the App's 内容匹配
-        // section, snippet highlight and empty/unavailable states are all
-        // exercisable without a real dsh host.
-        const q = String(msg.query ?? "").trim().toLowerCase();
-        const hits: WorkSessionSearchHit[] = [];
-        if (q) {
-          for (const s of this.mockSessions) {
-            const snippet = `…这里是 ${s.title ?? s.sessionId} 的对话内容,命中「${msg.query}」的上下文片段…`;
-            if ((s.title ?? "").toLowerCase().includes(q) || q.length >= 2) {
-              hits.push({ sessionId: s.sessionId, title: s.title, cwd: s.cwd, snippet });
+        // mock parity: deterministic content hits so the App's 内容匹配
+        // section, field labels, highlight spans, paging and empty/unavailable
+        // states are all exercisable without a real dsh host.
+        const rawQuery = String(msg.query ?? "").trim();
+        const q = rawQuery.toLowerCase();
+        // 1.4.0 mock parity: within-session search (sessionId) — hits mirror
+        // the seeded mock conversation's real event seqs so the search
+        // navigator can resolve and jump to a round offline.
+        if (typeof msg.sessionId === "string" && msg.sessionId) {
+          const sid = msg.sessionId;
+          const now = Date.now();
+          const pool: Array<{
+            seq: number;
+            time: number;
+            field: "prompt" | "response" | "thinking" | "tool-call" | "tool-result";
+            text: string;
+          }> = [
+            { seq: 3, time: now - 118_000, field: "prompt", text: "登录页在空表单提交时会崩溃,帮我修一下" },
+            { seq: 5, time: now - 116_000, field: "tool-call", text: '{"path":"lib/login.dart"}' },
+            { seq: 6, time: now - 115_000, field: "tool-result", text: "class LoginPage extends StatefulWidget {...}" },
+            { seq: 7, time: now - 114_000, field: "tool-call", text: '{"path":"lib/login.dart","old":"form.validate()","new":"form?.validate()"}' },
+            { seq: 8, time: now - 113_000, field: "tool-result", text: "old string not found" },
+            { seq: 10, time: now - 90_000, field: "response", text: "已修复:空表单时 `form` 为 null 导致崩溃。我把 `form.validate()` 改成了空安全的 `form?.validate()`,并在提交前加了空值检查。现在空表单提交会显示提示而不是崩溃。" },
+          ];
+          const items: WorkSessionSearchHit[] = [];
+          if (q) {
+            for (const p of pool) {
+              const at = p.text.toLowerCase().indexOf(q);
+              if (at < 0) continue;
+              items.push({
+                sessionId: sid,
+                snippet: p.text,
+                field: p.field,
+                seq: p.seq,
+                time: p.time,
+                highlights: [{ start: at, end: at + rawQuery.length }],
+              });
             }
           }
+          this.sendTo(client, {
+            type: "session_search_result",
+            reqId: msg.reqId,
+            query: msg.query,
+            items,
+            hasMore: false,
+            available: true,
+            complete: true,
+            sessionId: sid,
+            within: true,
+          });
+          return;
         }
+        const seen = new Set(
+          Array.isArray(msg.seen)
+            ? msg.seen.filter((x): x is string => typeof x === "string")
+            : [],
+        );
+        const all: WorkSessionSearchHit[] = [];
+        if (q) {
+          for (const s of this.mockSessions) {
+            if (seen.has(s.sessionId)) continue;
+            const title = s.title ?? s.sessionId;
+            const titleHit = title.toLowerCase().includes(q);
+            if (!titleHit && q.length < 1) continue;
+            const snippet = `…这里是 ${title} 的对话内容,命中「${rawQuery}」的上下文片段…`;
+            const hitAt = snippet.toLowerCase().indexOf(q);
+            all.push({
+              sessionId: s.sessionId,
+              ...(s.title ? { title: s.title } : {}),
+              ...(s.cwd ? { cwd: s.cwd } : {}),
+              snippet,
+              field: titleHit ? "title" : "response",
+              ...(hitAt >= 0
+                ? { highlights: [{ start: hitAt, end: hitAt + rawQuery.length }] }
+                : {}),
+            });
+          }
+        }
+        const limit = msg.expanded === true ? 100 : 20;
         this.sendTo(client, {
           type: "session_search_result",
           reqId: msg.reqId,
           query: msg.query,
-          items: hits.slice(0, 20),
-          hasMore: hits.length > 20,
+          items: all.slice(0, limit),
+          hasMore: all.length > limit,
+          available: true,
+          complete: true,
+          ...(msg.expanded === true ? { expanded: true as const } : {}),
+          ...(msg.continuation === true ? { continuation: true as const } : {}),
         });
         return;
       }
@@ -2738,6 +2958,26 @@ export class WorkBridge {
         );
         this.broadcast({ type: "session_list", sessions: this.mockSessions, workspaces: this.mockWorkspaces, archivedSessionIds: [] });
         this.ack(client, msg.reqId, true, undefined, { workspaceId: msg.workspaceId, title });
+        return;
+      }
+      case "work_rename_session": {
+        // mock parity: same validation as the real handler (trim, non-blank,
+        // no uniqueness rule). Lets dev.js smoke drive the session rename.
+        const title = typeof msg.title === "string" ? msg.title.trim() : "";
+        if (!title) {
+          this.ack(client, msg.reqId, false, "会话名称不能为空");
+          return;
+        }
+        const target = this.mockSessions.find((r) => r.sessionId === msg.sessionId);
+        if (!target) {
+          this.ack(client, msg.reqId, false, "会话不存在");
+          return;
+        }
+        this.mockSessions = this.mockSessions.map((r) =>
+          r.sessionId === msg.sessionId ? { ...r, title } : r,
+        );
+        this.broadcast({ type: "session_list", sessions: this.mockSessions, workspaces: this.mockWorkspaces, archivedSessionIds: [] });
+        this.ack(client, msg.reqId, true, undefined, { sessionId: msg.sessionId, title });
         return;
       }
       case "session_subscribe": {
@@ -3174,16 +3414,26 @@ export class WorkBridge {
   }
 
   /**
-   * 1.2.5: dialogue-content search delegated to the host's own
-   * sessionController.search — read-only, never activates a matching cold
-   * session (the provider walks persisted logs). Results carry sessionId +
-   * snippet only; title/cwd are joined from the session list so the phone can
-   * render sessions it never opened. A newer search from the same client
-   * aborts the previous one (two overlapping cold-log walks would burn the
-   * host's provider-call budget for nothing).
+   * 1.2.5 / 1.3.8: dialogue-content search delegated to dsh's own session
+   * search — read-only, never activates a matching cold session.
+   *
+   * dsh 0.4.0 exposes `sessionController.searchStream(request, signal)` — a
+   * cold-safe stream over the built-in `ctx.sessionSearch` SQLite FTS index
+   * (titles, prompts, responses, thinking, tool calls; the same index the
+   * desktop sidebar searches). `matches` frames carry `{sessionId, title?,
+   * field, snippet, highlights}` and the terminal `done` frame carries
+   * `{hasMore, available, complete, progress?}`. We collect the bounded first
+   * page (or expanded window) into one result frame and join `cwd` (and a
+   * fallback title) from `sc.list()` — searchStream hits have no cwd.
+   *
+   * Legacy dsh (0.3.x) only has `search(request, signal)` returning
+   * `{items:[{sessionId, snippet}], hasMore}`; keep that path as fallback so
+   * old deployments don't regress. A newer search from the same client aborts
+   * the previous one (two overlapping sweeps would burn host work for nothing).
+   * A 10s watchdog turns a wedged provider into `error: "搜索超时"`.
    */
   private async handleSessionSearch(client: WorkClient, msg: Extract<WorkClientMessage, { type: "session_search" }>): Promise<void> {
-    const query = String(msg.query ?? "").trim();
+    const query = String(msg.query ?? "").trim().replace(/\0/g, "").slice(0, 500);
     if (!query) {
       this.ack(client, msg.reqId, false, "搜索关键词不能为空");
       return;
@@ -3191,7 +3441,17 @@ export class WorkBridge {
     const sendResult = (
       items: WorkSessionSearchHit[],
       hasMore: boolean,
-      extra?: { unavailable?: true; error?: string },
+      extra?: {
+        unavailable?: true;
+        error?: string;
+        available?: boolean;
+        complete?: boolean;
+        indexState?: "indexing" | "settled" | "failed";
+        expanded?: true;
+        continuation?: true;
+        sessionId?: string;
+        within?: true;
+      },
     ) => {
       this.sendTo(client, {
         type: "session_search_result",
@@ -3201,14 +3461,156 @@ export class WorkBridge {
         hasMore,
         ...(extra?.unavailable ? { unavailable: true as const } : {}),
         ...(extra?.error ? { error: extra.error } : {}),
+        ...(extra?.available === undefined ? {} : { available: extra.available }),
+        ...(extra?.complete === undefined ? {} : { complete: extra.complete }),
+        ...(extra?.indexState ? { indexState: extra.indexState } : {}),
+        ...(extra?.expanded ? { expanded: true as const } : {}),
+        ...(extra?.continuation ? { continuation: true as const } : {}),
+        ...(extra?.sessionId ? { sessionId: extra.sessionId } : {}),
+        ...(extra?.within ? { within: true as const } : {}),
       });
     };
+    // 1.4.0: within-session search for the App's search navigator. dsh 0.4.0's
+    // ctx.sessionSearch.searchSession returns matches carrying the real journal
+    // event `seq` + `time` (the cross-session searchStream projection strips
+    // them). Hits are sorted by (seq asc, field order) so prev/next walks the
+    // conversation top-to-bottom; title hits are dropped (no scrollable row).
+    const withinSessionId =
+      typeof msg.sessionId === "string" ? msg.sessionId.trim().slice(0, 200) : "";
+    if (withinSessionId) {
+      client.searchAbort?.abort();
+      const ac = new AbortController();
+      client.searchAbort = ac;
+      const timer = setTimeout(() => ac.abort(), 10_000);
+      const unref = (timer as unknown as { unref?: () => void }).unref;
+      if (typeof unref === "function") unref.call(timer);
+      try {
+        const ctx = this.ctx as Record<string, any>;
+        const svc = typeof ctx.get === "function" ? ctx.get("sessionSearch") : undefined;
+        if (!svc || typeof svc.searchSession !== "function") {
+          sendResult([], false, { unavailable: true, sessionId: withinSessionId, within: true });
+          return;
+        }
+        let caps: any;
+        try {
+          caps = typeof svc.capabilities === "function" ? svc.capabilities() : undefined;
+        } catch {}
+        if (caps && caps.enabled === false) {
+          sendResult([], false, { unavailable: true, sessionId: withinSessionId, within: true });
+          return;
+        }
+        const maxLimit =
+          Number.isSafeInteger(caps?.maxLimit) && caps.maxLimit > 0 ? Math.min(100, caps.maxLimit) : 100;
+        const res = await svc.searchSession(
+          {
+            sessionId: withinSessionId,
+            query,
+            // Exclude `title` — a title hit has no scrollable row to jump to.
+            fields: ["prompt", "response", "thinking", "tool-call", "tool-result"],
+            limit: maxLimit,
+          },
+          { signal: ac.signal },
+        );
+        if (client.searchAbort !== ac) return; // superseded while searching
+        if (ac.signal.aborted) {
+          sendResult([], false, { error: "搜索超时", sessionId: withinSessionId, within: true });
+          return;
+        }
+        const FIELD_RANK: Record<string, number> = {
+          prompt: 0,
+          thinking: 1,
+          response: 2,
+          "tool-call": 3,
+          "tool-result": 4,
+        };
+        const CONTENT_FIELDS = new Set(["prompt", "thinking", "response", "tool-call", "tool-result"]);
+        const hits: WorkSessionSearchHit[] = [];
+        const seenKeys = new Set<string>();
+        for (const raw of Array.isArray(res?.items) ? res.items : []) {
+          const field =
+            typeof raw?.field === "string" && CONTENT_FIELDS.has(raw.field)
+              ? (raw.field as WorkSessionSearchHit["field"])
+              : undefined;
+          const seq = Number(raw?.seq);
+          const time = Number(raw?.time);
+          if (!field || !Number.isSafeInteger(seq) || seq < 0) continue;
+          const key = `${seq}|${field}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const snippet = String(raw?.snippet ?? "");
+          const highlights: NonNullable<WorkSessionSearchHit["highlights"]> = [];
+          if (Array.isArray(raw?.highlights)) {
+            for (const h of raw.highlights) {
+              const start = Number(h?.start);
+              const end = Number(h?.end);
+              if (
+                Number.isInteger(start) &&
+                Number.isInteger(end) &&
+                start >= 0 &&
+                end > start &&
+                end <= snippet.length
+              ) {
+                highlights.push({ start, end });
+              }
+            }
+            highlights.sort((a, b) => a.start - b.start || a.end - b.end);
+          }
+          hits.push({
+            sessionId: withinSessionId,
+            ...(typeof res?.cwd === "string" && res.cwd ? { cwd: res.cwd } : {}),
+            snippet,
+            field,
+            seq,
+            ...(Number.isFinite(time) ? { time } : {}),
+            ...(highlights.length ? { highlights } : {}),
+          });
+        }
+        hits.sort(
+          (a, b) =>
+            (a.seq ?? 0) - (b.seq ?? 0) ||
+            (FIELD_RANK[a.field ?? ""] ?? 9) - (FIELD_RANK[b.field ?? ""] ?? 9),
+        );
+        sendResult(hits, res?.hasMore === true, {
+          available: true,
+          complete: res?.complete === true,
+          sessionId: withinSessionId,
+          within: true,
+        });
+      } catch (error) {
+        if (client.searchAbort !== ac) return; // superseded: stay silent
+        const text = String(error);
+        if (
+          /session search is unavailable|session search is disabled|SESSION_SEARCH_DISABLED|does not mount/i.test(
+            text,
+          )
+        ) {
+          sendResult([], false, { unavailable: true, sessionId: withinSessionId, within: true });
+        } else if (ac.signal.aborted) {
+          sendResult([], false, { error: "搜索超时", sessionId: withinSessionId, within: true });
+        } else {
+          // e.g. SESSION_SEARCH_SESSION_NOT_FOUND (not indexed yet) — the App
+          // treats any error as "fall back to local scan over loaded events".
+          this.log("warn", `work session within-search failed: ${text.slice(0, 200)}`);
+          sendResult([], false, {
+            error: text.slice(0, 160),
+            sessionId: withinSessionId,
+            within: true,
+          });
+        }
+      } finally {
+        clearTimeout(timer);
+        if (client.searchAbort === ac) client.searchAbort = undefined;
+      }
+      return;
+    }
     const sc = await this.awaitController();
-    if (!sc || typeof sc.search !== "function") {
+    const hasStream = !!sc && typeof sc.searchStream === "function";
+    const hasLegacy = !!sc && typeof sc.search === "function";
+    if (!sc || (!hasStream && !hasLegacy)) {
       sendResult([], false, { unavailable: true });
       return;
     }
-    // a newer search supersedes this one (cancel the in-flight walk)
+    // a newer search supersedes this one (cancel the in-flight sweep)
     client.searchAbort?.abort();
     const ac = new AbortController();
     client.searchAbort = ac;
@@ -3216,49 +3618,143 @@ export class WorkBridge {
     const unref = (timer as unknown as { unref?: () => void }).unref;
     if (typeof unref === "function") unref.call(timer);
     try {
-      // 2026-12-07 实测修正:暴露给插件的 sessionController.search 是 Remote
-      // 包装层(asar dsh-api-session-controller/lib/index.js `async search(request,
-      // signal)` → `this.listState.search(request.query, signal)`),query 装在
-      // request 对象里。直接传字符串会让 request.query===undefined → dsh 内部
-      // normalizeSearchQuery(undefined).trim() 抛 TypeError(手机端看到「Type
-      // error: cannot read properties of undefined reading trim」)。dsh caps the
-      // query at 500 UTF-16 units and the result at 20 sessions.
-      const res = (await sc.search({ query: query.slice(0, 500) }, ac.signal)) as any;
-      const rawItems = Array.isArray(res?.items) ? res.items : [];
-      // title/cwd join: sc.list() is cold-cheap (headers + projection cache)
-      const rows = new Map<string, { title?: string; cwd?: string }>();
-      try {
-        const listed = await sc.list();
-        for (const it of this.extractItems(listed)) {
-          const sid = String(it?.sessionId ?? it?.id ?? "");
-          if (!sid) continue;
-          const pTitle = it?.projections?.values?.title;
-          const title = typeof pTitle === "string" && pTitle.trim() ? pTitle.trim() : undefined;
-          const cwd = typeof it?.cwd === "string" && it.cwd ? it.cwd : undefined;
-          rows.set(sid, { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) });
+      let rawItems: any[] = [];
+      let hasMore = false;
+      let available: boolean | undefined;
+      let complete: boolean | undefined;
+      let indexState: "indexing" | "settled" | "failed" | undefined;
+
+      if (hasStream) {
+        const request: Record<string, unknown> = { query };
+        if (msg.expanded === true) request.expanded = true;
+        const seen = Array.isArray(msg.seen)
+          ? msg.seen
+              .filter((s): s is string => typeof s === "string" && s.length > 0)
+              .slice(0, 100)
+          : [];
+        if (seen.length > 0) request.seen = seen;
+        if (msg.continuation === true) request.continuation = true;
+        let done: any = null;
+        for await (const frame of sc.searchStream(request, ac.signal)) {
+          if (client.searchAbort !== ac) return; // superseded while streaming
+          if (frame?.type === "matches" && Array.isArray(frame.items)) {
+            rawItems.push(...frame.items);
+          } else if (frame?.type === "done") {
+            done = frame;
+            break;
+          }
+          if (ac.signal.aborted) break;
         }
-      } catch {
-        // a list failure only costs the title/cwd hints, never the hits
+        if (client.searchAbort !== ac) return;
+        if (ac.signal.aborted) {
+          sendResult([], false, { error: "搜索超时" });
+          return;
+        }
+        if (done?.available === false) {
+          // dsh 0.4.0: no usable ctx.sessionSearch (not mounted / disabled).
+          sendResult([], false, { unavailable: true });
+          return;
+        }
+        hasMore = done?.hasMore === true;
+        available = done?.available === true;
+        complete = done?.complete === true;
+        const state = done?.progress?.state;
+        if (state === "indexing" || state === "settled" || state === "failed") {
+          indexState = state;
+        }
+      } else {
+        // Legacy dsh 0.3.x: search(request, signal) — query MUST ride in the
+        // request object ({query}); a bare string makes the Remote wrapper read
+        // request.query === undefined and throw on .trim().
+        const res = (await sc.search({ query }, ac.signal)) as any;
+        rawItems = Array.isArray(res?.items) ? res.items : [];
+        hasMore = res?.hasMore === true;
       }
+
+      // title/cwd join: sc.list() is cold-cheap (headers + projection cache).
+      // dsh 0.4.0 hits carry their own title but no cwd; legacy hits carry only
+      // sessionId + snippet.
+      const rows = new Map<string, { title?: string; cwd?: string }>();
+      if (typeof sc.list === "function") {
+        try {
+          const listed = await sc.list();
+          for (const it of this.extractItems(listed)) {
+            const sid = String(it?.sessionId ?? it?.id ?? "");
+            if (!sid) continue;
+            const pTitle = it?.projections?.values?.title;
+            const title = typeof pTitle === "string" && pTitle.trim() ? pTitle.trim() : undefined;
+            const cwd = typeof it?.cwd === "string" && it.cwd ? it.cwd : undefined;
+            rows.set(sid, { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) });
+          }
+        } catch {
+          // a list failure only costs the title/cwd hints, never the hits
+        }
+      }
+      if (client.searchAbort !== ac) return; // superseded while joining
+
+      const FIELDS = new Set([
+        "title",
+        "prompt",
+        "response",
+        "thinking",
+        "tool-call",
+        "tool-result",
+      ]);
       const items: WorkSessionSearchHit[] = [];
       for (const hit of rawItems) {
         const sid = String(hit?.sessionId ?? "");
         if (!sid) continue;
         const row = rows.get(sid);
+        const hitTitle =
+          typeof hit?.title === "string" && hit.title.trim() ? hit.title.trim() : undefined;
+        const title = hitTitle ?? row?.title;
+        const field =
+          typeof hit?.field === "string" && FIELDS.has(hit.field)
+            ? (hit.field as WorkSessionSearchHit["field"])
+            : undefined;
+        const snippet = String(hit?.snippet ?? "");
+        const highlights: NonNullable<WorkSessionSearchHit["highlights"]> = [];
+        if (Array.isArray(hit?.highlights)) {
+          for (const h of hit.highlights) {
+            const start = Number(h?.start);
+            const end = Number(h?.end);
+            if (
+              Number.isInteger(start) &&
+              Number.isInteger(end) &&
+              start >= 0 &&
+              end > start &&
+              end <= snippet.length
+            ) {
+              highlights.push({ start, end });
+            }
+          }
+          highlights.sort((a, b) => a.start - b.start || a.end - b.end);
+        }
         items.push({
           sessionId: sid,
-          ...(row?.title ? { title: row.title } : {}),
+          ...(title ? { title } : {}),
           ...(row?.cwd ? { cwd: row.cwd } : {}),
-          snippet: String(hit?.snippet ?? ""),
+          snippet,
+          ...(field ? { field } : {}),
+          ...(highlights.length ? { highlights } : {}),
         });
       }
-      if (client.searchAbort !== ac) return; // superseded while joining
-      sendResult(items, res?.hasMore === true);
+      sendResult(items, hasMore, {
+        ...(available === undefined ? {} : { available }),
+        ...(complete === undefined ? {} : { complete }),
+        ...(indexState ? { indexState } : {}),
+        ...(msg.expanded === true ? { expanded: true as const } : {}),
+        ...(msg.continuation === true ? { continuation: true as const } : {}),
+      });
     } catch (error) {
       if (client.searchAbort !== ac) return; // superseded: stay silent
       const text = String(error);
-      if (/session search is unavailable/i.test(text)) {
-        // deployment does not mount dsh's sessionQuery provider
+      if (
+        /session search is unavailable|session search is disabled|SESSION_SEARCH_DISABLED|does not mount/i.test(
+          text,
+        )
+      ) {
+        // deployment does not mount/enable dsh's session-search provider
         sendResult([], false, { unavailable: true });
         return;
       }
@@ -3314,7 +3810,17 @@ export class WorkBridge {
         .filter((s: WorkSessionSummary | null): s is WorkSessionSummary => !!s)
         .filter((s: WorkSessionSummary) => !archived?.has(s.sessionId)); // desktop hides archived rows too
       await this.enrichSessionMeta(sessions);
-      const wsRows = await this.workspaceRows();
+      const wsInfo = await this.workspaceRows();
+      const wsRows = wsInfo?.rows ?? null;
+      // dsh 0.4.0+: workspaces account sessions by id (multi-folder aware) —
+      // ride that membership onto each row so the phone groups by identity
+      // first and falls back to the cwd match only for older hosts.
+      if (wsInfo && wsInfo.bySession.size > 0) {
+        for (const s of sessions) {
+          const wid = wsInfo.bySession.get(s.sessionId);
+          if (wid) s.workspaceId = wid;
+        }
+      }
       // 需求6: expose the archived set so the phone reconciles its archive
       // banners without per-id probing. absent = probe failed (null here) —
       // the phone then has no archive knowledge, same as a legacy host.
@@ -3346,26 +3852,19 @@ export class WorkBridge {
    * name can be calibrated from boot.log). Never throws — a workspace probe
    * failure must not block the session list.
    */
-  private async workspaceRows(): Promise<WorkWorkspaceRow[] | null> {
+  private async workspaceRows(): Promise<{ rows: WorkWorkspaceRow[]; bySession: Map<string, string> } | null> {
     for (const svc of this.workspaceServiceCandidates()) {
       try {
         if (typeof svc.list !== "function") continue;
         const rows = (await svc.list(AbortSignal.timeout(5_000))) as any;
         if (!Array.isArray(rows)) continue;
-        const out: WorkWorkspaceRow[] = [];
-        for (const r of rows) {
-          // A1F-01: empty/whitespace ids used to ride through (r.id !==
-          // undefined/null accepted "") and the App dropped them at ingest
-          // (work_store.dart:874-880 workspaceId.isNotEmpty) — filter HERE so
-          // host and phone agree. `?? ""` stops String(null/undefined) from
-          // minting the bogus ids "null"/"undefined"; trim matches the App's
-          // empty notion (the task brief's "纯空白" rows).
-          const wid = String(r?.id ?? "").trim();
-          if (!wid || typeof r?.path !== "string") continue;
-          const title = typeof r?.title === "string" && r.title.trim() ? r.title.trim() : undefined;
-          out.push({ workspaceId: wid, path: r.path, ...(title !== undefined ? { title } : {}) });
+        // 跨代适配（≤0.3 `path` / 0.4+ `defaultEnvironmentId` → environments）：
+        // 纯函数在 workspace-rows.ts，表驱动单测见 test/workspace-rows.test.mjs。
+        const { rows: out, bySession, skipped } = workspaceRowsFromList(rows, svc?.environments);
+        if (rows.length > 0 && out.length === 0 && skipped > 0) {
+          this.logOnce("work: workspace rows carried no usable path (unrecognized workspace shape) — phone falls back to ungrouped");
         }
-        return out;
+        return { rows: out, bySession };
       } catch {
         // try the next candidate
       }
@@ -4374,7 +4873,9 @@ export class WorkBridge {
         const rows = (await svc.list(AbortSignal.timeout(5_000))) as any;
         if (!Array.isArray(rows)) continue;
         for (const r of rows) {
-          if (r && typeof r.path === "string" && r.id !== undefined && r.id !== null && norm(r.path) === target) {
+          if (!r || r.id === undefined || r.id === null) continue;
+          const p = workspaceRowDirectory(r, svc?.environments);
+          if (p && norm(p) === target) {
             return String(r.id);
           }
         }
@@ -4580,6 +5081,52 @@ export class WorkBridge {
     const detail = String(firstError ?? "unknown error");
     this.log("warn", `work delete workspace failed: ${detail.slice(0, 200)}`);
     return this.ack(client, msg.reqId, false, `删除工作区失败: ${detail.slice(0, 140)}`);
+  }
+
+  /**
+   * 1.2.7: rename one SESSION from the phone (long-press a session row).
+   * dsh owns validation: `sessionController.rename({sessionId, title})` first
+   * resolves the agent (a cold session is revived), then normalizes the
+   * title and appends a durable `session/title` event with source=user —
+   * which also pins the title against automatic regeneration. A blank title
+   * raises `session/title-invalid`; sessions have NO uniqueness rule (unlike
+   * workspaces). Ack echoes the accepted title so the phone can calibrate its
+   * optimistic row, and the change folds into the next session_list.
+   * Fired only by an explicit user action (long-press + dialog), never
+   * automatically (AGENTS.md #22).
+   */
+  private async handleWorkRenameSession(client: WorkClient, msg: Extract<WorkClientMessage, { type: "work_rename_session" }>): Promise<void> {
+    if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+    const sessionId = typeof msg.sessionId === "string" ? msg.sessionId.trim() : "";
+    if (!sessionId) return this.ack(client, msg.reqId, false, "缺少 sessionId");
+    const title = typeof msg.title === "string" ? msg.title.trim() : "";
+    if (!title) return this.ack(client, msg.reqId, false, "会话名称不能为空");
+    const sc = await this.awaitController();
+    if (!sc || typeof sc.rename !== "function") {
+      this.logOnce("work calibration: session rename unavailable");
+      return this.ack(client, msg.reqId, false, "宿主会话服务不支持重命名(请更新 dsh)");
+    }
+    try {
+      const result = (await sc.rename({ sessionId, title }, AbortSignal.timeout(15_000))) as any;
+      const accepted = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : title;
+      this.log("info", `work rename session → ${sessionId.slice(0, 16)} (${accepted.slice(0, 40)})`);
+      this.scheduleSessionListRefresh();
+      return this.ack(client, msg.reqId, true, undefined, { sessionId, title: accepted });
+    } catch (error: any) {
+      const code = typeof error?.code === "string" ? error.code : "";
+      const detail = String(error?.message ?? error ?? "unknown error");
+      this.log("warn", `work rename session failed: ${detail.slice(0, 200)}`);
+      if (code === "session/title-invalid") {
+        return this.ack(client, msg.reqId, false, "会话名称不能为空");
+      }
+      // not-found / agent-busy / writer-held 的文案通用；只把「恢复」前缀
+      // 换成重命名语境（resolveAgent 内部确实先恢复冷会话）。
+      const mapped = commandResolveFailureReason(error);
+      const reason = mapped.startsWith("会话恢复失败")
+        ? `重命名会话失败${mapped.slice("会话恢复失败".length)}`
+        : mapped;
+      return this.ack(client, msg.reqId, false, reason);
+    }
   }
 
   /**

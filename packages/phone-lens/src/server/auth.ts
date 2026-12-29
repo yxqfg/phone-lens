@@ -50,6 +50,27 @@ export function isAllowedHost(req: IncomingMessage): boolean {
 }
 
 /**
+ * Same DNS-rebinding shield as isAllowedHost, plus an explicit domain
+ * allowlist (1.3.7 remote surface). The base rule is unchanged: IP literals
+ * and localhost still pass. Otherwise the Host header's hostname (port /
+ * brackets stripped, lowercased) must be present in `extraHosts` (each entry
+ * trimmed + lowercased). The LAN surface passes an empty list, so its
+ * behaviour is exactly isAllowedHost.
+ */
+export function isAllowedHostWith(req: IncomingMessage, extraHosts: readonly string[]): boolean {
+  if (isAllowedHost(req)) return true;
+  const host = req.headers.host;
+  if (typeof host !== "string" || host === "") return false;
+  const hostname = (host.startsWith("[") ? host.slice(1, host.indexOf("]")) : host.split(":")[0] ?? "").toLowerCase();
+  if (!hostname) return false;
+  for (const extra of extraHosts) {
+    const normalized = extra.trim().toLowerCase();
+    if (normalized && normalized === hostname) return true;
+  }
+  return false;
+}
+
+/**
  * Origin gate for the loopback token-free endpoints (R5-01: the DNS-rebinding
  * Host shield above cannot see a hostile page that dials 127.0.0.1 directly —
  * its Host header IS loopback — but every BROWSER request carries an Origin
@@ -111,6 +132,24 @@ export function corsFor(req: IncomingMessage): Record<string, string> {
 /** Extract a stable client key for rate limiting. */
 export function clientKey(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? "unknown";
+}
+
+/**
+ * Rate-limit key for requests arriving through a trusted reverse proxy /
+ * tunnel (1.3.7, remote surface only, gated by `remote.trustProxy`):
+ * CF-Connecting-IP first, then the first X-Forwarded-For segment, else the
+ * socket peer address. Only call this when the proxy is actually trusted —
+ * clients can forge both headers otherwise.
+ */
+export function clientKeyWithProxy(req: IncomingMessage): string {
+  const cf = req.headers["cf-connecting-ip"];
+  const cfValue = (Array.isArray(cf) ? cf[0] : cf)?.trim();
+  if (cfValue) return cfValue;
+  const xff = req.headers["x-forwarded-for"];
+  const xffValue = Array.isArray(xff) ? xff[0] : xff;
+  const first = xffValue?.split(",")[0]?.trim();
+  if (first) return first;
+  return clientKey(req);
 }
 
 /** Read the device auth headers, if present. */

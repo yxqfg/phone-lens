@@ -11,7 +11,7 @@ import '../../ui/focus.dart';
 import '../../ui/theme_tokens.dart';
 
 /// 历史记录页:
-/// - 发送历史 (包含留档图片、多选删除、清空全部)
+/// - 发送历史 (包含留档图片/视频、多选删除、清空全部)
 /// - 工作下载 (仅在启用工作(Beta)时出现; 按工作区上下并排分类, 单项删除彻底删除本地文件, 右上角一键清空带5s警告)
 class HistoryScreen extends StatefulWidget {
   final LensStore store;
@@ -63,7 +63,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('删除所选 $count 条?'),
-        content: const Text('所选记录及其留档图片将被删除。'),
+        content: const Text('所选记录及其留档图片/视频将被删除。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('删除')),
@@ -184,6 +184,124 @@ class _HistoryScreenState extends State<HistoryScreen> {
         ),
       ),
     );
+  }
+
+  // ── 视频留档条目（1.3.7 录像历史）────────────────────────────────────────
+
+  /// 录像时长 mm:ss（历史列表副标题）。
+  String _fmtDuration(int ms) {
+    final total = ms <= 0 ? 0 : ms ~/ 1000;
+    final m = total ~/ 60;
+    final s = total % 60;
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  /// 点击视频条目：文件存在 → 底部操作表（用其他应用打开 / 保存到相册）；
+  /// 无留档路径（发送失败条目）或文件已被清理 → SnackBar 提示。
+  Future<void> _openVideo(Map<String, dynamic> item) async {
+    final path = item['imagePath'] as String?;
+    if (path == null || path.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('录像文件已不存在')),
+        );
+      }
+      return;
+    }
+    final exists = await File(path).exists();
+    if (!mounted) return;
+    if (!exists) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('留档视频文件不存在(可能已被清理)')),
+      );
+      return;
+    }
+    await _showVideoActions(path, item['name'] as String? ?? '视频');
+  }
+
+  Future<void> _showVideoActions(String path, String name) async {
+    final c = PLColors.of(context);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Container(
+          decoration: BoxDecoration(
+            color: c.containerBg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+            border: Border(top: BorderSide(color: c.divider)),
+          ),
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: c.textDisabled,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Text(
+                  name,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.textPrimary),
+                ),
+              ),
+              const SizedBox(height: 6),
+              ListTile(
+                leading: Icon(Icons.open_in_new, size: 20, color: c.accent),
+                title: Text('用其他应用打开', style: TextStyle(fontSize: 14, color: c.textPrimary)),
+                onTap: () => Navigator.pop(ctx, 'open'),
+              ),
+              ListTile(
+                leading: Icon(Icons.save_alt, size: 20, color: c.success),
+                title: Text('保存到相册', style: TextStyle(fontSize: 14, color: c.textPrimary)),
+                onTap: () => Navigator.pop(ctx, 'save'),
+              ),
+              const SizedBox(height: 4),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'cancel'),
+                child: Text('取消', style: TextStyle(fontSize: 14, color: c.textTertiary)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'open') {
+      final err = await openWithChooser(path);
+      if (err != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      }
+    } else if (action == 'save') {
+      try {
+        await Gal.putVideo(path);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已保存到相册')),
+          );
+        }
+      } catch (e) {
+        debugPrint('gal save video failed: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('保存失败,请重试')),
+          );
+        }
+      }
+    }
   }
 
   // ── 工作下载逻辑与 5s 警告 ────────────────────────────────────────────────
@@ -635,11 +753,18 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 final receivedOnly = it['reason'] == 'received-only';
                 final folderFailed = it['reason'] == 'folder-failed-staged';
                 final hasImage = (it['imagePath'] as String?) != null;
+                // 1.3.7：视频条目 kind == 'video'（旧记录无 kind 字段 → 按图片处理）
+                final isVideo = it['kind'] == 'video';
                 final key = LensStore.historyKey(it);
                 // 注意: at 字段是 ISO 8601 字符串(历史遗留格式), 必须用 tryParse;
                 // 用毫秒戳强转 int 会在 build 时抛 TypeError 导致整页灰屏
                 final at = DateTime.tryParse(it['at'] as String? ?? '');
-                final kb = ((it['bytes'] as num?) ?? 0) / 1024;
+                final bytes = (it['bytes'] as num?) ?? 0;
+                final kb = bytes / 1024;
+                final durationMs = (it['durationMs'] as num?)?.toInt() ?? 0;
+                final sizeText = isVideo
+                    ? '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB'
+                    : '${kb.toStringAsFixed(0)} KB';
                 final pl = PLColors.of(context);
                 final String statusText;
                 final Color statusColor;
@@ -679,7 +804,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           }),
                         )
                       : Icon(
-                          hasImage ? Icons.image_outlined : (ok ? Icons.check_circle : Icons.error_outline),
+                          isVideo
+                              ? Icons.videocam_outlined
+                              : hasImage
+                                  ? Icons.image_outlined
+                                  : (ok ? Icons.check_circle : Icons.error_outline),
                           color: hasImage ? PLColors.of(context).accent : (ok ? PLColors.of(context).success : PLColors.of(context).danger),
                         ),
                   title: Text(it['name'] as String? ?? '(未命名)'),
@@ -688,7 +817,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       at != null
                           ? '${at.month}/${at.day} ${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}'
                           : '',
-                      '${kb.toStringAsFixed(0)} KB',
+                      // 视频追加时长 mm:ss，大小改用 MB；图片保持原 KB 文案
+                      if (isVideo) _fmtDuration(durationMs),
+                      sizeText,
                       it['server'] as String? ?? '',
                       if (it['captureId'] != null) '远程快门',
                       if (!ok) it['reason'] as String? ?? '发送失败',
@@ -712,7 +843,11 @@ class _HistoryScreenState extends State<HistoryScreen> {
                             ),
                           ],
                         ),
-                  onTap: hasImage && !_selecting ? () => _openViewer(it) : null,
+                  onTap: _selecting
+                      ? null
+                      : isVideo
+                          ? () => _openVideo(it)
+                          : (hasImage ? () => _openViewer(it) : null),
                 );
               },
             ),

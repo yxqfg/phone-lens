@@ -33,7 +33,7 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清空上传队列?'),
-        content: const Text('队列中的全部照片及其本地文件将被删除,不会再上传。'),
+        content: const Text('队列中的全部照片/视频及其本地文件将被删除,不会再上传。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('清空')),
@@ -80,7 +80,7 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
           if (items.isEmpty) {
             return Center(
               child: Text(
-                '队列为空\n\n拍好的照片会先临时存放在这里,\n由后台自动依次上传;网络不稳时\n拍照不受影响,恢复后自动续传。',
+                '队列为空\n\n拍好的照片与录好的视频会先临时存放在这里,\n由后台自动依次上传;网络不稳时\n拍照/录像不受影响,恢复后自动续传。',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: PLColors.of(context).textTertiary, height: 1.7),
               ),
@@ -106,17 +106,23 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
         child: SizedBox(
           width: 56,
           height: 56,
-          // a vanished file renders as a broken-image box, not a crash
+          // a vanished file renders as a broken-image box, not a crash;
+          // 视频条目用视频图标代替图片缩略图（Image.file 解不了 mp4）
           child: file.existsSync()
-              ? Image.file(
-                  file,
-                  fit: BoxFit.cover,
-                  cacheWidth: 112,
-                  errorBuilder: (_, __, ___) => ColoredBox(
-                    color: c.divider,
-                    child: Icon(Icons.broken_image_outlined, color: c.textTertiary),
-                  ),
-                )
+              ? (item.kind == 'video'
+                  ? ColoredBox(
+                      color: Colors.black54,
+                      child: Icon(Icons.videocam_outlined, color: c.textSecondary),
+                    )
+                  : Image.file(
+                      file,
+                      fit: BoxFit.cover,
+                      cacheWidth: 112,
+                      errorBuilder: (_, __, ___) => ColoredBox(
+                        color: c.divider,
+                        child: Icon(Icons.broken_image_outlined, color: c.textTertiary),
+                      ),
+                    ))
               : ColoredBox(
                   color: c.divider,
                   child: Icon(Icons.broken_image_outlined, color: c.textTertiary),
@@ -132,7 +138,11 @@ class _UploadQueueScreenState extends State<UploadQueueScreen> {
       subtitle: Text(
         [
           statusText,
-          '${(item.bytes / 1024).toStringAsFixed(0)} KB',
+          item.kind == 'video'
+              ? '${(item.bytes / 1024 / 1024).toStringAsFixed(1)} MB'
+              : '${(item.bytes / 1024).toStringAsFixed(0)} KB',
+          if (item.kind == 'video' && item.durationMs > 0)
+            '${(item.durationMs / 1000).round()}s',
           if (item.captureId != null) '远程快门',
           if (item.status == UploadStatus.queued && item.attempts > 0) '第 ${item.attempts + 1} 次等待',
         ].where((s) => s.isNotEmpty).join(' · '),

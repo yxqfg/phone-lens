@@ -98,6 +98,33 @@ class NotificationBridge {
     } catch (_) {}
   }
 
+  /// 1.3.8:发一条「审批/提问」通知（独立渠道，cardId 作通知 id；正文只含
+  /// 工作区 · 会话与类型，不展示问题内容）。
+  Future<void> showInteraction({
+    required String sessionId,
+    required String cardId,
+    required String title,
+    required String body,
+    String? soundUri,
+  }) async {
+    try {
+      await channel.invokeMethod<void>('showInteraction', {
+        'sessionId': sessionId,
+        'cardId': cardId,
+        'title': title,
+        'body': body,
+        'soundUri': soundUri,
+      });
+    } catch (_) {}
+  }
+
+  /// 1.3.8:取消一条审批/提问通知（已结算/超时/离开会话）。
+  Future<void> cancelInteraction(String cardId) async {
+    try {
+      await channel.invokeMethod<void>('cancelInteraction', {'cardId': cardId});
+    } catch (_) {}
+  }
+
   /// 打开系统铃声选择器。返回 null = 用户取消；`RingtonePick.uri == ''` =
   /// 选择了静音。
   Future<RingtonePick?> pickRingtone(String? current) async {
@@ -190,6 +217,8 @@ class WorkNotificationService {
 
   LensStore? _store;
   StreamSubscription<WorkSessionDoneEvent>? _sub;
+  StreamSubscription<WorkInteractionAlertEvent>? _alertSub;
+  StreamSubscription<String>? _settledSub;
   ValueListenable<String?>? _subscribedId;
 
   /// 最近发过通知的 sessionId → 发出的时间。同一会话 5 秒内的重复完成事件
@@ -199,16 +228,28 @@ class WorkNotificationService {
 
   static const _dedupeWindow = Duration(seconds: 5);
 
+  /// 1.3.8:已提醒过的审批/提问卡 id → 首次提醒时间（按 cardId 去重，覆盖
+  /// 重连/订阅重放的同一张卡；随结算事件删除，最长保留 30 分钟）。
+  final Map<String, DateTime> _notifiedInteractionAt = {};
+
+  static const _interactionDedupeWindow = Duration(minutes: 30);
+
   /// 由 main 在首帧前调用一次。重复调用会替换旧订阅（测试也靠这一点复位）。
   void init({
     required LensStore store,
     required Stream<WorkSessionDoneEvent> events,
     required ValueListenable<String?> subscribedId,
+    Stream<WorkInteractionAlertEvent>? interactionEvents,
+    Stream<String>? interactionSettledEvents,
   }) {
     _store = store;
     _subscribedId = subscribedId;
     _sub?.cancel();
     _sub = events.listen(_onSessionDone);
+    _alertSub?.cancel();
+    _alertSub = interactionEvents?.listen(_onInteractionAlert);
+    _settledSub?.cancel();
+    _settledSub = interactionSettledEvents?.listen(_onInteractionSettled);
     NotificationBridge.instance.onSessionTap = openSession;
   }
 
@@ -217,9 +258,14 @@ class WorkNotificationService {
   void dispose() {
     _sub?.cancel();
     _sub = null;
+    _alertSub?.cancel();
+    _alertSub = null;
+    _settledSub?.cancel();
+    _settledSub = null;
     _store = null;
     _subscribedId = null;
     _notifiedAt.clear();
+    _notifiedInteractionAt.clear();
     NotificationBridge.instance.onSessionTap = null;
   }
 
@@ -262,6 +308,58 @@ class WorkNotificationService {
       ),
     );
   }
+
+  /// 1.3.8:收到审批/提问卡（当前会话的 approval_request 或全局
+  /// interaction_alert）。开关/前后台/前台静默策略与「会话完成」完全一致
+  /// （「按正常设置里的那个提醒一样」），按 cardId 去重防重连重放重复响。
+  void _onInteractionAlert(WorkInteractionAlertEvent event) {
+    final store = _store;
+    if (store == null || !store.notifySessionDone) return;
+    final foreground = _isForeground();
+    if (!foreground && !store.backgroundActivityEnabled) return;
+    if (shouldSuppressSessionDone(
+      foreground: foreground,
+      notifySilentInForeground: store.notifySilentInForeground,
+      homeTab: homeTab.value,
+      workTab: workTabIndex,
+      subscribedId: _subscribedId?.value,
+      sessionId: event.sessionId,
+    )) {
+      return;
+    }
+    final now = DateTime.now();
+    final last = _notifiedInteractionAt[event.cardId];
+    if (last != null && now.difference(last) < _interactionDedupeWindow) return;
+    _notifiedInteractionAt[event.cardId] = now;
+    if (_notifiedInteractionAt.length > 256) {
+      _notifiedInteractionAt.removeWhere(
+        (_, at) => now.difference(at) >= _interactionDedupeWindow,
+      );
+    }
+    unawaited(
+      NotificationBridge.instance.showInteraction(
+        sessionId: event.sessionId,
+        cardId: event.cardId,
+        title: interactionAlertTitle(event.kind),
+        body: buildSessionDoneText(
+          workspaceTitle: event.workspaceTitle,
+          sessionTitle: event.sessionTitle,
+        ),
+        soundUri: store.notifySoundUri,
+      ),
+    );
+  }
+
+  /// 1.3.8:卡片已结算/超时/离开会话 → 取消通知（同一 cardId 只清一次也无妨，
+  /// cancel 是幂等的）。
+  void _onInteractionSettled(String cardId) {
+    _notifiedInteractionAt.remove(cardId);
+    unawaited(NotificationBridge.instance.cancelInteraction(cardId));
+  }
+
+  /// 审批/提问通知标题（纯函数）：只分类型，绝不含问题/参数内容。
+  static String interactionAlertTitle(String kind) =>
+      kind == 'question' ? '模型向你提问' : '等待你的审批';
 
   bool _isForeground() {
     try {

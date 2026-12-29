@@ -35,6 +35,14 @@ object WorkNotifications {
     private const val SERVICE_CHANNEL_ID = "lensmate_service"
     private const val SESSION_CHANNEL_PREFIX = "lensmate_session_done_"
 
+    /** 1.3.8:提问/审批提醒的独立渠道前缀与通知 tag（cardId 作通知 id）。 */
+    private const val INTERACTION_CHANNEL_PREFIX = "lensmate_interaction_"
+    private const val INTERACTION_NOTIFICATION_TAG = "lensmate.interaction"
+
+    /** 1.3.8:一张审批/提问卡最长 5 分钟应答窗 + 30 分钟宽限期,通知兜底
+     *  自动收走,避免 App 收不到 resolved 时通知永久残留在通知栏。 */
+    private const val INTERACTION_NOTIFICATION_TIMEOUT_MS = 35 * 60 * 1000L
+
     /** 后台活动前台服务：低重要性、静音、不可清除。 */
     fun buildServiceNotification(context: Context): Notification {
         ensureServiceChannel(context)
@@ -101,6 +109,62 @@ object WorkNotifications {
         }
     }
 
+    /**
+     * 1.3.8:发一条「审批/提问」通知。独立渠道「提问与审批提醒」、cardId 作
+     * 通知 id（同会话多张卡互不覆盖，可精确取消）；点击仍复用 EXTRA_SESSION_ID
+     * 跳回该会话（MainActivity 的 sessionTap 路径）。正文只含 「工作区 · 会话」。
+     */
+    @SuppressLint("MissingPermission")
+    fun showInteraction(
+        context: Context,
+        sessionId: String,
+        cardId: String,
+        title: String,
+        body: String,
+        soundUri: String?,
+    ) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channelId = ensureInteractionChannel(manager, soundUri)
+        val tap = Intent(context, MainActivity::class.java).apply {
+            putExtra(EXTRA_SESSION_ID, sessionId)
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val requestCode = cardId.hashCode()
+        val pending = PendingIntent.getActivity(
+            context,
+            requestCode,
+            tap,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_lens)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setTimeoutAfter(INTERACTION_NOTIFICATION_TIMEOUT_MS)
+            .setContentIntent(pending)
+            .build()
+        try {
+            NotificationManagerCompat.from(context)
+                .notify(INTERACTION_NOTIFICATION_TAG, requestCode, notification)
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS 未授予：用户可在设置页「通知权限」里打开。
+        }
+    }
+
+    /** 1.3.8:取消一条审批/提问通知（已结算 / 超时 / 离开会话）。 */
+    fun cancelInteraction(context: Context, cardId: String) {
+        if (cardId.isEmpty()) return
+        try {
+            NotificationManagerCompat.from(context)
+                .cancel(INTERACTION_NOTIFICATION_TAG, cardId.hashCode())
+        } catch (_: Exception) {
+            // 通知已消失/系统异常：取消失败不影响主流程
+        }
+    }
+
     /** 铃声显示名：null→系统默认，""→静音，其它→系统铃声标题（失败退化 Uri）。 */
     fun ringtoneTitle(context: Context, uri: String?): String {
         if (uri == null) return "系统默认"
@@ -153,14 +217,43 @@ object WorkNotifications {
      * 清理"当前渠道之外、且没有任何活跃通知"的旧渠道；判断不了就留着（渠道
      * 堆积只是设置页里多几项，换来通知不被吞掉更划算）。
      */
-    private fun ensureSessionChannel(manager: NotificationManager, soundUri: String?): String {
+    private fun ensureSessionChannel(manager: NotificationManager, soundUri: String?): String =
+        ensureChannel(
+            manager,
+            SESSION_CHANNEL_PREFIX,
+            "会话完成提醒",
+            "工作区会话完成时提醒，不展示具体内容",
+            soundUri,
+        )
+
+    /** 1.3.8:提问/审批提醒独立渠道（名称/说明与「会话完成提醒」区分）。 */
+    private fun ensureInteractionChannel(manager: NotificationManager, soundUri: String?): String =
+        ensureChannel(
+            manager,
+            INTERACTION_CHANNEL_PREFIX,
+            "提问与审批提醒",
+            "模型提问或等待审批时提醒，不展示具体内容",
+            soundUri,
+        )
+
+    /**
+     * 1.3.8:通用渠道保证（会话完成 / 提问与审批共用同一套「每铃声一个渠道 +
+     * 只清理无活跃通知的旧渠道」逻辑）。渠道名称/声音创建后不可改。
+     */
+    private fun ensureChannel(
+        manager: NotificationManager,
+        prefix: String,
+        channelName: String,
+        channelDescription: String,
+        soundUri: String?,
+    ): String {
         // null(系统默认)与 ""(静音)必须落在不同渠道：渠道的铃声不可改。
         val suffix = when {
             soundUri == null -> "default"
             soundUri.isEmpty() -> "silent"
             else -> Integer.toHexString(soundUri.hashCode())
         }
-        val channelId = SESSION_CHANNEL_PREFIX + suffix
+        val channelId = prefix + suffix
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return channelId
         if (manager.getNotificationChannel(channelId) != null) return channelId
         // 只在"要新建渠道"时才清理旧渠道：已存在就完全不动，避免每次发通知
@@ -173,7 +266,7 @@ object WorkNotifications {
         }
         if (active != null) {
             for (channel in manager.notificationChannels) {
-                if (channel.id.startsWith(SESSION_CHANNEL_PREFIX) &&
+                if (channel.id.startsWith(prefix) &&
                     channel.id != channelId &&
                     channel.id !in active
                 ) {
@@ -183,10 +276,10 @@ object WorkNotifications {
         }
         val channel = NotificationChannel(
             channelId,
-            "会话完成提醒",
+            channelName,
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "工作区会话完成时提醒，不展示具体内容"
+            description = channelDescription
             enableVibration(true)
             setShowBadge(true)
             if (soundUri != null && soundUri.isEmpty()) {

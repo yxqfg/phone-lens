@@ -15,7 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show GlassBackdropGroup, LiquidOval;
+    show LiquidOval;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:uuid/uuid.dart';
 
@@ -24,6 +24,7 @@ import '../../core/background_service.dart';
 import '../../core/camera_socket.dart' show LensLinkState;
 import '../../core/download_manager.dart';
 import '../../core/file_pick.dart';
+import '../../core/gallery_pick.dart';
 import '../../core/global_link.dart';
 import '../../core/jpeg.dart' show fitJpegBytes;
 import '../../core/open_with.dart';
@@ -34,6 +35,7 @@ import '../camera/crop_screen.dart';
 import 'command_mode.dart';
 import 'image_viewer.dart';
 import 'markdown_image.dart';
+import 'search_text.dart';
 import 'thinking_depth_bar.dart';
 import 'work_glass.dart';
 import '../../ui/app_backdrop.dart';
@@ -256,7 +258,11 @@ Future<void> _openWorkMarkdownLink(BuildContext context, String rawUrl) async {
   );
 }
 
-Widget _workMarkdown(BuildContext context, String text) {
+Widget _workMarkdown(
+  BuildContext context,
+  String text, {
+  TextStyle? style,
+}) {
   return Material(
     type: MaterialType.transparency,
     child: GptMarkdown(
@@ -281,13 +287,15 @@ Widget _workMarkdown(BuildContext context, String text) {
       // 蓝链点击:交给系统默认浏览器(externalApplication)。默认 onLinkTap
       // 为 null 时 gpt_markdown 不注册点击识别器——链接只是长得像链接。
       onLinkTap: (url, _) => unawaited(_openWorkMarkdownLink(context, url)),
-      style: TextStyle(
-        fontSize: 15,
-        height: 1.45,
-        color: Theme.of(context).brightness == Brightness.dark
-            ? Colors.white
-            : PLColors.light().textPrimary,
-      ),
+      style:
+          style ??
+          TextStyle(
+            fontSize: 15,
+            height: 1.45,
+            color: Theme.of(context).brightness == Brightness.dark
+                ? Colors.white
+                : PLColors.light().textPrimary,
+          ),
     ),
   );
 }
@@ -1628,6 +1636,18 @@ class _SessionListState extends State<_SessionList> {
   WorkStore get work => widget.work;
 
   @override
+  void initState() {
+    super.initState();
+    // 1.4.0: 从会话返回列表时回填残留的内容搜索词（State 重建后搜索框会
+    // 变空，但 work.contentSearch 仍保留上次查询 → 结果区与搜索框错位）。
+    final cs = widget.work.contentSearch.value;
+    if (cs.query.isNotEmpty) {
+      _query = cs.query;
+      _searchCtrl.text = cs.query;
+    }
+  }
+
+  @override
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
@@ -1842,10 +1862,18 @@ class _SessionListState extends State<_SessionList> {
         actions: [
           ValueListenableBuilder<LensLinkState>(
             valueListenable: globalWorkLink,
-            builder: (context, st, _) => Padding(
-              padding: const EdgeInsets.only(right: 14),
-              child: Center(child: linkChip(st)),
-            ),
+            builder: (context, st, _) {
+              // 活动连接是远程类（transport=remote，或虚拟网记录——设置页
+              // 同样以「远程(虚拟网)」标注）时，已连接徽标改显「远程已连接」，
+              // 避免把远程/虚拟网链路看成普通局域网直连。
+              final server = widget.store.server;
+              final remote =
+                  server != null && (server.isRemote || server.virtualNet);
+              return Padding(
+                padding: const EdgeInsets.only(right: 14),
+                child: Center(child: linkChip(st, remote: remote)),
+              );
+            },
           ),
         ],
       ),
@@ -2059,6 +2087,68 @@ class _SessionListState extends State<_SessionList> {
                               )
                             : const SizedBox.shrink(),
                       ),
+                      // 4009 = 「仅 P2P 直连」守卫检测到经 EasyTier 中继转发而断开
+                      ValueListenableBuilder<bool>(
+                        valueListenable: work.relayBlocked,
+                        builder: (context, blocked, _) => blocked
+                            ? Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  12,
+                                  8,
+                                  12,
+                                  4,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: PLColors.of(context).warning
+                                        .withValues(alpha: 0.15),
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.link_off,
+                                        size: 16,
+                                        color: PLColors.of(context).warning,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          '当前连接经中继转发（非 P2P 直连），已按「仅 P2P 直连」设置断开；打洞直连恢复后会自动重连',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: PLColors.of(context)
+                                                .textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: () => work.kick(),
+                                        style: TextButton.styleFrom(
+                                          minimumSize: const Size(44, 30),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '重试',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: PLColors.of(context)
+                                                .textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
                       // 搜索框（普通样式，壁纸/玻璃只在会话页内）。
                       Padding(
                         padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -2199,12 +2289,18 @@ class _SessionListState extends State<_SessionList> {
     );
   }
 
-  /// 1.2.5: 对话内容命中区(host `session_search`)。独立分区——内容命中可能
+  /// 1.2.5 / 1.3.8: 对话内容命中区(host `session_search`)。独立分区——内容命中可能
   /// 跨多个工作目录,插进目录组会打乱分组且组折叠时会被藏起来。
-  /// 静默降级:旧 host / 未挂载 sessionQuery(`unavailable`)整区不渲染,
-  /// 只保留本地标题/目录过滤。
+  ///
+  /// 显示逻辑:
+  /// - 旧 host(缺能力位):App 根本不发请求,整区不渲染,只保留本地标题/目录过滤;
+  /// - 能力位在但电脑端没有可用全文索引(`unavailable`):显示一行降级提示
+  ///   (本地标题/目录筛选仍然有效);
+  /// - dsh 0.4.0 索引仍在构建/恢复(`complete=false`):结果照常显示并标注「可能不完整」;
+  /// - 首屏有 `hasMore` 且 host 支持 expanded:「加载更多」按 seen+continuation 翻页,
+  ///   合并进现有列表;大窗口用完后提示缩小关键词。
   Widget _buildContentHits(BuildContext context, WorkContentSearchState st) {
-    if (!st.active || st.unavailable) return const SizedBox.shrink();
+    if (!st.active) return const SizedBox.shrink();
     final c = PLColors.of(context);
     final children = <Widget>[
       Padding(
@@ -2236,7 +2332,38 @@ class _SessionListState extends State<_SessionList> {
         ),
       ),
     ];
-    if (st.error != null) {
+    if (st.unavailable) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(
+                  Icons.info_outline,
+                  size: 13,
+                  color: c.textTertiary,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  '电脑端未启用对话内容索引，仅支持按标题、目录筛选',
+                  style: TextStyle(fontSize: 12, color: c.textTertiary),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      );
+    }
+    if (st.error != null && st.items.isEmpty) {
       children.add(
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
@@ -2251,21 +2378,52 @@ class _SessionListState extends State<_SessionList> {
         children: children,
       );
     }
-    if (st.items.isEmpty) {
-      if (!st.searching) {
-        children.add(
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
-            child: Text(
-              '没有匹配的对话内容',
-              style: TextStyle(fontSize: 12, color: c.textTertiary),
-            ),
+    if (!st.searching && !st.loadingMore && st.items.isEmpty) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          child: Text(
+            '没有匹配的对话内容',
+            style: TextStyle(fontSize: 12, color: c.textTertiary),
           ),
-        );
-      }
+        ),
+      );
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: children,
+      );
+    }
+    if (st.items.isNotEmpty && !st.complete) {
+      final reason = st.indexState == 'failed'
+          ? '电脑端搜索索引异常，结果可能不完整'
+          : '电脑端搜索索引构建中，结果可能不完整';
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 2),
+          child: Row(
+            children: [
+              Icon(Icons.info_outline, size: 12, color: c.textTertiary),
+              const SizedBox(width: 4),
+              Expanded(
+                child: Text(
+                  reason,
+                  style: TextStyle(fontSize: 11, color: c.textTertiary),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (st.error != null && st.items.isNotEmpty) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 2),
+          child: Text(
+            st.error!,
+            style: TextStyle(fontSize: 11, color: c.textTertiary),
+          ),
+        ),
       );
     }
     for (final hit in st.items) {
@@ -2284,12 +2442,66 @@ class _SessionListState extends State<_SessionList> {
           local: local,
           onTap: () {
             dismissKeyboard(); // 进会话前收键盘,避免搜索焦点带到对话页
-            widget.work.subscribe(hit.sessionId);
+            // 1.4.0: 进入会话并定位到命中轮次 + 打开搜索导航条（旧路径只
+            // subscribe → 落到会话最底部）。
+            widget.work.openContentHit(hit: hit, query: st.query);
           },
         ),
       );
     }
-    if (st.hasMore) {
+    if (st.loadingMore) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 11,
+                height: 11,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.6,
+                  color: c.textTertiary,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '正在加载更多…',
+                style: TextStyle(fontSize: 11, color: c.textTertiary),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (st.canLoadMore) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 0, 16, 4),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => widget.work.loadMoreContentSearch(),
+              icon: const Icon(Icons.expand_more, size: 16),
+              label: const Text('加载更多'),
+              style: TextButton.styleFrom(
+                minimumSize: const Size(44, 32),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                textStyle: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+        ),
+      );
+    } else if (st.hasMore && st.expanded) {
+      children.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+          child: Text(
+            '已显示 ${st.items.length} 个会话，请缩小关键词范围',
+            style: TextStyle(fontSize: 11, color: c.textTertiary),
+          ),
+        ),
+      );
+    } else if (st.hasMore) {
       children.add(
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
@@ -2368,8 +2580,12 @@ class _SessionListState extends State<_SessionList> {
             ),
       onTap: () {
         dismissKeyboard(); // 进会话前收键盘,避免搜索焦点带到对话页
+        work.exitSearchNav(); // 1.4.0: 普通进入会话不携带上次的搜索导航
         work.subscribe(r.sessionId);
       },
+      // 1.2.7:长按会话行改名(与长按组头改工作区同一手势语)。宿主侧 dsh 的
+      // sessionController.rename 会先恢复冷会话，再写入 durable session/title。
+      onLongPress: () => _renameSession(r),
     );
   }
 
@@ -2509,11 +2725,269 @@ class _SessionListState extends State<_SessionList> {
       );
     }
   }
+
+  /// 1.2.7:长按会话行改名。与 [_renameGroup] 共用泛化后的弹窗，但会话没有
+  /// 重名规则（dsh 的 session rename 不做唯一性校验），existingTitles 传空
+  /// 集关掉该检查；初始文本用原始标题（未命名会话从空开始，「(未命名会话)」
+  /// 占位不写进输入框）。
+  Future<void> _renameSession(WorkSessionRow r) async {
+    dismissKeyboard();
+    final existing = r.title ?? '';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => _WorkspaceRenameDialog(
+        entityLabel: '会话',
+        initialText: existing,
+        unchangedText: existing,
+        existingTitles: const <String>{},
+        onSubmit: (title) => work.renameSession(r.sessionId, title),
+      ),
+    );
+    if (ok == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('会话已重命名'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
+  }
 }
 
-/// 1.2.5: 一条对话内容命中行(host `session_search`)。标题/目录优先用 host
-/// join 的值,本地会话行兜底(本地行还能给出 running 状态);snippet 里高亮
-/// 查询词。点击直接订阅进入会话(冷会话由 host 快照恢复)。
+/// 1.4.0: where a within-session search match lives in the rendered item list.
+/// Top-level target = the row itself; nested target = inside a turn group
+/// (`groupKey` + optional `blockId` of its process/secondary segment).
+class WorkSearchTarget {
+  const WorkSearchTarget({
+    required this.found,
+    this.topIndex = -1,
+    this.anchorKey = '',
+    this.anchorSeq,
+    this.groupKey,
+    this.blockId,
+    this.rowKey,
+  });
+  final bool found;
+  final int topIndex;
+  final String anchorKey;
+  final int? anchorSeq;
+  final String? groupKey;
+  final String? blockId;
+  final String? rowKey;
+}
+
+/// 1.4.0: resolve a `(seq, field)` search match to its rendered row/group.
+/// `field` disambiguates rows sharing one event seq (an `assistant/message`
+/// yields both a `thinking` row and a `response` row); `tool-result` hits map
+/// through [WorkItem.resultSeq] (or the orphan result row's own seq).
+WorkSearchTarget resolveWorkSearchTarget(
+  List<WorkItem> items, {
+  required int seq,
+  required String field,
+}) {
+  bool matchesRow(WorkItem r) {
+    switch (field) {
+      case 'prompt':
+        return r.kind == 'user' && r.seq == seq;
+      case 'response':
+        return r.kind == 'assistant' && r.seq == seq;
+      case 'thinking':
+        return r.kind == 'reasoning' && r.seq == seq;
+      case 'tool-call':
+        return r.kind == 'tool' && r.seq == seq;
+      case 'tool-result':
+        return r.kind == 'tool' && (r.resultSeq == seq || r.seq == seq);
+      default:
+        return false;
+    }
+  }
+
+  // 1) top-level rows (promoted answers, loose notes/tools, user prompts)
+  for (var i = 0; i < items.length; i++) {
+    final it = items[i];
+    if (it.kind == 'turnGroup') continue;
+    if (matchesRow(it)) {
+      return WorkSearchTarget(
+        found: true,
+        topIndex: i,
+        anchorKey: it.key,
+        anchorSeq: it.seq,
+      );
+    }
+  }
+  // 2) nested inside a turn group (process block / secondary output rows)
+  for (var i = 0; i < items.length; i++) {
+    final it = items[i];
+    if (it.kind != 'turnGroup' || it.group == null) continue;
+    final g = it.group!;
+    final candidates = <WorkItem>[
+      ...g.reasoningRows,
+      ...g.toolRows,
+      ...g.notes,
+      ...g.answer,
+    ];
+    WorkItem? hit;
+    for (final r in candidates) {
+      if (matchesRow(r)) {
+        hit = r;
+        break;
+      }
+    }
+    if (hit == null) continue;
+    String? blockId;
+    for (final seg in g.segments) {
+      if (seg.rows.any(
+        (r) => identical(r, hit) || (hit != null && r.key == hit.key),
+      )) {
+        blockId = seg.id;
+        break;
+      }
+    }
+    return WorkSearchTarget(
+      found: true,
+      topIndex: i,
+      anchorKey: 'turnwrap-${g.key}',
+      anchorSeq: g.startSeq,
+      groupKey: g.key,
+      blockId: blockId,
+      rowKey: hit.key,
+    );
+  }
+  return const WorkSearchTarget(found: false);
+}
+
+/// 1.4.0: the currently focused search match, exposed through an
+/// InheritedWidget so rows renderers highlight without threading params.
+class WorkSearchHighlightData {
+  const WorkSearchHighlightData({
+    required this.seq,
+    required this.field,
+    required this.query,
+    this.groupKey,
+    this.blockId,
+  });
+  final int seq;
+  final String field;
+  final String query;
+  final String? groupKey;
+  final String? blockId;
+
+  bool matchesItem(WorkItem r) {
+    switch (field) {
+      case 'prompt':
+        return r.kind == 'user' && r.seq == seq;
+      case 'response':
+        return r.kind == 'assistant' && r.seq == seq;
+      case 'thinking':
+        return r.kind == 'reasoning' && r.seq == seq;
+      case 'tool-call':
+        return r.kind == 'tool' && r.seq == seq;
+      case 'tool-result':
+        return r.kind == 'tool' && (r.resultSeq == seq || r.seq == seq);
+      default:
+        return false;
+    }
+  }
+}
+
+class WorkSearchHighlightScope extends InheritedWidget {
+  const WorkSearchHighlightScope({
+    super.key,
+    required this.data,
+    required super.child,
+  });
+  final WorkSearchHighlightData? data;
+
+  static WorkSearchHighlightData? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<WorkSearchHighlightScope>()
+          ?.data;
+
+  @override
+  bool updateShouldNotify(WorkSearchHighlightScope oldWidget) {
+    final a = oldWidget.data;
+    final b = data;
+    if (a == null || b == null) return !identical(a, b);
+    return a.seq != b.seq ||
+        a.field != b.field ||
+        a.query != b.query ||
+        a.groupKey != b.groupKey ||
+        a.blockId != b.blockId;
+  }
+}
+
+/// 1.4.0: accent frame around the row/group containing the active search
+/// match. Inactive rows return [child] untouched (zero cost on normal scroll).
+class _SearchHitFrame extends StatelessWidget {
+  const _SearchHitFrame({required this.active, required this.child});
+  final bool active;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!active) return child;
+    final c = PLColors.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: c.accent.withValues(alpha: 0.07),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.accent.withValues(alpha: 0.55), width: 1),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// 1.4.0: plain-text keyword highlight spans (shared by user bubble / thinking
+/// text / tool args+result when they are the active search match).
+List<TextSpan> _highlightedTextSpans(
+  String text,
+  String query,
+  TextStyle style,
+  Color highlight,
+) {
+  final ranges = workSearchQueryRanges(text, query);
+  if (ranges.isEmpty) return <TextSpan>[TextSpan(text: text, style: style)];
+  final spans = <TextSpan>[];
+  var cursor = 0;
+  for (final r in ranges) {
+    if (r.start < cursor || r.end <= r.start || r.end > text.length) continue;
+    if (r.start > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, r.start), style: style));
+    }
+    spans.add(
+      TextSpan(
+        text: text.substring(r.start, r.end),
+        style: TextStyle(
+          color: highlight,
+          fontWeight: FontWeight.w600,
+          backgroundColor: highlight.withValues(alpha: 0.14),
+        ),
+      ),
+    );
+    cursor = r.end;
+  }
+  if (cursor < text.length) {
+    spans.add(TextSpan(text: text.substring(cursor), style: style));
+  }
+  return spans;
+}
+
+/// dsh 0.4.0 searchStream 的语义字段 → 手机端短标签。title 命中直接在标题
+/// 上高亮、不显示摘要行(与桌面 Sidebar 一致),故这里只服务正文摘录。
+String? _searchFieldLabel(String? field) => switch (field) {
+  'prompt' => '提问',
+  'response' => '回复',
+  'thinking' => '思考',
+  'tool-call' => '工具调用',
+  'tool-result' => '工具结果',
+  _ => null,
+};
+
+/// 1.2.5 / 1.3.8: 一条对话内容命中行(host `session_search`)。标题/目录优先用
+/// host join 的值,本地会话行兜底(本地行还能给出 running 状态)。
+/// 标题按查询词高亮;摘录用 host 给出的 field 标签 + 精确 highlights(旧 host
+/// 无 highlights 时按查询词回退子串高亮,见 search_text.dart)。点击直接订阅
+/// 进入会话(冷会话由 host 快照恢复)。
 class _ContentHitRow extends StatelessWidget {
   const _ContentHitRow({
     required this.hit,
@@ -2538,6 +3012,22 @@ class _ContentHitRow extends StatelessWidget {
         : '(未命名会话)';
     final cwd = (hit.cwd != null && hit.cwd!.isNotEmpty) ? hit.cwd : local?.cwd;
     final running = local?.running ?? false;
+    final titleRanges = workSearchQueryRanges(title, query);
+    // 标题命中:标题本身已经高亮，摘要只会重复标题(桌面同样省略 excerpt)。
+    // 标题为空时才保留摘要，避免整行无命中上下文。
+    final hideSnippet = hit.field == 'title' && title != '(未命名会话)';
+    final fieldLabel = _searchFieldLabel(hit.field);
+    final excerpt = hit.snippet.isEmpty
+        ? null
+        : buildWorkSearchExcerpt(
+            hit.snippet,
+            hit.field,
+            [
+              for (final h in hit.highlights)
+                WorkSearchRange(h.start, h.end),
+            ],
+            query: query,
+          );
     return InkWell(
       onTap: onTap,
       child: Container(
@@ -2559,11 +3049,12 @@ class _ContentHitRow extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    title,
+                  child: _HighlightedText(
+                    text: title,
+                    ranges: titleRanges,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 14, color: c.textPrimary),
+                    highlightColor: c.accent,
                   ),
                 ),
                 if (running)
@@ -2586,18 +3077,45 @@ class _ContentHitRow extends StatelessWidget {
                 style: TextStyle(fontSize: 11, color: c.textTertiary),
               ),
             ],
-            if (hit.snippet.isNotEmpty) ...[
+            if (excerpt != null && excerpt.segments.isNotEmpty && !hideSnippet) ...[
               const SizedBox(height: 4),
-              _HighlightedText(
-                text: hit.snippet,
-                query: query,
-                maxLines: 2,
-                style: TextStyle(
-                  fontSize: 12,
-                  height: 1.35,
-                  color: c.textSecondary,
-                ),
-                highlightColor: c.accent,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (fieldLabel != null) ...[
+                    Container(
+                      margin: const EdgeInsets.only(top: 1, right: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.accent.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        fieldLabel,
+                        style: TextStyle(
+                          fontSize: 10,
+                          height: 1.2,
+                          color: c.accent,
+                        ),
+                      ),
+                    ),
+                  ],
+                  Expanded(
+                    child: _SearchExcerptText(
+                      excerpt: excerpt,
+                      maxLines: 2,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.35,
+                        color: c.textSecondary,
+                      ),
+                      highlightColor: c.accent,
+                    ),
+                  ),
+                ],
               ),
             ],
           ],
@@ -2607,25 +3125,24 @@ class _ContentHitRow extends StatelessWidget {
   }
 }
 
-/// 大小写不敏感的子串高亮(纯展示;query 为空 = 普通 Text)。
+/// 按给定范围高亮的单行文本(标题用;空范围 = 普通 Text)。
 class _HighlightedText extends StatelessWidget {
   const _HighlightedText({
     required this.text,
-    required this.query,
+    required this.ranges,
     required this.style,
     required this.highlightColor,
     this.maxLines,
   });
   final String text;
-  final String query;
+  final List<WorkSearchRange> ranges;
   final TextStyle style;
   final Color highlightColor;
   final int? maxLines;
 
   @override
   Widget build(BuildContext context) {
-    final q = query.trim();
-    if (q.isEmpty) {
+    if (ranges.isEmpty) {
       return Text(
         text,
         style: style,
@@ -2633,20 +3150,18 @@ class _HighlightedText extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
       );
     }
-    final lower = text.toLowerCase();
-    final needle = q.toLowerCase();
     final spans = <TextSpan>[];
-    var i = 0;
-    while (i < text.length) {
-      final idx = lower.indexOf(needle, i);
-      if (idx < 0) {
-        spans.add(TextSpan(text: text.substring(i)));
-        break;
+    var cursor = 0;
+    for (final r in ranges) {
+      if (r.start < cursor || r.end <= r.start || r.end > text.length) {
+        continue;
       }
-      if (idx > i) spans.add(TextSpan(text: text.substring(i, idx)));
+      if (r.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, r.start)));
+      }
       spans.add(
         TextSpan(
-          text: text.substring(idx, idx + needle.length),
+          text: text.substring(r.start, r.end),
           style: TextStyle(
             color: highlightColor,
             fontWeight: FontWeight.w600,
@@ -2654,7 +3169,18 @@ class _HighlightedText extends StatelessWidget {
           ),
         ),
       );
-      i = idx + needle.length;
+      cursor = r.end;
+    }
+    if (cursor < text.length) {
+      if (spans.isEmpty) {
+        return Text(
+          text,
+          style: style,
+          maxLines: maxLines,
+          overflow: TextOverflow.ellipsis,
+        );
+      }
+      spans.add(TextSpan(text: text.substring(cursor)));
     }
     return Text.rich(
       TextSpan(style: style, children: spans),
@@ -2664,14 +3190,55 @@ class _HighlightedText extends StatelessWidget {
   }
 }
 
-/// 工作区改名对话框:打开即全选当前名;空名/未变/精确重名时禁用保存;
-/// host 拒绝时对话框不关闭,错误内联显示(与桌面 WorkspaceDialogs 同语义)。
+/// 内容摘录(已由 buildWorkSearchExcerpt 归一化空白/解码转义/裁剪前导)。
+class _SearchExcerptText extends StatelessWidget {
+  const _SearchExcerptText({
+    required this.excerpt,
+    required this.style,
+    required this.highlightColor,
+    this.maxLines,
+  });
+  final WorkSearchExcerpt excerpt;
+  final TextStyle style;
+  final Color highlightColor;
+  final int? maxLines;
+
+  @override
+  Widget build(BuildContext context) {
+    if (excerpt.segments.isEmpty) return const SizedBox.shrink();
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: [
+          for (final seg in excerpt.segments)
+            TextSpan(
+              text: seg.$1,
+              style: seg.$2
+                  ? TextStyle(
+                      color: highlightColor,
+                      fontWeight: FontWeight.w600,
+                      backgroundColor: highlightColor.withValues(alpha: 0.12),
+                    )
+                  : null,
+            ),
+        ],
+      ),
+      maxLines: maxLines,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
+}
+
+/// 实体改名对话框（工作区/会话共用）：打开即全选当前名；空名/未变/精确
+/// 重名时禁用保存；host 拒绝时对话框不关闭，错误内联显示。会话传
+/// entityLabel='会话' 且 existingTitles 传空集，即关掉唯一性检查。
 class _WorkspaceRenameDialog extends StatefulWidget {
   const _WorkspaceRenameDialog({
     required this.initialText,
     required this.unchangedText,
     required this.existingTitles,
     required this.onSubmit,
+    this.entityLabel = '工作区',
   });
 
   final String initialText;
@@ -2680,9 +3247,13 @@ class _WorkspaceRenameDialog extends StatefulWidget {
   /// check — matches what the user sees, not necessarily the raw registry row).
   final String unchangedText;
 
-  /// Display titles of the OTHER workspaces (exact, case-sensitive — same
-  /// rule as dsh's workspace/name-conflict).
+  /// Display titles of the OTHER entities (exact, case-sensitive — same rule
+  /// as dsh's workspace/name-conflict). Sessions have no such rule: pass the
+  /// empty set.
   final Set<String> existingTitles;
+
+  /// 实体名（工作区/会话）：拼进弹窗标题、空名错误与输入框提示。
+  final String entityLabel;
 
   /// Returns null on success, else the rejection text to show inline.
   final Future<String?> Function(String title) onSubmit;
@@ -2715,10 +3286,10 @@ class _WorkspaceRenameDialogState extends State<_WorkspaceRenameDialog> {
   String get _trimmed => _ctl.text.trim();
 
   String? get _validationError {
-    if (_trimmed.isEmpty) return '工作区名称不能为空';
+    if (_trimmed.isEmpty) return '${widget.entityLabel}名称不能为空';
     if (_trimmed == widget.unchangedText) return null;
     if (widget.existingTitles.contains(_trimmed)) {
-      return '已存在名为“$_trimmed”的工作区。';
+      return '已存在名为“$_trimmed”的${widget.entityLabel}。';
     }
     return _serverError;
   }
@@ -2752,7 +3323,7 @@ class _WorkspaceRenameDialogState extends State<_WorkspaceRenameDialog> {
   Widget build(BuildContext context) {
     final inlineError = _validationError;
     return AlertDialog(
-      title: const Text('重命名工作区'),
+      title: Text('重命名${widget.entityLabel}'),
       content: TextField(
         controller: _ctl,
         autofocus: true,
@@ -2761,7 +3332,7 @@ class _WorkspaceRenameDialogState extends State<_WorkspaceRenameDialog> {
         onChanged: (_) => setState(() => _serverError = null),
         onSubmitted: (_) => _submit(),
         decoration: InputDecoration(
-          hintText: '工作区名称',
+          hintText: '${widget.entityLabel}名称',
           errorText: inlineError,
           errorMaxLines: 2,
         ),
@@ -2786,7 +3357,7 @@ class _WorkspaceRenameDialogState extends State<_WorkspaceRenameDialog> {
   }
 }
 
-Widget linkChip(LensLinkState st) {
+Widget linkChip(LensLinkState st, {bool remote = false}) {
   return Builder(
     builder: (context) {
       // R6:档位取色——connected/connecting 浅色档换 token 深色变体保证白底
@@ -2794,7 +3365,7 @@ Widget linkChip(LensLinkState st) {
       // 似);disconnected 用 textDisabled 弱化(深色档等价 white24)。
       final c = PLColors.of(context);
       final (label, color) = switch (st) {
-        LensLinkState.connected => ('已连接', c.success),
+        LensLinkState.connected => (remote ? '远程已连接' : '已连接', c.success),
         LensLinkState.connecting => ('连接中', c.warning),
         LensLinkState.disconnected => ('未连接', c.textDisabled),
       };
@@ -3147,6 +3718,16 @@ class _ChatViewState extends State<_ChatView> {
   /// 被强制放在第 0 位(命令必须是消息开头,dsh 的 `/` 语义)。
   final List<_ComposerToken> _tokens = [];
 
+  // ── 1.4.0 搜索导航 ──────────────────────────────────────────────────────────
+  // 从列表命中行进入会话后：顶部搜索导航条（上一处/下一处/退出）+ 定位到
+  // 命中轮次 + 当前命中行高亮。这些字段只在 _ChatView 内部使用。
+  Object? _lastSearchNavKey;
+  bool _searchNavApplying = false;
+  int _searchNavLoadOlderCount = 0;
+  double _searchBarHeight = 0;
+  String? _searchTargetCacheKey;
+  WorkSearchTarget? _searchTargetCache;
+
   // ── suggestion panel state (/ command directory, @ mentions) ────────────
   _SuggestKind? _suggestKind;
   String _suggestQuery = '';
@@ -3238,6 +3819,15 @@ class _ChatViewState extends State<_ChatView> {
   // rounds 列表长度/内容突变,旧下标立即失效(ON→OFF 时游标还停在旧短列表
   // 的下标上,三钮会从错误轮次起算,表现为「全部失效」)。
   bool? _railSkipCompactedSeen;
+
+  // 需求1(2026-12-27):轮次缓存与 seq 下标索引——items 换代后一次性重建。
+  // 定位条链路(会话页 build 里的 _rounds()、翻页/概览卡)此前每次调用都是
+  // O(items) 全量遍历;items 的所有写点都换新 List,identity 不变即内容不变。
+  List<WorkItem>? _roundsCacheItems;
+  bool _roundsCacheSkip = false;
+  List<WorkRound> _roundsCache = const [];
+  List<WorkItem>? _seqIndexItems;
+  Map<int, int> _seqIndex = const {};
 
   // ── 毛玻璃输入区(2026-12-11)────────────────────────────────────────────
   // 输入区从「Column 里挤占空间」改为「浮在时间线之上」:玻璃要折射出背后
@@ -3340,6 +3930,131 @@ class _ChatViewState extends State<_ChatView> {
     // notify → 本帧 build/layout → postFrame 测高)。
     widget.work.streamingText.addListener(_onStreamingChanged);
     _streamingActive = widget.work.streamingText.value.isNotEmpty;
+    widget.work.contentSearchNav.addListener(_onSearchNavChanged);
+    widget.work.items.addListener(_onSearchNavItemsChanged);
+    if (widget.work.contentSearchNav.value != null) _scheduleSearchNavSync();
+  }
+
+  // ── 1.4.0 搜索导航驱动 ────────────────────────────────────────────────────
+
+  /// 导航状态变化（打开/切到上一处下一处/退出/结果到达）→ 立即重建（浮层
+  /// 与普通定位条显隐）并在帧后执行定位。
+  void _onSearchNavChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _scheduleSearchNavSync();
+  }
+
+  void _onSearchNavItemsChanged() {
+    if (!mounted) return;
+    final nav = widget.work.contentSearchNav.value;
+    if (nav == null) return;
+    // 本地回退模式等待快照/items 到位后再扫描（store 自己幂等）。
+    if (nav.localFallback && nav.loading) {
+      widget.work.runLocalSearchNav();
+    }
+    _scheduleSearchNavSync();
+  }
+
+  void _scheduleSearchNavSync() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_syncSearchNav());
+    });
+  }
+
+  void _onSearchBarHeight(double h) {
+    final next = h;
+    if ((next - _searchBarHeight).abs() < 0.5) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if ((next - _searchBarHeight).abs() < 0.5) return;
+      setState(() => _searchBarHeight = next);
+      // 浮层高度实测后重新定位一次，避免目标行被浮层盖住。
+      final nav = widget.work.contentSearchNav.value;
+      if (nav != null && nav.current != null) {
+        _lastSearchNavKey = null;
+        unawaited(_syncSearchNav());
+      }
+    });
+  }
+
+  int _roundIndexForItem(int topIndex) {
+    final rounds = _rounds();
+    var idx = -1;
+    for (var i = 0; i < rounds.length; i++) {
+      if (rounds[i].itemIndex <= topIndex) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  }
+
+  Future<void> _syncSearchNav() async {
+    if (!mounted) return;
+    final nav = widget.work.contentSearchNav.value;
+    if (nav == null || nav.sessionId != widget.sessionId) {
+      _lastSearchNavKey = null;
+      _searchNavLoadOlderCount = 0;
+      return;
+    }
+    if (nav.loading || _searchNavApplying) return;
+    final match = nav.current;
+    if (match == null) return;
+    final appliedKey =
+        '${nav.sessionId}|${nav.index}|${match.seq}|${match.field}';
+    if (appliedKey == _lastSearchNavKey) return;
+    if (_searchNavLoadOlderCount > 0) {
+      // 换了一处命中就重新计 loadOlder 次数
+      if (_searchTargetCacheKey != appliedKey) _searchNavLoadOlderCount = 0;
+    }
+    _searchNavApplying = true;
+    final jumpSeq = _jumpSeq;
+    try {
+      final items = widget.work.items.value;
+      var target = resolveWorkSearchTarget(
+        items,
+        seq: match.seq,
+        field: match.field,
+      );
+      if (!target.found) {
+        // 目标可能在未加载的历史里：拉更旧的一页，items 更新后重试。
+        if (widget.work.hasMoreHistory &&
+            !widget.work.loadingOlder.value &&
+            _searchNavLoadOlderCount < 40) {
+          _searchNavLoadOlderCount++;
+          unawaited(widget.work.loadOlder());
+          return;
+        }
+        if (widget.work.loadingSnapshot.value) return; // 等快照落地再试
+        // 历史到顶仍找不到（压缩/分叉 seq 不一致等）→ 提示不可定位，不跳底。
+        widget.work.markSearchNavUnresolved(true);
+        _lastSearchNavKey = appliedKey;
+        return;
+      }
+      _searchTargetCacheKey = appliedKey;
+      _searchTargetCache = target;
+      if (target.groupKey != null) {
+        widget.work.setTurnExpanded(target.groupKey!, true);
+        if (target.blockId != null) {
+          widget.work.setBlockExpanded(target.groupKey!, target.blockId!, true);
+        }
+        await _waitNextFrame();
+        if (!mounted || _jumpSeq != jumpSeq) return;
+      }
+      final topMargin = 16.0 + (_searchBarHeight > 0 ? _searchBarHeight + 8 : 0.0);
+      await _jumpToAnchor(
+        anchorKey: target.anchorKey,
+        anchorSeq: target.anchorSeq,
+        roundIndex: _roundIndexForItem(target.topIndex),
+        topMargin: topMargin,
+      );
+      if (!mounted) return;
+      _lastSearchNavKey = appliedKey;
+    } finally {
+      _searchNavApplying = false;
+    }
   }
 
   /// stream:正文缓冲监听——两个职责。
@@ -3400,6 +4115,10 @@ class _ChatViewState extends State<_ChatView> {
     if (!identical(oldWidget.work, widget.work)) {
       oldWidget.work.streamingText.removeListener(_onStreamingChanged);
       widget.work.streamingText.addListener(_onStreamingChanged);
+      oldWidget.work.contentSearchNav.removeListener(_onSearchNavChanged);
+      widget.work.contentSearchNav.addListener(_onSearchNavChanged);
+      oldWidget.work.items.removeListener(_onSearchNavItemsChanged);
+      widget.work.items.addListener(_onSearchNavItemsChanged);
       _streamingActive = widget.work.streamingText.value.isNotEmpty;
     }
     // R2/C3 fork 直跳兜底(:1584 subscribe(child) 复用本 State,_ChatView 无
@@ -3437,6 +4156,13 @@ class _ChatViewState extends State<_ChatView> {
       // 守卫 seq 不匹配即退出),再 jumpTo(0) 直跳新会话底部。
       _cancelJump();
       if (_scroll.hasClients) _scroll.jumpTo(0);
+      _lastSearchNavKey = null;
+      _searchNavLoadOlderCount = 0;
+      _searchTargetCacheKey = null;
+      _searchTargetCache = null;
+      if (widget.work.contentSearchNav.value != null) {
+        _scheduleSearchNavSync();
+      }
     }
   }
 
@@ -3446,6 +4172,8 @@ class _ChatViewState extends State<_ChatView> {
     widget.work.streamingText.removeListener(
       _onStreamingChanged,
     ); // stream:逐 tick 补偿注册源
+    widget.work.contentSearchNav.removeListener(_onSearchNavChanged);
+    widget.work.items.removeListener(_onSearchNavItemsChanged);
     _following.dispose(); // stream:跟随开关随 State 释放
     // 注意:OverlayPortalController 在本版 Flutter(3.47)没有 dispose()——
     // 浮层由 OverlayPortal 自身在 unmount 时摘除(它的 State.dispose 会把
@@ -3865,7 +4593,37 @@ class _ChatViewState extends State<_ChatView> {
       // 列表长度/内容变了,旧下标不可信;从当前可见位置重新反查。
       _roundCursor = -1;
     }
-    return workRounds(widget.work.items.value, skipCompacted: skip);
+    // 需求1:按 items 列表 identity 缓存。items 换新 List 即内容变化,否则
+    // 直接复用——会话页 build 里的 O(items) 遍历只在事件推进后发生一次。
+    final items = widget.work.items.value;
+    if (identical(items, _roundsCacheItems) && skip == _roundsCacheSkip) {
+      return _roundsCache;
+    }
+    _roundsCacheItems = items;
+    _roundsCacheSkip = skip;
+    _roundsCache = workRounds(items, skipCompacted: skip);
+    return _roundsCache;
+  }
+
+  /// 需求1:锚行寻址——seq>=0 走按列表 identity 缓存的 Map(durable seq 单调,
+  /// 但 items 里混有 seq=-1 的 pending/echo 行,不能直接二分);seq<0/失配
+  /// 回退 key 线性扫描(罕见路径)。跳转链路不再每次 O(items)。
+  int _itemIndexForAnchor({required String anchorKey, required int? anchorSeq}) {
+    final items = widget.work.items.value;
+    if (anchorSeq != null && anchorSeq >= 0) {
+      if (!identical(items, _seqIndexItems)) {
+        _seqIndexItems = items;
+        final map = <int, int>{};
+        for (var i = 0; i < items.length; i++) {
+          final s = items[i].seq;
+          if (s != null && s >= 0) map[s] = i;
+        }
+        _seqIndex = map;
+      }
+      final k = _seqIndex[anchorSeq];
+      if (k != null) return k;
+    }
+    return items.indexWhere((it) => it.key == anchorKey);
   }
 
   /// A1:一次前缀和算出所有轮次头的跳转目标 pixels(禁止逐轮调
@@ -3941,6 +4699,7 @@ class _ChatViewState extends State<_ChatView> {
     required String anchorKey,
     required int? anchorSeq,
     int? roundIndex,
+    double topMargin = 16,
   }) async {
     if (!mounted || !_scroll.hasClients) return;
     _jumpActive = true; // F4:跳转在飞
@@ -3956,6 +4715,7 @@ class _ChatViewState extends State<_ChatView> {
         anchorKey: anchorKey,
         anchorSeq: anchorSeq,
         pos: pos,
+        topMargin: topMargin,
       );
       if (px1 == null) return; // 锚行不在 items → 安静退出(不跳、无提示)
       final landBottom = px1 <= kWorkBottomEpsilon;
@@ -3964,6 +4724,10 @@ class _ChatViewState extends State<_ChatView> {
       // live 文本,落点估计与所见一致)。
       _setFollowing(landBottom);
       if (mounted) setState(() {});
+      // 需求1:按跳距自适应校准轮数(在 animateTo 之前取起跳距离)——两屏内
+      // 的近跳 3 轮足够,列表里绝大多数翻页是近跳,省下每轮 postFrame 的
+      // O(items) 重估;压缩前远轮仍保留 6 轮(物化/校准要更多次)。
+      final nearJump = (px1 - pos.pixels).abs() <= pos.viewportDimension * 2;
       await pos.animateTo(
         px1,
         duration: const Duration(milliseconds: 280),
@@ -3971,7 +4735,7 @@ class _ChatViewState extends State<_ChatView> {
       );
       // 上限 3→6:压缩前远轮在 Sliver 惰性估计下可能要多次物化/校准才能
       // 到锚行,3 轮还没物化就结束会把游标写脏。
-      for (var round = 0; round < 6; round++) {
+      for (var round = 0; round < (nearJump ? 3 : 6); round++) {
         if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
         await _waitNextFrame();
         if (!mounted || seq != _jumpSeq || !_scroll.hasClients) return;
@@ -3982,7 +4746,7 @@ class _ChatViewState extends State<_ChatView> {
           pos: pos,
         );
         if (dy != null) {
-          final delta = dy - 16.0; // 顶缘误差(>0 = 锚行偏低)
+          final delta = dy - topMargin; // 顶缘误差(>0 = 锚行偏低)
           if (delta.abs() <= 0.5) {
             // 终验收敛:锚行已物化且顶缘落位,此时才提交游标。
             if (roundIndex != null) _roundCursor = roundIndex;
@@ -3998,9 +4762,9 @@ class _ChatViewState extends State<_ChatView> {
             anchorSeq: anchorSeq,
             pos: pos,
           );
-          if (dy2 != null && (dy2 - 16.0).abs() > 0.5) {
+          if (dy2 != null && (dy2 - topMargin).abs() > 0.5) {
             pos.jumpTo(
-              (pos.pixels - (dy2 - 16.0)).clamp(0.0, pos.maxScrollExtent),
+              (pos.pixels - (dy2 - topMargin)).clamp(0.0, pos.maxScrollExtent),
             );
           }
           // 终验完成(两轮封顶),不再回估计链。
@@ -4013,6 +4777,7 @@ class _ChatViewState extends State<_ChatView> {
           anchorKey: anchorKey,
           anchorSeq: anchorSeq,
           pos: pos,
+          topMargin: topMargin,
         );
         if (target0 == null) return; // 锚行被换代移出 items → 安静退出
         final targetK = _anchorItemIndexFor(
@@ -4072,7 +4837,12 @@ class _ChatViewState extends State<_ChatView> {
     final pos = _scroll.position;
     final targets = _roundHeadTargets(rounds, pos);
     // 优先用跳转游标(估算误差大时像素反查会偏一轮);手动滚动后游标已清。
-    final current = _currentRoundIndex(rounds);
+    // 需求1:targets 已在手,反查直接复用——_currentRoundIndex 内部会再算一次
+    // O(items) 前缀和(翻页链路里最贵的一处重复)。
+    var current = _roundCursor;
+    if (current < 0 || current >= rounds.length) {
+      current = workRoundIndexAt(targets, pos.pixels);
+    }
     if (current < 0 || current >= targets.length) return;
     int targetIndex;
     if (dir < 0) {
@@ -4196,13 +4966,7 @@ class _ChatViewState extends State<_ChatView> {
     required ScrollPosition pos,
   }) {
     final items = widget.work.items.value;
-    var k = -1;
-    if (anchorSeq != null && anchorSeq >= 0) {
-      k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
-    }
-    if (k < 0) {
-      k = items.indexWhere((it) => it.key == anchorKey); // seq<0/失配 → key 兜底
-    }
+    final k = _itemIndexForAnchor(anchorKey: anchorKey, anchorSeq: anchorSeq);
     if (k < 0) return null;
     final ctx = _rowContextFor(_rowHeightKey(items[k]));
     if (ctx == null || !ctx.mounted) return null; // 未物化/已失效 → 估计链
@@ -4224,12 +4988,7 @@ class _ChatViewState extends State<_ChatView> {
     required String anchorKey,
     required int? anchorSeq,
   }) {
-    final items = widget.work.items.value;
-    var k = -1;
-    if (anchorSeq != null && anchorSeq >= 0) {
-      k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
-    }
-    if (k < 0) k = items.indexWhere((it) => it.key == anchorKey);
+    final k = _itemIndexForAnchor(anchorKey: anchorKey, anchorSeq: anchorSeq);
     return k < 0 ? null : k;
   }
 
@@ -4294,6 +5053,7 @@ class _ChatViewState extends State<_ChatView> {
     required String anchorKey,
     required int? anchorSeq,
     required ScrollPosition pos,
+    double topMargin = 16,
   }) {
     final items = widget.work.items.value;
     // stream:冻结态用快照——跳转估计与用户所见一致(冻结期间 live 已增长
@@ -4301,13 +5061,7 @@ class _ChatViewState extends State<_ChatView> {
     final streaming = _visibleStreamingText;
     final est = workRailHeightsEstimate(_itemHeights);
     // 寻址:seq>=0(durable 稳定键)优先;seq<0/失配回退 key;两路都找不到 → null。
-    var k = -1;
-    if (anchorSeq != null && anchorSeq >= 0) {
-      k = items.indexWhere((it) => (it.seq ?? -1) == anchorSeq);
-    }
-    if (k < 0) {
-      k = items.indexWhere((it) => it.key == anchorKey);
-    }
+    final k = _itemIndexForAnchor(anchorKey: anchorKey, anchorSeq: anchorSeq);
     if (k < 0) return null;
     final streamingFirst = streaming.isNotEmpty ? 1 : 0;
     final targetBuilder = streamingFirst + (items.length - 1 - k);
@@ -4324,6 +5078,7 @@ class _ChatViewState extends State<_ChatView> {
       maxScrollExtent: pos.maxScrollExtent,
       // 同上:起始端 padding 要含浮层高度,否则跳转估计整体偏高。
       listPadding: _listBottomPad,
+      topMargin: topMargin,
     );
   }
 
@@ -4734,12 +5489,13 @@ class _ChatViewState extends State<_ChatView> {
     return box.size.height;
   }
 
-  /// A4/A5:块内容完整高度估算(只服务组展开预排)。结构与 _WorkBlockTile
+  /// 块内容完整高度估算(只服务组展开预排)。结构与 _WorkBlockTile
   /// 内容区同款:文本各占上下 padding 4;过程块里的工具行吃 _itemHeights 实测
   /// (缺省 kWorkToolRowCollapsedEst)。live 文本优先(notifier 非空时渲染它,
   /// 与块内 VLB 一致)。合并块逐 part 累加(每 part 一段思考文本 + 自己的
-  /// 工具行),与渲染侧「遍历 parts」一一对应。返回 null = 预排失败(调用方
-  /// 取 blockMaxHeight 封顶)。
+  /// 工具行),与渲染侧「遍历 parts」一一对应。次级输出按 Markdown 渲染,
+  /// 纯文本行高估算作近似(实际高度由展开后的实测缓存校正)。返回 null =
+  /// 预排失败(调用方取 blockMaxHeight 封顶)。
   double? _blockContentEstimate(
     WorkSegment b,
     double innerWidth,
@@ -4883,9 +5639,10 @@ class _ChatViewState extends State<_ChatView> {
                   durableLen = b.rows.fold<int>(0, (n, r) => n + r.text.length);
                 }
                 final len = liveLen > 0 ? liveLen : durableLen;
-                final expanded = b is WorkProcessBlock
-                    ? w.work.isBlockExpanded(w.group.key, b.id)
-                    : true;
+                final expanded = w.work.isBlockExpanded(
+                  w.group.key,
+                  b.id,
+                );
                 return '${b.id}:$expanded:$len';
               })
               .join('|'),
@@ -4923,14 +5680,14 @@ class _ChatViewState extends State<_ChatView> {
         final blockMaxH = workBlockMaxHeightFor(
           MediaQuery.sizeOf(headContext).height,
         );
-        // A4/A5:过程块默认收起、次级输出段不可折叠(恒展开);内容高按此计入
-        // 组展开增量。
+        // A4/A5:过程块与次级输出段都默认收起(可折叠);展开过的块才把内容高
+        // 计入组展开增量(与 _WorkBlockTile 的 expanded 口径一致)。
         final specs = <WorkBlockExpandSpec>[];
         for (final b in w.group.segments) {
-          final collapsible = b is WorkProcessBlock;
-          final blockExpanded = collapsible
-              ? w.work.isBlockExpanded(w.group.key, b.id)
-              : true;
+          final blockExpanded = w.work.isBlockExpanded(
+            w.group.key,
+            b.id,
+          );
           var contentH = blockMaxH;
           if (blockExpanded) {
             contentH =
@@ -5491,10 +6248,13 @@ class _ChatViewState extends State<_ChatView> {
     for (final f in files) {
       if (!mounted) return;
       if (added >= remaining) {
+        // 超额张数不读字节,但 image_picker 已经在 cache 里复制过——同样要
+        // 释放,否则「最多 N 张」的提示越频繁,cache 里残留越多。
+        await releaseCacheCopies([f.path], await cacheDirPath());
         overQuota++;
         continue;
       }
-      var bytes = await f.readAsBytes();
+      var bytes = await readPickedBytes(f);
       bytes = await compute(_fitWorkImage, _WorkImgArgs(bytes));
       if (!mounted) return;
       final mediaType = _sniffMediaType(bytes);
@@ -6072,6 +6832,8 @@ class _ChatViewState extends State<_ChatView> {
         media.viewInsets.bottom > 0 &&
         media.size.height - media.viewInsets.bottom < 520;
     final composerMaxLines = tightViewport ? 3 : 5;
+    // 1.4.0: 搜索导航浮层（从列表内容命中行点进来时存在）。
+    final searchNav = widget.work.contentSearchNav.value;
     // extendBodyBehindAppBar 时 Scaffold 会把 body 的 MediaQuery.padding.top
     // 改写成「整个 AppBar 高度」(状态栏 + toolbar),body 里的 SafeArea 会
     // 直接避开顶栏——那样列表永远到不了玻璃后面,顶栏只能折射背景色。
@@ -6089,7 +6851,14 @@ class _ChatViewState extends State<_ChatView> {
           child: PopScope(
             canPop: false,
             onPopInvokedWithResult: (didPop, _) {
-              if (!didPop) _leaveSession();
+              if (didPop) return;
+              // 1.4.0: 搜索导航激活时返回键先退出导航（留在本会话），
+              // 再按一次才离开会话回列表。
+              if (widget.work.contentSearchNav.value != null) {
+                widget.work.exitSearchNav();
+                return;
+              }
+              _leaveSession();
             },
             child: Scaffold(
               // 会话页专用：底色透明，壁纸/纯色由外层 AppBackdrop 铺；
@@ -6412,6 +7181,33 @@ class _ChatViewState extends State<_ChatView> {
                             );
                             // A1:轮次列表 + 贴边几何(build 时重算,不写 State)。
                             final rounds = _rounds();
+                            // 1.4.0: 当前搜索命中 → 高亮作用域（当前目标所在
+                            // 行/组 + 关键词）。无导航时为 null（零开销）。
+                            final navNow = widget.work.contentSearchNav.value;
+                            WorkSearchHighlightData? hlData;
+                            final navMatch = navNow?.current;
+                            if (navNow != null && navMatch != null) {
+                              final cacheKey =
+                                  '${navNow.sessionId}|${navNow.index}|${navMatch.seq}|${navMatch.field}';
+                              if (_searchTargetCacheKey != cacheKey ||
+                                  _searchTargetCache == null ||
+                                  !_searchTargetCache!.found) {
+                                _searchTargetCacheKey = cacheKey;
+                                _searchTargetCache = resolveWorkSearchTarget(
+                                  items,
+                                  seq: navMatch.seq,
+                                  field: navMatch.field,
+                                );
+                              }
+                              final t = _searchTargetCache;
+                              hlData = WorkSearchHighlightData(
+                                seq: navMatch.seq,
+                                field: navMatch.field,
+                                query: navNow.query,
+                                groupKey: t?.found == true ? t?.groupKey : null,
+                                blockId: t?.found == true ? t?.blockId : null,
+                              );
+                            }
                             final railOnLeft = workRailOnLeft(
                               widget.store.workRailSide,
                             );
@@ -6449,7 +7245,10 @@ class _ChatViewState extends State<_ChatView> {
                                           // workGlassFlatSurface(无 BackdropFilter),
                                           // 原先包的 GlassBackdropGroup 已是空壳,只会
                                           // 误导「气泡共享一次读取」,删掉。
-                                          child: ListView.builder(
+                                          // 1.4.0: 搜索命中高亮作用域。
+                                          child: WorkSearchHighlightScope(
+                                            data: hlData,
+                                            child: ListView.builder(
                                               reverse: true, // newest at offset 0 — keyboard adds ZERO drift
                                               controller: _scroll,
                                               // 底部浮层盖在列表上:padding.bottom 补上实测
@@ -6537,6 +7336,7 @@ class _ChatViewState extends State<_ChatView> {
                                                 );
                                               },
                                             ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -6554,9 +7354,13 @@ class _ChatViewState extends State<_ChatView> {
                                     // opacity 0 时 RenderOpacity 直接跳过绘制子树，
                                     // 不产生 backdrop 读回；IgnorePointer 保证隐藏
                                     // 时不吃点击，观感与原先完全一致。
+                                    // 1.4.0: 搜索导航激活时隐藏普通轮次定位条，
+                                    // 退出导航后自动恢复。
                                     if (widget.store.workRailEnabled &&
                                         _railCanScroll &&
-                                        rounds.isNotEmpty)
+                                        rounds.isNotEmpty &&
+                                        widget.work.contentSearchNav.value ==
+                                            null)
                                       Positioned(
                                         top:
                                             (listCons.maxHeight - bandH) / 2 +
@@ -6717,6 +7521,24 @@ class _ChatViewState extends State<_ChatView> {
                         ),
                       ),
                     ),
+                    // 1.4.0: 搜索导航浮层（顶部，紧贴 AppBar 下沿）。用不透明
+                    // 假透明卡面，不新增 BackdropFilter 读回。高度由 _MeasureSize
+                    // 实测回写，定位时 topMargin 避开它。
+                    if (searchNav != null)
+                      Positioned(
+                        top: kToolbarHeight + 4,
+                        left: 10,
+                        right: 10,
+                        child: _MeasureSize(
+                          onSize: _onSearchBarHeight,
+                          child: _SearchNavBar(
+                            nav: searchNav,
+                            onPrev: () => widget.work.stepSearchNav(-1),
+                            onNext: () => widget.work.stepSearchNav(1),
+                            onExit: () => widget.work.exitSearchNav(),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -6784,54 +7606,68 @@ class _ItemRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scope = WorkSearchHighlightScope.of(context);
+    var active = scope != null && scope.matchesItem(item);
+    Widget result;
     switch (item.kind) {
       case 'user':
         // 技能行是 kind=user + asPrompt/slashKind=skill:渲染成绿色独立技能
         // 气泡(正文在标题下方),不是普通灰蓝 user 气泡。
         if (item.slashKind == 'skill' ||
             (item.slashKind == null && item.asPrompt)) {
-          return _SkillBubble(item: item, work: work, store: store);
+          result = _SkillBubble(item: item, work: work, store: store);
+        } else {
+          result = _UserBubble(item: item, work: work, store: store);
         }
-        return _UserBubble(item: item, work: work, store: store);
+        break;
       case 'assistant':
-        return _AssistantBubble(item: item, work: work, store: store);
+        result = _AssistantBubble(item: item, work: work, store: store);
+        break;
       case 'tool':
-        return _ToolRow(
+        result = _ToolRow(
           item: item,
           store: store,
           anchoredToggle: anchoredToggle,
         );
+        break;
       case 'command':
-        return _CommandBubble(item: item, work: work, store: store);
+        result = _CommandBubble(item: item, work: work, store: store);
+        break;
       case 'turnGroup':
         final g = item.group;
-        if (g != null) {
-          final row = _TurnGroupRow(
-            group: g,
-            work: work,
-            store: store,
-            anchoredToggle: anchoredToggle,
+        if (g == null) return const SizedBox.shrink();
+        active =
+            scope != null && scope.groupKey != null && scope.groupKey == g.key;
+        final row = _TurnGroupRow(
+          group: g,
+          work: work,
+          store: store,
+          anchoredToggle: anchoredToggle,
+        );
+        // 2026-12-11:过程输出预览框从底部浮层搬进对话流——挂在「正在
+        // 执行」的折叠组正下方一栏,随列表滚动。只包 open 组(与
+        // _TurnGroupRow 的「执行中」判据同源),回合定稿后立刻不再渲染;
+        // 框内 processTail 清空时自身收成零高。这里不新增列表行:包在同一
+        // _MeasuredRow 里,item→builder 下标映射与行高缓存键完全不变;
+        // 框的 0↔两行高度由 _MeasuredRow 布局期上报进 _itemHeights。
+        if (g.endReason == null) {
+          result = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              row,
+              _WorkTailMarquee(tail: work.processTail, store: store),
+            ],
           );
-          // 2026-12-11:过程输出预览框从底部浮层搬进对话流——挂在「正在
-          // 执行」的折叠组正下方一栏,随列表滚动。只包 open 组(与
-          // _TurnGroupRow 的「执行中」判据同源),回合定稿后立刻不再渲染;
-          // 框内 processTail 清空时自身收成零高。这里不新增列表行:包在同一
-          // _MeasuredRow 里,item→builder 下标映射与行高缓存键完全不变;
-          // 框的 0↔两行高度由 _MeasuredRow 布局期上报进 _itemHeights。
-          if (g.endReason == null) {
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                row,
-                _WorkTailMarquee(tail: work.processTail, store: store),
-              ],
-            );
-          }
-          return row;
+        } else {
+          result = row;
         }
+        break;
+      default:
+        return const SizedBox.shrink();
     }
-    return const SizedBox.shrink();
+    // 1.4.0: 当前搜索命中所在的行/组加一圈强调框。
+    return _SearchHitFrame(active: active, child: result);
   }
 }
 
@@ -6851,6 +7687,13 @@ class _UserBubble extends StatelessWidget {
     final queued =
         item.sendState == 'sent'; // accepted by the host, not yet read
     final failed = item.sendState == 'failed';
+    final scope = WorkSearchHighlightScope.of(context);
+    final hl =
+        scope != null &&
+        scope.query.isNotEmpty &&
+        item.text.isNotEmpty &&
+        scope.seq == item.seq &&
+        scope.field == 'prompt';
     return Align(
       alignment: Alignment.centerRight,
       child: Opacity(
@@ -6911,10 +7754,25 @@ class _UserBubble extends StatelessWidget {
                         ),
                       ),
                     if (item.text.isNotEmpty)
-                      Text(
-                        item.text,
-                        style: const TextStyle(fontSize: 15, height: 1.35),
-                      ),
+                      hl
+                          ? Text.rich(
+                              TextSpan(
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  height: 1.35,
+                                ),
+                                children: _highlightedTextSpans(
+                                  item.text,
+                                  scope.query,
+                                  const TextStyle(fontSize: 15, height: 1.35),
+                                  PLColors.of(context).accent,
+                                ),
+                              ),
+                            )
+                          : Text(
+                              item.text,
+                              style: const TextStyle(fontSize: 15, height: 1.35),
+                            ),
                     const SizedBox(height: 3),
                     failed
                         ? Row(
@@ -7808,6 +8666,187 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
   }
 }
 
+/// 1.4.0: 会话内搜索导航浮层（顶部）。显示关键词、字段标签、`x/N`（可截断
+/// 时 `N+`）、当前命中摘要；上一处 / 下一处循环跳转；「退出」留在本会话并
+/// 回到普通轮次模式。用不透明假透明卡面，不新增 BackdropFilter。
+class _SearchNavBar extends StatelessWidget {
+  const _SearchNavBar({
+    required this.nav,
+    required this.onPrev,
+    required this.onNext,
+    required this.onExit,
+  });
+  final WorkSessionSearchNavState nav;
+  final VoidCallback onPrev;
+  final VoidCallback onNext;
+  final VoidCallback onExit;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PLColors.of(context);
+    final match = nav.current;
+    final fieldLabel = _searchFieldLabel(match?.field ?? nav.initialField);
+    final hasMatches = !nav.loading && nav.matches.isNotEmpty;
+    final countText = nav.loading
+        ? '定位中'
+        : nav.matches.isEmpty
+        ? (nav.titleOnly ? '标题命中' : '无匹配')
+        : '${nav.index + 1}/${nav.matches.length}${nav.truncated ? '+' : ''}';
+    Widget tail;
+    if (nav.loading) {
+      tail = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 11,
+            height: 11,
+            child: CircularProgressIndicator(strokeWidth: 1.6, color: c.accent),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '正在定位到命中内容…',
+            style: TextStyle(fontSize: 11, color: c.textTertiary),
+          ),
+        ],
+      );
+    } else if (match == null) {
+      tail = Text(
+        nav.titleOnly
+            ? '命中位于会话标题，正文没有可跳转的位置'
+            : (nav.error ?? '本会话未找到匹配内容'),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11, color: c.textTertiary),
+      );
+    } else if (nav.unresolved) {
+      tail = Text(
+        '该处内容不在当前视图（可能已被压缩或分叉）',
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11, color: c.warning),
+      );
+    } else {
+      final excerpt = buildWorkSearchExcerpt(
+        match.snippet,
+        match.field,
+        [for (final h in match.highlights) WorkSearchRange(h.start, h.end)],
+        query: nav.query,
+      );
+      tail = Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (fieldLabel != null) ...[
+            Container(
+              margin: const EdgeInsets.only(top: 1, right: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: c.accent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                fieldLabel,
+                style: TextStyle(fontSize: 10, height: 1.2, color: c.accent),
+              ),
+            ),
+          ],
+          Expanded(
+            child: excerpt.segments.isEmpty
+                ? const SizedBox.shrink()
+                : _SearchExcerptText(
+                    excerpt: excerpt,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.35,
+                      color: c.textSecondary,
+                    ),
+                    highlightColor: c.accent,
+                  ),
+          ),
+        ],
+      );
+    }
+    return workGlassOpaqueSurface(
+      context: context,
+      radius: 14,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 4, 4, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.manage_search, size: 16, color: c.accent),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    nav.query,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  countText,
+                  style: TextStyle(fontSize: 11, color: c.textSecondary),
+                ),
+                _barButton(
+                  context,
+                  Icons.keyboard_arrow_up,
+                  '上一处',
+                  hasMatches ? onPrev : null,
+                ),
+                _barButton(
+                  context,
+                  Icons.keyboard_arrow_down,
+                  '下一处',
+                  hasMatches ? onNext : null,
+                ),
+                TextButton(
+                  onPressed: onExit,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(40, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    textStyle: const TextStyle(fontSize: 12),
+                  ),
+                  child: const Text('退出'),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(right: 6, top: 1),
+              child: tail,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _barButton(
+    BuildContext context,
+    IconData icon,
+    String tip,
+    VoidCallback? onTap,
+  ) {
+    final c = PLColors.of(context);
+    return IconButton(
+      onPressed: onTap,
+      tooltip: tip,
+      icon: Icon(icon, size: 20, color: c.textSecondary),
+      padding: EdgeInsets.zero,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+    );
+  }
+}
+
 /// A1 定位条:三颗 36×36 圆形按钮紧凑一列(间距 12,总高 132)。
 /// 上=上一轮、中=轮次列表、下=下一轮。纯渲染,点击由 _ChatViewState 处理。
 class _WorkRailColumn extends StatelessWidget {
@@ -7826,21 +8865,21 @@ class _WorkRailColumn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 三颗按钮固定 36+12 间距、互不重叠:共享一次 backdrop 读取,比三块
-    // 玻璃各抓一次全屏背景便宜。回底按钮不并进本组——短视口(键盘顶起)
-    // 时它会和三钮在右侧重叠,组内玻璃互相看不见会串味。
-    return GlassBackdropGroup(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          _button(context, Icons.keyboard_arrow_up, '上一个回答轮次', onPrev),
-          const SizedBox(height: 12),
-          _button(context, Icons.list_alt, '选择轮次', onList),
-          const SizedBox(height: 12),
-          _button(context, Icons.keyboard_arrow_down, '下一个回答轮次', onNext),
-        ],
-      ),
+    // 三颗按钮固定 36+12 间距、互不重叠。1.4.0 起三钮走 liveBlur=false
+    // （只有 tint + rim，无 BackdropFilter）：36px 圆钮上 1.2px 模糊肉眼
+    // 不可见，却能省掉每次滚动 3 次整屏读回。因此不再需要 GlassBackdropGroup
+    // 包组共享 backdrop。回底按钮不并进本列——短视口(键盘顶起)时它会和
+    // 三钮在右侧重叠。
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        _button(context, Icons.keyboard_arrow_up, '上一个回答轮次', onPrev),
+        const SizedBox(height: 12),
+        _button(context, Icons.list_alt, '选择轮次', onList),
+        const SizedBox(height: 12),
+        _button(context, Icons.keyboard_arrow_down, '下一个回答轮次', onNext),
+      ],
     );
   }
 
@@ -7855,7 +8894,9 @@ class _WorkRailColumn extends StatelessWidget {
     // 命中区仍是外层 36×36;Material 只作为 InkWell 的透明宿主。
     // 2026-12-12:flat 面(只有半透明 tint、无背景模糊)换成与输入栏同一份
     // 真实磨砂面——用户要求这四颗按钮「跟发送栏一样,受毛玻璃开关控制」。
-    // 外层 GlassBackdropGroup 让三钮共享一次背景读取(滚动时只多一次拷贝)。
+    // 1.4.0: 改走 liveBlur=false(包内无 BackdropFilter 分支)——tint/rim/
+    // 滑条透明度全保留,只去掉 1.2px 模糊;36px 圆钮观感几乎无差,省掉
+    // 滚动时 3 次整屏读回。
     return SizedBox(
       width: 36,
       height: 36,
@@ -7866,6 +8907,7 @@ class _WorkRailColumn extends StatelessWidget {
           store: store,
           shape: const LiquidOval(),
           radius: 18,
+          liveBlur: false,
           child: Material(
             color: Colors.transparent,
             shape: const CircleBorder(),
@@ -7977,14 +9019,25 @@ class _RoundSheet extends StatelessWidget {
                 ),
               )
             else
-              Flexible(
+              SizedBox(
+                // 需求1(2026-12-27):显式高度 + 懒加载。原 shrinkWrap:true 会
+                // 强制构建/测量全部条目(150+ 轮 = 150+ 个 ListTile 一次性布局),
+                // 打开轮次卡就卡;行高按 dense 两行上限 64dp 估算,再按卡片
+                // 60% 屏高封顶——少轮次时卡片仍自适应变矮,多轮次只构建视口
+                // 内的行。
+                height: math
+                    .min(
+                      rounds.length * 64.0 + 8,
+                      MediaQuery.sizeOf(context).height * 0.6 -
+                          (compactedNotice ? 150.0 : 82.0),
+                    )
+                    .clamp(64.0, MediaQuery.sizeOf(context).height * 0.6),
                 child: ListView.builder(
                   // 聊天同向:最旧在上、最新在下。数据仍是 rounds 倒序映射
                   // (index 0 = 最后一次轮次),reverse 从底部起排 → 视觉自上
                   // 而下翻转为 旧→新;初始偏移 0 = 底部 = 打开即停在最新一轮
                   // (与对话流「打开在最底、上滑看更早」一致)。
                   reverse: true,
-                  shrinkWrap: true,
                   itemCount: rounds.length,
                   itemBuilder: (ctx, i) {
                     final index = rounds.length - 1 - i;
@@ -8098,10 +9151,14 @@ const double kWorkInnerFollowEmaNew = 0.3;
 const int kWorkInnerFollowWindowMs = 250;
 
 /// A4/A5:回合内的一层内容块。头行 = 图标 + 「思考与工具 / 次级输出 · 步骤 N」
-/// + 项数 + chevron;默认收起。合并过程块头行显示 step 范围(「步骤 2-12」)。
-/// 展开后内容放进内嵌滚动窗口(高度智能自适应:内容短自然撑高,超长封顶
-/// [workBlockMaxHeightFor]),内层滚动不影响外层主列表(primary:false +
-/// ClampingScrollPhysics)。
+/// + 项数 + chevron;**两种块都默认收起**,点块头展开。合并过程块头行显示
+/// step 范围(「步骤 2-12」)。展开后内容放进内嵌滚动窗口(高度智能自适应:
+/// 内容短自然撑高,超长封顶 [workBlockMaxHeightFor]),内层滚动不影响外层
+/// 主列表(primary:false + ClampingScrollPhysics)。
+///
+/// 渲染口径:思考链文字保持纯文本(不解析 Markdown/LaTeX);次级输出是输出
+/// 的一部分,展开后走 `_workMarkdown`(Markdown + LaTeX),折叠态不构建内容
+/// ——只为省解析/布局开销,用户点击展开时才渲染。
 ///
 /// A3:块内文本各自流式——次级输出/思考链文本包在 ValueListenableBuilder
 /// (次级输出 = block.liveKey;合并过程块 = 每个 part 的 liveKey)里,_ToolRow
@@ -8141,8 +9198,10 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
   WorkStore get work => widget.work;
   WorkAnchoredToggle? get anchoredToggle => widget.anchoredToggle;
 
-  /// 过程块可折叠(默认收起);次级输出段不可折叠 —— 恒展开、只被主折叠收起。
-  bool get _collapsible => block is WorkProcessBlock;
+  /// 过程块与次级输出段都**可折叠**(默认收起):折叠态只显示块头、不构建
+  /// 内容(次级输出的 Markdown/LaTeX 只在点击展开后解析渲染);主折叠收起时
+  /// 所有块展开态复位。
+  bool get _collapsible => true;
 
   /// 块头文案。过程块合并后显示 step 范围(「步骤 2-12」);只有一个 step
   /// 或 step 未知(老 host 无 step)时沿用原兜底文案。
@@ -8270,9 +9329,7 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
   @override
   Widget build(BuildContext context) {
     final c = PLColors.of(context);
-    final expanded = _collapsible
-        ? work.isBlockExpanded(groupKey, block.id)
-        : true;
+    final expanded = work.isBlockExpanded(groupKey, block.id);
     // 展开瞬间(false → true)默认跟随,并在首帧 postFrame 置底:展开首帧
     // controller 刚 attach、hasClients 可能为 false,必须走 postFrame。
     final was = _wasExpanded;
@@ -8307,7 +9364,8 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             // ΔH(实测 -148px),主折叠/工具行有补偿而块级没有 = "好几级折叠
             // 都犯了"。锚点 = 本 tile 自身顶缘(= 块头顶缘,块展开只向下长)。
             // 展开态现读 store(与 _TurnGroupRow 同款,不信任本帧快照)。
-            // 次级输出段不可折叠 → onTap 为 null(无展开态可切)。
+            // 过程块与次级输出段都可折叠,统一走这里(次级输出默认收起,
+            // 展开后才解析/渲染 Markdown/LaTeX)。
             onTap: _collapsible
                 ? () {
                     void toggle() => work.setBlockExpanded(
@@ -8404,30 +9462,62 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
   ) {
     final out = <Widget>[];
     final b = block;
+    // 1.4.0: 当前搜索命中（仅当展开到该块/行时高亮关键词）。
+    final scope = WorkSearchHighlightScope.of(context);
+    final hlSeq = scope?.seq;
+    final responseHitRows =
+        scope != null && scope.field == 'response'
+        ? b.rows.where((r) => r.seq == hlSeq).toList()
+        : const <WorkItem>[];
     if (b is! WorkProcessBlock) {
-      // 次级输出:live VLB 优先;否则 durable 行(逐条)。
+      // 次级输出是输出的一部分:展开后按 Markdown/LaTeX 渲染(字号/颜色按
+      // 次要正文档);live VLB 优先,否则逐条 durable 行。折叠态不进入这里。
       if (listenable != null) {
+        final hitLive = responseHitRows.isNotEmpty;
         out.add(
           ValueListenableBuilder<String>(
             valueListenable: listenable,
             builder: (ctx, text, _) {
               _onStreamGrow(b.liveKey, text.length);
-              return text.isEmpty ? const SizedBox.shrink() : _textBlock(text, c);
+              return text.isEmpty
+                  ? const SizedBox.shrink()
+                  : _SearchHitFrame(
+                      active: hitLive,
+                      child: _markdownBlock(context, text, c),
+                    );
             },
           ),
         );
       } else {
         for (final n in b.rows) {
           if (n.text.isEmpty) continue;
-          out.add(_textBlock(n.text, c));
+          final hit =
+              scope != null &&
+              scope.field == 'response' &&
+              scope.seq == n.seq;
+          out.add(
+            _SearchHitFrame(
+              active: hit,
+              child: _markdownBlock(context, n.text, c),
+            ),
+          );
         }
       }
       return out;
     }
     // 过程块:逐 part 渲染——每个 step 自己的 durable 思考链 + 自己的 live
     // VLB + 自己的工具行。合并块里多个 part 的思考链可以同时流式增长,
-    // 每个 VLB 都独立触发跟随置底。
+    // 每个 VLB 都独立触发跟随置底。思考链文字保持纯文本(不做 Markdown/
+    // LaTeX 解析,省解析/布局开销)。
     for (final part in b.parts) {
+      final reasoningQuery =
+          scope != null &&
+              scope.field == 'thinking' &&
+              part.rows.any(
+                (r) => r.kind == 'reasoning' && r.seq == scope.seq,
+              )
+          ? scope.query
+          : null;
       final partLive = work.blockText(part.liveKey);
       if (partLive != null) {
         out.add(
@@ -8436,7 +9526,9 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             valueListenable: partLive,
             builder: (ctx, text, _) {
               _onStreamGrow(part.liveKey, text.length);
-              return text.isEmpty ? const SizedBox.shrink() : _textBlock(text, c);
+              return text.isEmpty
+                  ? const SizedBox.shrink()
+                  : _textBlock(text, c, highlightQuery: reasoningQuery);
             },
           ),
         );
@@ -8446,7 +9538,11 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
             .map((r) => r.text)
             .where((t) => t.isNotEmpty)
             .join('\n');
-        if (reasoning.isNotEmpty) out.add(_textBlock(reasoning, c));
+        if (reasoning.isNotEmpty) {
+          out.add(
+            _textBlock(reasoning, c, highlightQuery: reasoningQuery),
+          );
+        }
       }
       for (final t in part.rows.where((r) => r.kind != 'reasoning')) {
         out.add(
@@ -8461,14 +9557,30 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
     return out;
   }
 
-  /// 超长文本分块阈值（字符）。单个 Text 上万字符时，Impeller 的 Paragraph
+  /// 次级输出单段 Markdown/LaTeX 渲染(仅在块展开后调用):外围 padding 与
+  /// 纯文本思考块一致,基础样式压到次要正文档(12px / textSecondary),让
+  /// 展开的次级输出在视觉层级上仍低于最终答案气泡。
+  Widget _markdownBlock(BuildContext context, String text, PLColors c) =>
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
+        child: _workMarkdown(
+          context,
+          text,
+          style: TextStyle(fontSize: 12, height: 1.45, color: c.textSecondary),
+        ),
+      );
+
+  /// 思考链超长文本分块阈值（字符）。单个 Text 上万字符时，Impeller 的 Paragraph
   /// 纹理超大：内嵌滚动窗翻动时每帧重绘会非常卡（实测 2.6 万字的思考折叠框
   /// 卡到翻不动）。按完整行切成小块、每块独立 RepaintBoundary，滚动只平移
   /// layer 不重绘文本；块间行距与整段一致（不在行内切断换行）。
+  /// 只用于思考链纯文本；次级输出走 `_markdownBlock`。
   static const int _kTextChunkChars = 1200;
 
-  Widget _textBlock(String text, PLColors c) {
-    if (text.length <= _kTextChunkChars) return _text(text, c);
+  Widget _textBlock(String text, PLColors c, {String? highlightQuery}) {
+    if (text.length <= _kTextChunkChars) {
+      return _text(text, c, highlightQuery: highlightQuery);
+    }
     final chunks = <String>[];
     final buf = StringBuffer();
     var hasLine = false;
@@ -8505,20 +9617,35 @@ class _WorkBlockTileState extends State<_WorkBlockTile> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (final chunk in chunks)
-            RepaintBoundary(child: _textLine(chunk, c)),
+            RepaintBoundary(
+              child: _textLine(chunk, c, highlightQuery: highlightQuery),
+            ),
         ],
       ),
     );
   }
 
-  Widget _textLine(String text, PLColors c) => Text(
-    text,
-    style: TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary),
-  );
+  Widget _textLine(String text, PLColors c, {String? highlightQuery}) {
+    final style = TextStyle(fontSize: 12, height: 1.4, color: c.textSecondary);
+    if (highlightQuery == null || highlightQuery.isEmpty) {
+      return Text(text, style: style);
+    }
+    return Text.rich(
+      TextSpan(
+        style: style,
+        children: _highlightedTextSpans(
+          text,
+          highlightQuery,
+          style,
+          PLColors.of(context).accent,
+        ),
+      ),
+    );
+  }
 
-  Widget _text(String text, PLColors c) => Padding(
+  Widget _text(String text, PLColors c, {String? highlightQuery}) => Padding(
     padding: const EdgeInsets.fromLTRB(4, 2, 4, 2),
-    child: _textLine(text, c),
+    child: _textLine(text, c, highlightQuery: highlightQuery),
   );
 }
 
@@ -8541,6 +9668,34 @@ class _ToolRow extends StatefulWidget {
 
 class _ToolRowState extends State<_ToolRow> {
   bool _open = false;
+
+  /// 1.4.0: 上一次自动展开的搜索命中键——切到这一处命中时自动展开，用户
+  /// 手动收起后同一命中不再强行展开。
+  String? _autoOpenSearchKey;
+
+  bool _isSearchActive(WorkSearchHighlightData? scope) {
+    if (scope == null || scope.query.isEmpty) return false;
+    if (scope.field == 'tool-call') return widget.item.seq == scope.seq;
+    if (scope.field == 'tool-result') {
+      return widget.item.resultSeq == scope.seq || widget.item.seq == scope.seq;
+    }
+    return false;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = WorkSearchHighlightScope.of(context);
+    if (_isSearchActive(scope)) {
+      final key = '${scope!.seq}|${scope.field}';
+      if (_autoOpenSearchKey != key) {
+        _autoOpenSearchKey = key;
+        _open = true;
+      }
+    } else {
+      _autoOpenSearchKey = null;
+    }
+  }
 
   void _toggleOpen() {
     void toggle() => setState(() => _open = !_open);
@@ -8607,6 +9762,30 @@ class _ToolRowState extends State<_ToolRow> {
   @override
   Widget build(BuildContext context) {
     final c = PLColors.of(context);
+    final scope = WorkSearchHighlightScope.of(context);
+    final hlCall =
+        scope != null &&
+        scope.query.isNotEmpty &&
+        scope.field == 'tool-call' &&
+        widget.item.seq == scope.seq;
+    final hlResult =
+        scope != null &&
+        scope.query.isNotEmpty &&
+        scope.field == 'tool-result' &&
+        (widget.item.resultSeq == scope.seq ||
+            widget.item.seq == scope.seq);
+    final argsStyle = TextStyle(
+      fontSize: 12,
+      color: c.textSecondary,
+      fontFamily: 'monospace',
+      height: 1.35,
+    );
+    final resultStyle = TextStyle(
+      fontSize: 12,
+      color: widget.item.toolOk == true ? c.textSecondary : c.danger,
+      fontFamily: 'monospace',
+      height: 1.35,
+    );
     final running = widget.item.toolOk == null;
     final ok = widget.item.toolOk == true;
     // R6:状态色上 token——running 中性灰用 textTertiary(深色档 white54,与原
@@ -8618,7 +9797,9 @@ class _ToolRowState extends State<_ToolRow> {
         : c.danger;
     final args = widget.item.argsText;
     final oneLine = _oneLineSummary;
-    return Container(
+    return _SearchHitFrame(
+      active: hlCall || hlResult,
+      child: Container(
       // 2026-12-11 对齐修正:工具行与折叠卡/预览框统一 4dp 行间距(2+2)。
       margin: const EdgeInsets.symmetric(vertical: 2),
       // 全局毛玻璃 D 批:实色 toolCardBg 容器 → 玻璃 + 低 alpha tint。
@@ -8717,15 +9898,19 @@ class _ToolRowState extends State<_ToolRow> {
                               color: c.textTertiary,
                             ),
                           ),
-                          SelectableText(
-                            args,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: c.textSecondary,
-                              fontFamily: 'monospace',
-                              height: 1.35,
-                            ),
-                          ),
+                          hlCall
+                              ? SelectableText.rich(
+                                  TextSpan(
+                                    style: argsStyle,
+                                    children: _highlightedTextSpans(
+                                      args,
+                                      scope.query,
+                                      argsStyle,
+                                      c.accent,
+                                    ),
+                                  ),
+                                )
+                              : SelectableText(args, style: argsStyle),
                         ],
                         if (widget.item.resultText != null &&
                             widget.item.resultText!.isNotEmpty) ...[
@@ -8737,15 +9922,22 @@ class _ToolRowState extends State<_ToolRow> {
                               color: c.textTertiary,
                             ),
                           ),
-                          SelectableText(
-                            widget.item.resultText!,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: ok ? c.textSecondary : c.danger,
-                              fontFamily: 'monospace',
-                              height: 1.35,
-                            ),
-                          ),
+                          hlResult
+                              ? SelectableText.rich(
+                                  TextSpan(
+                                    style: resultStyle,
+                                    children: _highlightedTextSpans(
+                                      widget.item.resultText!,
+                                      scope.query,
+                                      resultStyle,
+                                      c.accent,
+                                    ),
+                                  ),
+                                )
+                              : SelectableText(
+                                  widget.item.resultText!,
+                                  style: resultStyle,
+                                ),
                         ],
                       ],
                     ),
@@ -8754,6 +9946,7 @@ class _ToolRowState extends State<_ToolRow> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -9897,6 +11090,9 @@ class _InteractionCardState extends State<_InteractionCard> {
 
   Future<void> _sendApproval(bool allow) async {
     if (_sending || widget.card.answered) return;
+    // 1.3.8:5 分钟应答窗已过仍可作答——提交前二次确认,防误点旧卡
+    if (widget.card.timedOut && !await _confirmLateSubmit()) return;
+    if (!mounted) return;
     setState(() {
       _sending = true;
       _error = null;
@@ -9919,6 +11115,9 @@ class _InteractionCardState extends State<_InteractionCard> {
 
   Future<void> _sendAnswers() async {
     if (_sending || widget.card.answered) return;
+    // 1.3.8:超时宽限期内提交前二次确认
+    if (widget.card.timedOut && !await _confirmLateSubmit()) return;
+    if (!mounted) return;
     final answers = <Map<String, dynamic>>[];
     for (final q in widget.card.questions) {
       final custom = _custom[q.id]?.text.trim() ?? '';
@@ -9940,6 +11139,52 @@ class _InteractionCardState extends State<_InteractionCard> {
     final outcome = await widget.work.answerQuestion(widget.card, answers);
     if (!mounted) return;
     // 需求4改动7:gone 语义同 _sendApproval(snackbar 提示,卡随 notifier 消失)
+    if (outcome.gone) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('该请求已在电脑端处理完成')));
+      return;
+    }
+    setState(() {
+      _sending = false;
+      _error = outcome.error;
+    });
+  }
+
+  /// 1.3.8:超时宽限期的二次确认弹窗（返回 true = 仍要提交）。
+  Future<bool> _confirmLateSubmit() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('已超过 5 分钟'),
+        content: const Text('这条请求已超过正常的应答时限，手机端仍可作答（电脑端也在等待）。\n继续提交吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: const Text('仍然提交'),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  /// 1.3.8:跳过本次提问，让模型继续（dsh 语义：selected 为空且无 custom =
+  /// 用户跳过，模型应继续、不当作许可）。仅超时宽限期的提问卡显示此入口。
+  Future<void> _skipQuestion() async {
+    if (_sending || widget.card.answered) return;
+    final answers = [
+      for (final q in widget.card.questions) {'id': q.id, 'selected': <String>[]},
+    ];
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    final outcome = await widget.work.answerQuestion(widget.card, answers);
+    if (!mounted) return;
     if (outcome.gone) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('该请求已在电脑端处理完成')));
@@ -10069,6 +11314,15 @@ class _InteractionCardState extends State<_InteractionCard> {
                     style: const TextStyle(fontSize: 13, color: Colors.white70),
                   ),
                 ),
+                // 1.3.8:5 分钟应答窗已过但仍在 30 分钟宽限期内可答 —— 提示行
+                if (c.timedOut && !answered && !readonly)
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(12, 6, 12, 0),
+                    child: Text(
+                      '已超过 5 分钟，仍可在手机上处理（电脑端也在等待）',
+                      style: TextStyle(fontSize: 11.5, color: Color(0xFFFFD54F)),
+                    ),
+                  ),
                 if (c.kind == 'approval') ...[
                   // 只读态:隐藏「拒绝/允许一次」(需求4改动5)
                   if (!readonly)
@@ -10139,7 +11393,7 @@ class _InteractionCardState extends State<_InteractionCard> {
                   // 只读态:隐藏「提交回答」(需求4改动5)
                   if (!readonly)
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
                       child: SizedBox(
                         width: double.infinity,
                         child: FilledButton(
@@ -10161,6 +11415,27 @@ class _InteractionCardState extends State<_InteractionCard> {
                                   answered ? '已提交' : '提交回答',
                                   style: const TextStyle(fontSize: 13),
                                 ),
+                        ),
+                      ),
+                    ),
+                  // 1.3.8:超时宽限期提供出口 —— 跳过本次提问,让模型继续
+                  // (dsh 契约:selected 为空且无 custom = skipped,不是许可)
+                  if (!readonly && c.timedOut)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton(
+                          onPressed: answered || _sending ? null : _skipQuestion,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.white70,
+                            side: const BorderSide(color: Color(0xFF8A6D3B)),
+                            minimumSize: const Size(0, 36),
+                          ),
+                          child: const Text(
+                            '跳过提问，让模型继续',
+                            style: TextStyle(fontSize: 12.5),
+                          ),
                         ),
                       ),
                     ),
@@ -10345,7 +11620,9 @@ class _InlineStatusStrip extends StatelessWidget {
             valueListenable: work.archivedBanner,
             builder: (context, archived, _) => ValueListenableBuilder<String?>(
               valueListenable: work.lastTurnEnd,
-              builder: (context, reason, _) {
+              builder: (context, reason, _) => ValueListenableBuilder<String?>(
+                valueListenable: work.autoSelectStatus,
+                builder: (context, autoMsg, __) {
                 final c = PLColors.of(context);
                 final rows = <Widget>[];
                 if (down) {
@@ -10363,6 +11640,29 @@ class _InlineStatusStrip extends StatelessWidget {
                             child: Text(
                               '与电脑的连接已断开，正在等待恢复…',
                               style: TextStyle(fontSize: 11, color: c.danger),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }
+                // 1.3.7: autoSelect 寻找中 / 已自动切换 / 未找到 的可见报告
+                if (autoMsg != null) {
+                  rows.add(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 5,
+                        horizontal: 14,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.swap_horiz, size: 13, color: c.accent),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              autoMsg,
+                              style: TextStyle(fontSize: 11, color: c.accent),
                             ),
                           ),
                         ],
@@ -10444,7 +11744,8 @@ class _InlineStatusStrip extends StatelessWidget {
                 }
                 if (rows.isEmpty) return const SizedBox.shrink();
                 return Column(mainAxisSize: MainAxisSize.min, children: rows);
-              },
+                },
+              ),
             ),
           ),
         );
@@ -15614,6 +16915,8 @@ class _ScrollToBottomButtonState extends State<_ScrollToBottomButton>
             // 2026-12-11 全局毛玻璃:实色圆角底换成通用玻璃面(实色回退
             // 仍是 bubbleBg + divider 的圆角卡)。命中区/亮弧/显隐均不变。
             // 2026-12-12:flat 面(无背景模糊)换成与输入栏同一份真实磨砂面。
+            // 1.4.0: 改走 liveBlur=false(同定位条三钮):保留 tint/rim/透明度
+            // 滑条,去掉整屏读回 BackdropFilter。
             child: KeyedSubtree(
               key: const ValueKey('work-scroll-bottom-glass'),
               child: workGlassSurface(
@@ -15621,6 +16924,7 @@ class _ScrollToBottomButtonState extends State<_ScrollToBottomButton>
                 store: widget.store,
                 shape: const LiquidOval(),
                 radius: 20,
+                liveBlur: false,
                 child: Material(
                   color: Colors.transparent,
                   shape: RoundedRectangleBorder(

@@ -144,4 +144,25 @@ void main() {
     expect(groups[0].members.map((m) => m.sessionId), ['s1']);
     expect(groups[1].members, isEmpty);
   });
+
+  test('⑧ dsh 0.4+ workspaceId 优先于 cwd（多目录 workspace），对不上才回退 cwd', () {
+    final groups = WorkStore.buildSessionGroups([
+      // 归属 ws-alpha，但 cwd 是另一个目录（多目录 workspace 场景）
+      WorkSessionRow(sessionId: 'a1', workspaceId: 'ws-alpha', cwd: 'D:/other/extra', updatedAt: 500),
+      // workspaceId 对不上 registry → 回退 cwd 命中 ws-beta
+      WorkSessionRow(sessionId: 'b1', workspaceId: 'ws-gone', cwd: 'C:/work/beta', updatedAt: 400),
+      // 无 workspaceId（旧 host）→ 仍按 cwd 命中 ws-alpha
+      sess('a2', cwd: 'C:/work/alpha', updatedAt: 300),
+      // 无 workspaceId 且 cwd 也不命中 → 未分组
+      sess('u1', cwd: 'D:/nowhere', updatedAt: 100),
+    ], [
+      ws('ws-alpha', 'C:/work/alpha', 'Alpha 工作区'),
+      ws('ws-beta', 'C:/work/beta', 'Beta 工作区'),
+    ]);
+
+    expect(groups.map((g) => g.key), ['c:/work/alpha', 'c:/work/beta', WorkStore.ungroupedGroupKey]);
+    expect(groups[0].members.map((m) => m.sessionId), ['a1', 'a2']);
+    expect(groups[1].members.map((m) => m.sessionId), ['b1']);
+    expect(groups[2].members.map((m) => m.sessionId), ['u1']);
+  });
 }

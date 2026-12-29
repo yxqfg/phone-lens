@@ -10,8 +10,8 @@ import 'api.dart';
 
 enum UploadStatus { queued, uploading, failed }
 
-/// One photo waiting in the on-device upload queue. The file on disk holds
-/// the FINAL upload bytes (orientation baked, quality preset applied).
+/// One photo/video waiting in the on-device upload queue. The file on disk
+/// holds the FINAL upload bytes (orientation baked, quality preset applied).
 class UploadItem {
   final String id;
   /// Idempotency key for POST /upload — a retry after a lost response must
@@ -23,6 +23,19 @@ class UploadItem {
   final String? captureId;
   final int capturedAt;
   final int bytes;
+
+  /// 'photo'（默认：1.3.7 之前所有记录）| 'video'（1.3.7 录像）。
+  final String kind;
+
+  /// MIME 类型：旧记录缺省 image/jpeg，视频固定 video/mp4。
+  final String mediaType;
+
+  /// 视频时长（毫秒）；图片为 0。
+  final int durationMs;
+
+  /// 录像时的视频画质档（360p/720p/1080p）；图片为 null。
+  final String? quality;
+
   UploadStatus status;
   int attempts;
   String errorCode;
@@ -38,6 +51,10 @@ class UploadItem {
     required this.capturedAt,
     this.note,
     this.captureId,
+    this.kind = 'photo',
+    this.mediaType = 'image/jpeg',
+    this.durationMs = 0,
+    this.quality,
     this.status = UploadStatus.queued,
     this.attempts = 0,
     this.errorCode = '',
@@ -53,6 +70,10 @@ class UploadItem {
         'captureId': captureId,
         'capturedAt': capturedAt,
         'bytes': bytes,
+        'kind': kind,
+        'mediaType': mediaType,
+        'durationMs': durationMs,
+        'quality': quality,
         'status': status.name,
         'attempts': attempts,
         'errorCode': errorCode,
@@ -68,6 +89,10 @@ class UploadItem {
         captureId: j['captureId'] as String?,
         capturedAt: (j['capturedAt'] as num?)?.toInt() ?? 0,
         bytes: (j['bytes'] as num?)?.toInt() ?? 0,
+        kind: j['kind'] as String? ?? 'photo',
+        mediaType: j['mediaType'] as String? ?? 'image/jpeg',
+        durationMs: (j['durationMs'] as num?)?.toInt() ?? 0,
+        quality: j['quality'] as String?,
         status: UploadStatus.values.firstWhere(
           (s) => s.name == j['status'],
           orElse: () => UploadStatus.queued,
@@ -85,6 +110,10 @@ String sniffMediaType(Uint8List bytes) {
   if (bytes.length >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
     return 'image/png';
   }
+  // MP4/ISO-BMFF: bytes 4..7 === 'ftyp'
+  if (bytes.length >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70) {
+    return 'video/mp4';
+  }
   return 'image/jpeg'; // unknown formats: let the receiver's check reject them
 }
 
@@ -94,14 +123,16 @@ String uploadErrorText(String code) {
     case 'RATE_LIMITED':
       return '发送过于频繁';
     case 'TOO_LARGE':
-      return '图片过大';
+      return '文件过大';
     case 'BAD_MAGIC':
     case 'TYPE_NOT_ALLOWED':
-      return '图片格式不支持';
+      return '文件格式不支持';
     case 'AUTH_REQUIRED':
       return '配对已失效,请重新扫码';
     case 'NETWORK_ERROR':
       return '网络异常';
+    case 'P2P_RELAY_BLOCKED':
+      return '经中继已断开(仅 P2P)';
     default:
       return code.isEmpty ? '未知错误' : code;
   }
@@ -212,6 +243,10 @@ class UploadQueue {
     required String name,
     String? note,
     String? captureId,
+    String kind = 'photo',
+    String mediaType = 'image/jpeg',
+    int durationMs = 0,
+    String? quality,
   }) async {
     final id = const Uuid().v4();
     final dir = _dirPath;
@@ -239,6 +274,65 @@ class UploadQueue {
       capturedAt: DateTime.now().millisecondsSinceEpoch,
       note: note,
       captureId: captureId,
+      kind: kind,
+      mediaType: mediaType,
+      durationMs: durationMs,
+      quality: quality,
+    );
+    items.value = [...items.value, item];
+    await _persist();
+    await _trimOverflow();
+    kick();
+  }
+
+  /// Enqueue an already-on-disk file (1.3.7 video recordings). Moves the file
+  /// into the queue directory instead of reading tens of MB into memory; a
+  /// cross-filesystem rename falls back to copy + delete.
+  Future<void> enqueueFile({
+    required String sourcePath,
+    required String name,
+    String kind = 'video',
+    String mediaType = 'video/mp4',
+    int durationMs = 0,
+    String? quality,
+    String? note,
+    String? captureId,
+  }) async {
+    final id = const Uuid().v4();
+    final dir = _dirPath;
+    if (dir == null) {
+      throw Exception('本地存储不可用,无法保存录像');
+    }
+    final filePath = '$dir/${id.substring(0, 8)}__$name';
+    try {
+      await Directory(dir).create(recursive: true);
+      final src = File(sourcePath);
+      try {
+        await src.rename(filePath);
+      } on FileSystemException {
+        await src.copy(filePath);
+        try {
+          await src.delete();
+        } catch (_) {}
+      }
+    } catch (e) {
+      debugPrint('[lens-mate] queue file move failed: $e');
+      rethrow;
+    }
+    final bytes = await File(filePath).length();
+    final item = UploadItem(
+      id: id,
+      uploadId: id,
+      filePath: filePath,
+      name: name,
+      bytes: bytes,
+      capturedAt: DateTime.now().millisecondsSinceEpoch,
+      note: note,
+      captureId: captureId,
+      kind: kind,
+      mediaType: mediaType,
+      durationMs: durationMs,
+      quality: quality,
     );
     items.value = [...items.value, item];
     await _persist();
@@ -358,27 +452,42 @@ class UploadQueue {
           ..errorCode = '';
         _notify();
 
-        final Uint8List bytes;
-        try {
-          bytes = await File(item.filePath).readAsBytes();
-        } catch (_) {
-          // queued file vanished (storage cleanup) — nothing left to send
-          items.value = items.value.where((i) => i.id != item.id).toList();
-          await _persist();
-          continue;
-        }
-
         UploadReceipt receipt;
         try {
-          receipt = await _api.upload(
-            server,
-            bytes: bytes,
-            mediaType: sniffMediaType(bytes),
-            name: item.name,
-            note: item.note,
-            captureId: item.captureId,
-            uploadId: item.uploadId,
-          );
+          if (item.kind == 'video') {
+            if (!File(item.filePath).existsSync()) {
+              // queued file vanished (storage cleanup) — nothing left to send
+              items.value = items.value.where((i) => i.id != item.id).toList();
+              await _persist();
+              continue;
+            }
+            receipt = await _api.uploadVideo(
+              server,
+              filePath: item.filePath,
+              name: item.name,
+              mediaType: item.mediaType.isEmpty ? 'video/mp4' : item.mediaType,
+              uploadId: item.uploadId,
+            );
+          } else {
+            final Uint8List bytes;
+            try {
+              bytes = await File(item.filePath).readAsBytes();
+            } catch (_) {
+              // queued file vanished (storage cleanup) — nothing left to send
+              items.value = items.value.where((i) => i.id != item.id).toList();
+              await _persist();
+              continue;
+            }
+            receipt = await _api.upload(
+              server,
+              bytes: bytes,
+              mediaType: sniffMediaType(bytes),
+              name: item.name,
+              note: item.note,
+              captureId: item.captureId,
+              uploadId: item.uploadId,
+            );
+          }
         } catch (e) {
           debugPrint('[lens-mate] queued upload error: $e');
           receipt = UploadReceipt(ok: false, errorCode: 'NETWORK_ERROR');
@@ -457,6 +566,10 @@ class UploadQueue {
           'captureId': item.captureId,
           'server': serverName,
           'imagePath': imagePath,
+          'kind': item.kind,
+          if (item.kind == 'video') 'mediaType': item.mediaType,
+          if (item.durationMs > 0) 'durationMs': item.durationMs,
+          if (item.quality != null) 'quality': item.quality,
         });
       } catch (_) {
         // prefs write failed AFTER the archive rename (keepImage mode): the
@@ -487,6 +600,10 @@ class UploadQueue {
       'captureId': item.captureId,
       'server': serverName,
       'imagePath': null,
+      'kind': item.kind,
+      if (item.kind == 'video') 'mediaType': item.mediaType,
+      if (item.durationMs > 0) 'durationMs': item.durationMs,
+      if (item.quality != null) 'quality': item.quality,
     });
   }
 
@@ -548,20 +665,39 @@ class UploadQueue {
   /// beyond [_maxTotal]. 200 entries ≈ 400-600MB, far past any realistic
   /// outage, yet still a hard ceiling.
   static const _maxTotal = 200;
+
+  /// 视频体积总上限：视频动辄几十 MB，按条数 200 的帽子挡不住磁盘被写满；
+  /// 排队/失败视频合计超过此值从最旧的开始淘汰。
+  static const _maxVideoBytes = 512 * 1024 * 1024;
   Future<void> _trimOverflow() async {
     final evictable = items.value.where((i) => i.status == UploadStatus.queued || i.status == UploadStatus.failed).toList();
-    if (evictable.length <= _maxTotal) return;
-    final over = evictable.length - _maxTotal;
-    // Evict QUEUED entries first: a hard-failed photo is the one the user
-    // may want to inspect (AUTH_REQUIRED / BAD_MAGIC …) — sacrifice it only
-    // when queued entries alone cannot fit the cap. Both lists keep enqueue
-    // order, so the oldest go out first either way.
-    final queued = evictable.where((i) => i.status == UploadStatus.queued).toList();
-    final failed = evictable.where((i) => i.status == UploadStatus.failed).toList();
-    final evict = <UploadItem>[
-      ...queued.take(over),
-      if (queued.length < over) ...failed.take(over - queued.length),
-    ];
+    final evict = <UploadItem>[];
+    if (evictable.length > _maxTotal) {
+      final over = evictable.length - _maxTotal;
+      // Evict QUEUED entries first: a hard-failed photo is the one the user
+      // may want to inspect (AUTH_REQUIRED / BAD_MAGIC …) — sacrifice it only
+      // when queued entries alone cannot fit the cap. Both lists keep enqueue
+      // order, so the oldest go out first either way.
+      final queued = evictable.where((i) => i.status == UploadStatus.queued).toList();
+      final failed = evictable.where((i) => i.status == UploadStatus.failed).toList();
+      evict.addAll([
+        ...queued.take(over),
+        if (queued.length < over) ...failed.take(over - queued.length),
+      ]);
+    }
+    final evictIdsNow = evict.map((e) => e.id).toSet();
+    final videos = evictable
+        .where((i) => i.kind == 'video' && !evictIdsNow.contains(i.id))
+        .toList();
+    var videoBytes = videos.fold<int>(0, (s, v) => s + v.bytes);
+    if (videoBytes > _maxVideoBytes) {
+      for (final v in videos) {
+        if (videoBytes <= _maxVideoBytes) break;
+        videoBytes -= v.bytes;
+        evict.add(v);
+      }
+    }
+    if (evict.isEmpty) return;
     final evictIds = evict.map((e) => e.id).toSet();
     debugPrint('[lens-mate] queue overflow: evicting ${evict.length} oldest queued/failed entries');
     items.value = items.value.where((i) => !evictIds.contains(i.id)).toList();

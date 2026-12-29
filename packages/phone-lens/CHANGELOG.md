@@ -2,6 +2,58 @@
 
 版本号三处联动：host `package.json` ↔ App `pubspec.yaml`（三段 = tag，build number 只增不减）↓ Release tag。App 版本号必须与 Gitee release tag 同步 bump，否则手机端会反复弹"发现新版本"。
 
+## 1.4.0（2026-12-29）
+
+host 与 App 均升至 1.4.0（自 1.2.6 之后的首个发布，一并包含 1.3.7 与其后未单独发布迭代的全部 host 改动）。
+
+### 新增：工作页对话内容搜索（DSH 0.4.0）
+
+- `session_search` 接入 dsh 0.4.0 `sessionController.searchStream`（内置 `ctx.sessionSearch` SQLite FTS 索引：标题、提问、回复、思考、工具调用），`work_hello.capabilities.sessionSearch: true`；旧 dsh 0.3.x 自动回退旧 `search`。请求可选 `fields` / `limit` / 翻页 `continuation`，返回 `field` / 多段 `highlights` / `available` / `complete` / `indexState`。
+- **会话内检索（1.4.0）**：`session_search` 新增可选 `sessionId`（走 `ctx.sessionSearch.searchSession`，命中带真实事件 `seq` / `time`，排除标题，按 `(seq 升序, prompt→thinking→response→tool-call→tool-result)` 排序，按 `capabilities().maxLimit` 取 limit）；结果带 `sessionId` 与 `within: true`；`work_hello.capabilities.sessionSearchWithin: true`（客户端据此启用「点击命中定位轮次 + 会话内搜索导航」）。
+- 快照/历史分页下发前裁剪手机不读的回放字段（`assistant/message` 与 `assistant/attempt` 的 `data.stream`、`message.source.replayState`），减小 0.4.0 会话下发体积。
+
+### 修复 / 适配
+
+- **dsh 0.4.0 工作区记录适配**：工作区目录改从 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 取（`workspaceRowsFromList` / `workspaceRowDirectory`），修 0.4.0 下手机工作页会话全部掉「未分组」。
+- **Web 面板 / 悬浮窗选中项对比度修复**：分段控件选中项文字改用 `--dsw-alias-label-primary-foreground`（深色主题主按钮底色为浅色时不再白底白字）。
+- 协议文档 `docs/protocol.md` 同步 `sessionSearchWithin`、`session_search.sessionId` 与 `session_search_result` 的 `sessionId/within`。
+- 1.3.7 段的远程接入面、IPv6 公网直连、虚拟网配对码、仅 P2P 直连守卫、视频上传、dsh 0.4.0 兼容、会话改名等改动一并包含在本版。
+
+## 1.3.7（2026-12-27）
+
+host 与 App 均升至 1.3.7（跨过未单独发布的 1.2.7，1.2.1→1.2.7 的 host 改动一并包含在本版）。
+
+### 兼容性：适配 dsh 0.4.0-rc.1
+
+- `peerDependencies` 的 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools` 追加 `>=0.4.0-0 <0.5.0-0`（原串不动）；`cordis` / `schemastery` 现有范围已覆盖 4.3.0 / 3.21.0。
+- devDependencies 同步到 cordis 4.3.0、dsh-llm 0.4.0-rc.1、dsh-tools 0.4.0-rc.1、schemastery 3.21.0，`tsc --noEmit` 通过。
+- 0.4.0 移除了 `sessionController.search()`（`session_search` 原本就有 `typeof` 守卫且能力位默认关闭，无影响）、`fork` 未使用被删的 `origin` 字段；其余所用服务/事件逐项核对无破坏性变化——**host 源码无需改动**。
+
+### 新增：远程接入面（实验，默认关闭）
+
+- `remote` 配置项：`enabled`(默认 false) / `host`(默认 127.0.0.1) / `port`(默认 8792) / `publicHost` / `publicPort` / `scheme`(默认 https) / `hostAllowlist` / `trustProxy`。
+- 独立远程监听面：**不享有 loopback 特权**（即使请求来自本机隧道，也不会命中 `/qr.json`、`/upload` 免鉴权、`/devices/remove`、`/capture` 等本机路由），Host 白名单按配置域名放行；启动失败只告警不影响主服务。现有 8791 路径逐字节不变。
+- 配对二维码 v2：`lensmate://pair?v=2&scheme=https&host=<域名>&port=443&code=<码>`（仅 `remote.enabled && publicHost` 时生成；`/qr.json` 追加 `remotePayload` / `remotePngDataUrl` 可选字段；旧 v1 格式不变）。
+- 支持反向代理/隧道（cloudflared、frp、nginx 等）或虚拟局域网（如 EasyTier）接入。
+- **IPv6 公网直连**：`globalIpv6Addresses()` 自动发现本机全局 IPv6；`remote.enabled` 且 `publicHost` 为空时自动生成 v2 远程码（`scheme=http`、端口默认 `remote.port`）；`remote.host: '::'` 可双栈监听；boot 日志提示防火墙放行。
+- **虚拟网配对码**：`pickVirtualAddresses()` 识别 EasyTier 等虚拟网卡（接口名匹配 easy/tier/tun/tap/utun/wg/wireguard/`et_\d+`（Windows EasyTier 的 `et_1`），或 `pairing.extraHosts`），额外生成 v2 虚拟网配对码并带 `lan=1`（App 按局域网语义处理：无需远程开关、可推流预览）在终端、Web 面板与 dsh 悬浮窗展示（`/qr.json` 追加 `virtualPayload/virtualPngDataUrl/virtualHost`）。Web 面板与悬浮窗只占一块二维码位，多个码时用顶部紧凑切换按钮（局域网 / 虚拟网 / 远程）切换；`GET /status` 追加 `viaVirtual`（请求是否经虚拟网卡进来），App 据此给手动/历史虚拟网记录回填「远程(虚拟网)」标志。
+- **仅 P2P 直连守卫 `p2pGuard`**（默认 enabled，只对携带 `X-LM-P2P-Only: 1` / `p2pOnly=1` 的新版 App 生效）：轮询 `easytier-cli -p <rpcPortal> -o json peer` 的 `cost` 字段（`p2p`/`Local` 放行，`relay(N)`/`ring` 判定中继），中继时 HTTP 503 `P2P_RELAY_BLOCKED` / WS close 4009 `relay-blocked`；每轮巡检主动断开在途 p2pOnly 连接；`/status` 追加 `p2pGuard` 状态；未安装 easytier-cli 时降级为 unknown（放行）并在设置页提示。
+
+### 新增：视频上传路由 `POST /upload-video`
+
+- 与 `/upload` 完全隔离：仅接受 `video/mp4`（校验 `ftyp` magic）、独立大小上限 `limits.maxVideoUploadBytes`（默认 100MB，随 `/pair` 的 `serverInfo.limits` 下发）、幂等 `uploadId`、**只保存到电脑端保存目录**（不注入对话、不经过 attachments/composer 逻辑）、成功广播 `upload_saved`。
+- `/upload` 及其注入/暂存/文件夹分发逻辑一行未动。
+
+### 1.2.1 → 1.2.7 累积改动（随本版一并发布）
+
+- 四 Agent 模式（标准/PTC/极简/创造）建会话；首段过程折叠；流式末段 `session_tail_done` 兜底。
+- 待发送队列与发送/暂停按钮三态、子代理卡、思考深度条、过程输出预览、后台活动与完成通知。
+- CUA 嵌套子调用过滤与概览（1.2.6）。
+- 工作页长按会话改名 `work_rename_session`（走 dsh 原生 `sessionController.rename`，1.2.7）。
+- 双勾选投递、工作区改名、工作文件下载、目录选择、模型回复图片回源等 1.2.2 能力。
+
+**验证**：`npm test` 全绿、`tsc --noEmit` 0 错误、tsdown 构建产物已更新。
+
 ## 1.2.0（2026-11-28）
 
 host 与 App 均升至 1.2.0。本版累积了 1.1.6 以来全部用户可见改动，并**适配 dsh 0.2.2-rc.5**（当前桌面端正式通道）。

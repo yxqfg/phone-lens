@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/api.dart';
 import 'core/background_service.dart';
+import 'core/cache_gc.dart';
 import 'core/global_link.dart';
 import 'core/notification_service.dart';
 import 'core/perf_log.dart';
@@ -35,6 +36,8 @@ Future<void> main() async {
   ]);
   final prefs = await SharedPreferences.getInstance();
   final store = LensStore(prefs);
+  // 「仅 P2P 直连」默认开启：在建立任何连接之前把持久化值镜到全局
+  globalP2pOnly = store.p2pOnly;
   // restore the on-disk upload queue and resume any shots a previous session
   // left behind — before the first frame, so the badge is correct immediately
   await UploadQueue.instance.init(store);
@@ -45,9 +48,15 @@ Future<void> main() async {
     store: store,
     events: WorkStore.instance.sessionDoneEvents,
     subscribedId: WorkStore.instance.subscribedId,
+    interactionEvents: WorkStore.instance.interactionAlertEvents,
+    interactionSettledEvents: WorkStore.instance.interactionSettledEvents,
   );
   // periodic send-history wipe selected by the user (startup / daily / …)
   await store.maybeAutoCleanHistory();
+  // 启动清扫:image_picker 的选图副本(<cache>/<uuid>/)与 camera 的中断残留
+  // 只涨不落(旧版本从不删,系统设置「缓存」因此堆到几十 MB)。只删这两类
+  // 插件产物,不碰引擎缓存;不阻塞首帧。
+  unawaited(sweepTransientCache());
   // Seed the theme-mode notifier from prefs BEFORE the first frame, so the
   // MaterialApp the user sees on launch already matches the stored choice
   // (the top-level notifier can't read the store by itself — see its doc).

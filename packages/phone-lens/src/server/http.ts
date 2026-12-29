@@ -11,7 +11,7 @@ import QRCode from "qrcode";
 import type { LensConfig } from "../types.js";
 import { ERROR_CODES } from "../types.js";
 import { checkHostUpdate } from "./update-check.js";
-import { admitImage, magicMatches, type AttachmentStoreLike } from "../inject/admit.js";
+import { admitImage, isMp4, magicMatches, type AttachmentStoreLike } from "../inject/admit.js";
 import type { TargetTracker } from "../inject/target.js";
 import type { DeviceStore } from "../store/devices.js";
 import { hashToken, mintDeviceToken, type PairingStore } from "../store/pairing.js";
@@ -19,9 +19,10 @@ import { SAVE_MODES, type AppSettingsStore, type SaveMode } from "../store/setti
 import type { ViewHub } from "./hub.js";
 import type { WorkBridge } from "../work/bridge.js";
 import { refreshAppApkLinks, resolveLatestGiteeApk } from "./apk-link.js";
-import { buildPairingQr } from "./qr.js";
+import { buildPairingQr, isVirtualAddress } from "./qr.js";
+import { P2pGuard } from "./p2p-guard.js";
 import { VIEW_HTML } from "./static-view.js";
-import { clientKey, corsFor, deviceAuth, isAllowedHost, isLoopback, isLoopbackOrigin, queryOf, RateLimiter } from "./auth.js";
+import { clientKey, clientKeyWithProxy, corsFor, deviceAuth, isAllowedHostWith, isLoopback, isLoopbackOrigin, queryOf, RateLimiter } from "./auth.js";
 import { lanAddresses } from "./qr.js";
 import { networkSignature, startNetworkWatcher } from "./network-watch.js";
 
@@ -46,6 +47,8 @@ export interface ServerDeps {
 
 export interface LensServerHandle {
   port: number;
+  /** Local port of the dedicated remote surface, or null when it is not running. */
+  remotePort: number | null;
   dispose: () => Promise<void>;
 }
 
@@ -74,29 +77,71 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
   // uploadId, and a retry after a lost response must not store/inject twice.
   const uploadReplays = new Map<string, { expires: number; body: unknown }>();
 
-  const server: HttpServer = createServer((req, res) => {
+  // 1.3.7: P2P-only guard (EasyTier relay detection). start() never throws;
+  // a missing CLI / unreachable RPC just leaves the guard unavailable.
+  const guard = new P2pGuard(config.p2pGuard, log);
+  await guard.start();
+  // Live sockets that opted into p2pOnly=1; swept on every successful refresh.
+  const p2pSockets = new Set<{ ws: WebSocket; ip: string }>();
+  guard.onTick = () => {
+    for (const s of [...p2pSockets]) {
+      if (guard.evaluate(s.ip) === "relay") {
+        p2pSockets.delete(s);
+        try {
+          s.ws.close(4009, "relay-blocked");
+        } catch {}
+      }
+    }
+  };
+
+  const requestHandler = (remote: boolean) => (req: IncomingMessage, res: ServerResponse) => {
     handle(deps, req, res, {
       pairLimiter,
       uploadReplays,
+      remote,
+      guard,
     }).catch((error) => {
       log("error", `request failed: ${String(error)}`);
       if (!res.headersSent) sendJson(res, 500, { error: { code: ERROR_CODES.INTERNAL, message: String(error) } });
       else res.destroy();
     });
-  });
+  };
+  const server: HttpServer = createServer(requestHandler(false));
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: config.limits.previewFrameMaxBytes * 4 });
   // work uplink carries base64 image parts inside work_send JSON frames —
   // its own generous ceiling, independent of the camera frame budget
   const workWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
-  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+  // Shared upgrade path for both listeners: the main server (remote=false) and
+  // the optional remote surface (remote=true). `remote` flips three gates:
+  //   - Host allowlist also accepts the configured public domain(s);
+  //   - /ws/view is never exposed (no loopback privilege on the remote surface,
+  //     even when the tunnel dials 127.0.0.1);
+  //   - /ws/work never gets the loopback token-free privilege (valid device
+  //     token required).
+  const upgradeTo = (req: IncomingMessage, socket: Duplex, head: Buffer, remote: boolean): void => {
     const url = new URL(req.url ?? "/", "http://phone-lens.local");
     const done = (status: number, message: string) => {
       socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
     };
-    // same DNS-rebinding shield as the HTTP routes (see isAllowedHost)
-    if (!isAllowedHost(req)) return done(403, "Forbidden");
+    // same DNS-rebinding shield as the HTTP routes (see isAllowedHost); the
+    // remote surface additionally accepts its configured public domains
+    const remoteAllow = remote ? [config.remote.publicHost, ...config.remote.hostAllowlist].filter(Boolean) : [];
+    if (!isAllowedHostWith(req, remoteAllow)) return done(403, "Forbidden");
+    // 1.3.7 P2P-only opt-in: relayed peers get a clean WS close 4009 after
+    // upgrade instead of being attached. No opt-in = unchanged behaviour.
+    const wantsP2pOnly = url.searchParams.get("p2pOnly") === "1";
+    const remoteIp = req.socket.remoteAddress ?? "";
+    const relayBlocked = wantsP2pOnly && guard.evaluate(remoteIp) === "relay";
+    const trackP2p = (ws: WebSocket) => {
+      if (!wantsP2pOnly) return;
+      const entry = { ws, ip: remoteIp };
+      p2pSockets.add(entry);
+      ws.on("close", () => {
+        p2pSockets.delete(entry);
+      });
+    };
     if (url.pathname === "/ws/camera") {
       const q = url.searchParams;
       const deviceId = q.get("deviceId") ?? "";
@@ -104,14 +149,22 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
       const record = devices.authenticate(deviceId, token);
       if (!record) return done(401, "Unauthorized");
       wss.handleUpgrade(req, socket, head, (ws) => {
+        if (relayBlocked) {
+          try {
+            ws.close(4009, "relay-blocked");
+          } catch {}
+          return;
+        }
         hub.attachCamera(record.deviceId, ws, record.name);
+        trackP2p(ws);
       });
       return;
     }
     if (url.pathname === "/ws/view") {
       // R5-01: browser upgrades carry Origin — a hostile page dialing loopback
       // directly must not attach a view socket; non-browser clients pass.
-      if (!isLoopback(req) || !isLoopbackOrigin(req)) return done(403, "Forbidden");
+      // 1.3.7: the remote surface never exposes the view socket at all.
+      if (remote || !isLoopback(req) || !isLoopbackOrigin(req)) return done(403, "Forbidden");
       wss.handleUpgrade(req, socket, head, (ws) => hub.attachView(ws as WebSocket, {
         onRefreshPairing: () => pairing.refresh(),
         onRenameDevice: (deviceId, name) => {
@@ -132,8 +185,17 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
       const deviceId = q.get("deviceId") ?? "";
       const token = q.get("token") ?? "";
       const record = devices.authenticate(deviceId, token);
-      if (!record && !isLoopback(req)) return done(401, "Unauthorized");
+      // 1.3.7: loopback privilege exists on the MAIN surface only — the remote
+      // surface always requires a valid paired-device token.
+      const loopBack = !remote && isLoopback(req);
+      if (!record && !loopBack) return done(401, "Unauthorized");
       workWss.handleUpgrade(req, socket, head, (ws) => {
+        if (relayBlocked) {
+          try {
+            ws.close(4009, "relay-blocked");
+          } catch {}
+          return;
+        }
         // pass the authenticated record through (lane-08 §8 item 3 / recheck-6
         // R3) — dropping it made every work client fall back to deviceId=""
         // and "本机调试", collapsing work_devices to one row and breaking the
@@ -143,11 +205,13 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
           ws as WebSocket,
           record ? { deviceId: record.deviceId, name: record.name } : undefined,
         );
+        trackP2p(ws as WebSocket);
       });
       return;
     }
     done(404, "Not Found");
-  });
+  };
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => upgradeTo(req, socket, head, false));
 
   const heartbeat = setInterval(() => {
     hub.pingAll();
@@ -220,6 +284,37 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
     log("warn", `port ${preferredPort} busy, fell back to ${boundPort}`);
   }
   log("info", `phone-lens listening on ${config.server.host}:${config.server.port} (paired devices: ${devices.count()})`);
+  // 1.3.7: optional dedicated remote-access surface — its own listener on the
+  // configured remote host:port (default 127.0.0.1:8792, meant for a tunnel /
+  // reverse proxy). Requests arriving here never carry the loopback privilege.
+  // A listen failure (port busy, bad bind address, ...) is NON-FATAL: warn
+  // and run without it — the main receiver must never fail to start because
+  // of the remote surface. The heartbeat timer above is shared by both.
+  let remoteServer: HttpServer | null = null;
+  let remotePort: number | null = null;
+  if (config.remote.enabled) {
+    const rs: HttpServer = createServer(requestHandler(true));
+    rs.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => upgradeTo(req, socket, head, true));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (e: Error) => reject(e);
+        rs.once("error", onError);
+        rs.listen(config.remote.port, config.remote.host, () => {
+          rs.removeListener("error", onError);
+          rs.on("error", (e) => log("warn", `remote http server error: ${String(e)}`));
+          resolve();
+        });
+      });
+      remoteServer = rs;
+      remotePort = config.remote.port;
+      log("info", `phone-lens remote surface listening on ${config.remote.host}:${config.remote.port}`);
+    } catch (error) {
+      log("warn", `remote surface disabled — failed to listen on ${config.remote.host}:${config.remote.port}: ${String(error)}`);
+      try {
+        rs.close();
+      } catch {}
+    }
+  }
   // 需求3: watch the LAN address set so a cached pairing QR in an open panel is
   // refreshed after a Wi-Fi switch / DHCP lease change. The server binds
   // 0.0.0.0 (no rebind needed) — views just re-fetch /qr.json. Startup must
@@ -261,8 +356,11 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
 
   return {
     port: config.server.port,
+    remotePort,
     dispose: async () => {
       clearInterval(heartbeat);
+      guard.stop();
+      guard.onTick = undefined;
       // 需求3: stop the LAN watcher alongside the heartbeat (same leak rule)
       try {
         stopNetworkWatcher?.();
@@ -280,6 +378,8 @@ export async function startLensServer(deps: ServerDeps): Promise<LensServerHandl
       for (const client of workWss.clients) client.terminate();
       for (const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      const rs = remoteServer;
+      if (rs) await new Promise<void>((resolve) => rs.close(() => resolve()));
     },
   };
 }
@@ -288,6 +388,10 @@ type RouteCtx = {
   pairLimiter: RateLimiter;
   /** uploadId → cached 200 response, so queued-upload retries are idempotent. */
   uploadReplays: Map<string, { expires: number; body: unknown }>;
+  /** True only for requests arriving on the dedicated remote-access surface. */
+  remote: boolean;
+  /** 1.3.7: P2P-only relay guard (evaluate() on p2pOnly-opted clients). */
+  guard: P2pGuard;
 };
 
 /** Composer-staged photos older than this get swept (best effort). */
@@ -329,15 +433,25 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = req.method ?? "GET";
   // DNS-rebinding shield (applies to EVERY route incl. preflight): legitimate
-  // callers dial an IP literal or localhost, a re-bound attacker page does not
-  const allowedHost = isAllowedHost(req);
-  const loop = allowedHost && isLoopback(req);
+  // callers dial an IP literal or localhost, a re-bound attacker page does not.
+  // 1.3.7: the remote surface additionally accepts its configured public
+  // domain(s); and it NEVER gets the loopback privilege — even when the tunnel
+  // dials 127.0.0.1 — so every loopback-only route stays closed there.
+  const remoteAllow = ctx.remote ? [config.remote.publicHost, ...config.remote.hostAllowlist].filter(Boolean) : [];
+  const allowedHost = isAllowedHostWith(req, remoteAllow);
+  const loop = allowedHost && !ctx.remote && isLoopback(req);
   const cors = corsFor(req);
 
   if (!allowedHost) {
     // the Host header is a domain (or missing), never an address any
     // legitimate client dials — classic DNS-rebinding signature
     return sendError(res, 403, ERROR_CODES.BAD_HOST, "unrecognized Host header");
+  }
+
+  // 1.3.7 P2P-only opt-in: only clients that send X-LM-P2P-Only: 1 are
+  // subjected to the EasyTier relay verdict; old clients are untouched.
+  if (req.headers["x-lm-p2p-only"] === "1" && ctx.guard.evaluate(req.socket.remoteAddress ?? "") === "relay") {
+    return sendError(res, 503, ERROR_CODES.P2P_RELAY_BLOCKED, "当前连接经中继转发（非 P2P 直连），已按设置断开");
   }
 
   // Preflight from the Web UI page (another loopback origin).
@@ -379,7 +493,18 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   if (method === "GET" && path === "/qr.json") {
     const { code, expiresAt } = pairing.current();
     const qr = await buildPairingQr(code, expiresAt, config);
-    return sendJson(res, 200, { code: qr.code, expiresAt: qr.expiresAt, payload: qr.payload, urls: qr.urls, pngDataUrl: qr.pngDataUrl }, { ...cors, "cache-control": "no-store" });
+    return sendJson(res, 200, {
+      code: qr.code,
+      expiresAt: qr.expiresAt,
+      payload: qr.payload,
+      urls: qr.urls,
+      pngDataUrl: qr.pngDataUrl,
+      remotePayload: qr.remotePayload,
+      remotePngDataUrl: qr.remotePngDataUrl,
+      virtualPayload: qr.virtualPayload,
+      virtualPngDataUrl: qr.virtualPngDataUrl,
+      virtualHost: qr.virtualHost,
+    }, { ...cors, "cache-control": "no-store" });
   }
   if (method === "GET" && path === "/qr.png") {
     const { code, expiresAt } = pairing.current();
@@ -422,7 +547,10 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     const name = (str(device.name) ?? "unnamed device").slice(0, 60);
     const verdict = pairing.verify(code);
     if (!verdict.ok) {
-      if (!ctx.pairLimiter.allow(clientKey(req))) return sendError(res, 429, ERROR_CODES.RATE_LIMITED, "too many pairing attempts");
+      // 1.3.7: behind a trusted tunnel/reverse proxy the socket peer is always
+      // the proxy — rate-limit on the forwarded client address instead.
+      const limiterKey = ctx.remote && config.remote.trustProxy ? clientKeyWithProxy(req) : clientKey(req);
+      if (!ctx.pairLimiter.allow(limiterKey)) return sendError(res, 429, ERROR_CODES.RATE_LIMITED, "too many pairing attempts");
       return sendError(res, 401, verdict.reason === "expired" ? ERROR_CODES.PAIR_CODE_EXPIRED : ERROR_CODES.PAIR_CODE_INVALID, `pairing code ${verdict.reason}`);
     }
     const token = mintDeviceToken();
@@ -442,6 +570,57 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // ── authenticated endpoints: loopback or paired device ───────────────────
   const auth = loop ? { ok: true } : deviceAuth(req) && devices.authenticate(deviceAuth(req)!.deviceId, deviceAuth(req)!.token) ? { ok: true } : { ok: false };
   if (!auth.ok) return sendError(res, 401, ERROR_CODES.AUTH_REQUIRED, "pair this device first");
+
+  // ── 1.3.7 video upload: save straight to the folder, never inject ────────
+  // Completely isolated from /upload: no attachment admission, no composer
+  // staging, no capture/pending bookkeeping, no app_settings change. The
+  // video only ever lands in the effective save folder (and is broadcast to
+  // views as `upload_saved`).
+  if (method === "POST" && path === "/upload-video") {
+    const q = queryOf(req);
+    // Idempotent replay BEFORE anything else — same mechanism and key shape as
+    // /upload (`deviceId:uploadId`, "@loopback" on the loopback surface).
+    const rawUploadId = q.get("uploadId") ?? "";
+    const uploadId = /^[\w-]{8,64}$/.test(rawUploadId) ? rawUploadId : null;
+    const replayDeviceId = loop ? "@loopback" : (deviceAuth(req)?.deviceId ?? "");
+    const replayKey = uploadId ? `${replayDeviceId}:${uploadId}` : null;
+    if (replayKey) {
+      const hit = ctx.uploadReplays.get(replayKey);
+      if (hit && hit.expires > Date.now()) {
+        log("info", `idempotent replay for video upload ${uploadId!.slice(0, 8)}`);
+        return sendJson(res, 200, hit.body);
+      }
+      ctx.uploadReplays.delete(replayKey);
+    }
+    const mediaType = (req.headers["content-type"] ?? "").split(";")[0]!.trim();
+    if (mediaType !== "video/mp4") {
+      return sendError(res, 415, ERROR_CODES.TYPE_NOT_ALLOWED, "allowed: video/mp4");
+    }
+    // independent limit — maxUploadBytes (images) never applies here
+    const declared = Number(req.headers["content-length"] ?? "0");
+    if (declared > config.limits.maxVideoUploadBytes) return sendError(res, 413, ERROR_CODES.TOO_LARGE, `> ${config.limits.maxVideoUploadBytes} bytes`);
+    const { buf, truncated } = await readRawBody(req, config.limits.maxVideoUploadBytes);
+    if (truncated) return sendError(res, 413, ERROR_CODES.TOO_LARGE, `> ${config.limits.maxVideoUploadBytes} bytes`);
+    if (!isMp4(buf)) return sendError(res, 415, ERROR_CODES.BAD_MAGIC, "bytes are not an MP4 container");
+    const rawName = (q.get("name") ?? `video_${new Date().toISOString().replace(/[:.]/g, "-")}.mp4`).slice(0, 120);
+    const name = ensureMp4Name(sanitizeFileName(rawName));
+    const dir = deps.appSettings.effectiveSaveDir();
+    let fileName: string;
+    let savedPath: string;
+    try {
+      const written = writeUniqueFile(dir, name, buf);
+      fileName = written.fileName;
+      savedPath = written.path;
+    } catch (error) {
+      log("warn", `video save failed: ${String(error)}`);
+      return sendError(res, 500, ERROR_CODES.STORE_FAILED, String(error));
+    }
+    log("info", `video saved: ${savedPath} (${buf.byteLength}B)`);
+    hub.broadcastToViews({ type: "upload_saved", name: fileName, dir });
+    const body = { ok: true, bytes: buf.byteLength, width: 0, height: 0, storage: "file" as const, deliverReason: "saved-to-folder", name: fileName, dir };
+    rememberReplay(ctx, replayDeviceId, uploadId, body);
+    return sendJson(res, 200, body);
+  }
 
   if (method === "POST" && path === "/upload") {
     const q = queryOf(req);
@@ -547,29 +726,9 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     if (wantFolder) {
       const dir = deps.appSettings.effectiveSaveDir();
       try {
-        mkdirSync(dir, { recursive: true });
-        let fileName = nextAvailableName(dir, name);
-        for (let attempt = 0; ; attempt++) {
-          const target = resolveUnder(dir, fileName);
-          if (!target) throw new Error("resolved path escapes the save directory");
-          try {
-            // "wx" fails if the file appeared between the existsSync probe and
-            // this write (two devices racing the same second-resolution name)
-            // — retry with the next candidate instead of silently overwriting
-            const fd = openSync(target, "wx");
-            try {
-              writeSync(fd, buf);
-            } finally {
-              closeSync(fd);
-            }
-            break;
-          } catch (e) {
-            if (attempt >= 4 || (e as NodeJS.ErrnoException)?.code !== "EEXIST") throw e;
-            fileName = nextAvailableName(dir, fileName);
-          }
-        }
+        const written = writeUniqueFile(dir, name, buf);
         savedDir = dir;
-        log("info", `folder-mode saved: ${join(dir, fileName)}`);
+        log("info", `folder-mode saved: ${written.path}`);
       } catch (error) {
         log("warn", `folder save failed (${String(error)}) — falling back to composer staging`);
       }
@@ -662,6 +821,10 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       camera: hub.stats(),
       preview: config.preview,
       target: { mode: targets.mode(), sessionId: targets.resolve()?.sessionId ?? null },
+      p2pGuard: ctx.guard.status(),
+      // 1.3.7: 请求是否经虚拟网卡进来（EasyTier 等）——App 据此给虚拟网连接
+      // 打上「远程(虚拟网)」标志（含手动输入/历史遗留的 10.x 记录）。
+      viaVirtual: isVirtualAddress(req.socket.localAddress),
     }, cors);
   }
 
@@ -846,6 +1009,45 @@ function nextAvailableName(dir: string, name: string): string {
     const candidate = `${stem} (${n})${ext}`;
     if (!existsSync(join(dir, candidate))) return candidate;
   }
+}
+
+/**
+ * Write `buf` into `dir` under a collision-free name (shared by the folder
+ * save of /upload and the folder-only save of /upload-video). Creates the
+ * directory if needed and never overwrites an existing file: `wx` fails if
+ * the file appeared between the existsSync probe and this write (two devices
+ * racing the same second-resolution name) — retry with the next candidate.
+ * Returns the file name actually written + its resolved absolute path.
+ */
+function writeUniqueFile(dir: string, name: string, buf: Buffer): { fileName: string; path: string } {
+  mkdirSync(dir, { recursive: true });
+  let fileName = nextAvailableName(dir, name);
+  for (let attempt = 0; ; attempt++) {
+    const target = resolveUnder(dir, fileName);
+    if (!target) throw new Error("resolved path escapes the save directory");
+    try {
+      const fd = openSync(target, "wx");
+      try {
+        writeSync(fd, buf);
+      } finally {
+        closeSync(fd);
+      }
+      return { fileName, path: target };
+    } catch (e) {
+      if (attempt >= 4 || (e as NodeJS.ErrnoException)?.code !== "EEXIST") throw e;
+      fileName = nextAvailableName(dir, fileName);
+    }
+  }
+}
+
+/** Force a sanitized upload name to end with `.mp4` (1.3.7 video upload):
+ *  keep it when it already does, otherwise swap the extension, or append it
+ *  when the name carries no extension at all. */
+function ensureMp4Name(name: string): string {
+  if (/\.mp4$/i.test(name)) return name;
+  const dot = name.lastIndexOf(".");
+  if (dot > 0) return `${name.slice(0, dot)}.mp4`;
+  return `${name}.mp4`;
 }
 
 /** Pending-staging filename for an attachment id. Ids may be URN-ish

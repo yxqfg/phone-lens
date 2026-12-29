@@ -28,6 +28,11 @@ class CameraSocket {
   final _commands = StreamController<CaptureCommand>.broadcast();
   final _states = StreamController<LensLinkState>.broadcast();
 
+  /// True while the host closed the uplink with 4009 "relay-blocked": 「仅 P2P
+  /// 直连」开启且电脑端检测到经中继转发（非 P2P）。重连循环继续跑，打洞
+  /// 直连恢复后自动接回并清零。
+  final ValueNotifier<bool> relayBlocked = ValueNotifier(false);
+
   WebSocketChannel? _ws;
   /// Listen subscription of the CURRENT connection (`_ws`). Cancelling it is
   /// the only way to stop a replaced/abandoned socket's onDone/onError from
@@ -139,6 +144,7 @@ class CameraSocket {
       _attempt = 0;
       _lastServerMsgAt = DateTime.now();
       _pongSeen = false; // per-connection: re-negotiate with whoever answers
+      relayBlocked.value = false;
       _setState(LensLinkState.connected);
       _announce();
       _startHeartbeat();
@@ -209,6 +215,7 @@ class CameraSocket {
           // down the CURRENT healthy link
           if (!identical(ws, _ws)) return;
           debugPrint('[lens-mate] camera ws closed (code=${ws?.closeCode} reason=${ws?.closeReason}) attempt=$_attempt');
+          if (ws?.closeCode == 4009) relayBlocked.value = true;
           _scheduleReconnect();
         },
         onError: (Object e) {

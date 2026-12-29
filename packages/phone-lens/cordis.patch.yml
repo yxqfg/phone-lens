@@ -12,12 +12,17 @@
           port: 8791
         limits:
           maxUploadBytes: 10485760
+          # 1.3.7 起:视频上传独立上限(默认 100MB,与图片上传互不影响)
+          maxVideoUploadBytes: 104857600
           allowedTypes:
             - 'image/jpeg'
             - 'image/png'
           previewFrameMaxBytes: 524288
         pairing:
           codeTtlMs: 900000
+          # 1.3.7 起:虚拟网配对码的额外主机名/IP(默认空;自动识别接口名匹配
+          # /easy|tier|tun|tap|utun|wg|wireguard/i 的虚拟网卡 IPv4 之后追加)
+          extraHosts: []
         preview:
           maxWidth: 854
           maxHeight: 480
@@ -29,3 +34,31 @@
         app:
           # 手机 App 下载二维码指向的地址;留空走内置默认(Gitee 发行版直链,国内快)
           downloadUrl: null
+        # 1.3.7 起:独立远程接入面。默认完全关闭;启用后单独监听一个端口
+        # (默认只绑本机 127.0.0.1:8792,给隧道/反向代理转发),远程面无 loopback 特权
+        # IPv6 公网直连示例:enabled: true, host: '::', publicHost: '', scheme: 'http'
+        # (publicHost 留空且主机有全局 IPv6 时自动生成 http 直连码,端口用 remote.port;
+        # 需在光猫/路由器与 Windows 防火墙放行该端口。公网长期使用建议配域名+TLS 反代)
+        remote:
+          enabled: false
+          host: '127.0.0.1'
+          port: 8792
+          # 公网域名;留空 = 自动 IPv6 直连(有全局 IPv6 时)/不生成远程配对码
+          publicHost: ''
+          # 公网端口;0 = 域名按 scheme 取默认(https 443 / http 80),IP/IPv6 直连用 remote.port
+          publicPort: 0
+          scheme: 'https'
+          # 额外允许的 Host 域名(公网域名之外的备用域名)
+          hostAllowlist: []
+          # true 时 /pair 限流 key 取 CF-Connecting-IP / X-Forwarded-For 首段
+          trustProxy: false
+        # 1.3.7 起:仅 P2P 直连守卫(EasyTier 中转检测)。默认开启;只对主动带
+        # X-LM-P2P-Only: 1 / p2pOnly=1 的客户端生效,旧客户端完全不受影响
+        p2pGuard:
+          enabled: true
+          # easytier-cli 可执行文件(Windows 找不到时自动再试 <.exe>)
+          cliPath: 'easytier-cli'
+          # EasyTier RPC portal
+          rpcPortal: '127.0.0.1:15888'
+          # 成功时轮询间隔(ms,下限 500);失败时内部退避 15000
+          intervalMs: 3000

@@ -523,19 +523,23 @@ void main() {
       );
     });
 
-    test('⑧b 次级输出段不可折叠:读写展开态一律 no-op(问题 2 修正)', () {
+    test('⑧b 次级输出段同样可折叠:读写展开态对 s* 生效(1.3.8)', () {
       work.sendSinkForTest = (_) {};
       work.subscribe('S');
-      // 次级输出段 id 是 `s<step>`:它没有展开态,只受主折叠控制。
+      // 次级输出段 id 是 `s<step>`:与过程块一样有展开态、默认收起。
+      expect(work.isBlockExpanded('t1', 's3'), isFalse);
       work.setBlockExpanded('t1', 's3', true);
       expect(
         work.isBlockExpanded('t1', 's3'),
-        isFalse,
-        reason: '次级输出不可折叠 → setBlockExpanded 不得写入展开态',
+        isTrue,
+        reason: '次级输出可折叠 → setBlockExpanded 写入展开态',
       );
       // 过程块照旧可折叠
       work.setBlockExpanded('t1', 'p3', true);
       expect(work.isBlockExpanded('t1', 'p3'), isTrue);
+      // 未知 id 仍忽略
+      work.setBlockExpanded('t1', 'q3', true);
+      expect(work.isBlockExpanded('t1', 'q3'), isFalse);
     });
 
     test('⑨ 块展开态按会话命名空间隔离,detach 全清', () {

@@ -5,13 +5,12 @@
 // 2. AppBar 玻璃壳存在、toolbar 高度由列表 padding 补偿（body 顶部只让出
 //    状态栏，列表能真正滚到玻璃后面）；
 // 3. 定位条三钮 / 回底按钮玻璃化后显隐、命中、回底语义不变。2026-12-12 起
-//    这四颗按钮与输入栏同一份真实磨砂面（AdaptiveGlass minimal = 背景模糊
-//    + tint），不再是只有半透明 tint 的 flat 面；
+//    这四颗按钮与输入栏同一份磨砂面（AdaptiveGlass minimal + tint）；
+//    1.4.0 起四颗小按钮改走 liveBlur=false（无 BackdropFilter，保留 tint/rim）；
 // 4. 毛玻璃总开关关闭时回退实色（AppBar 仍有一块底色，不是透明洞）。
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show AdaptiveGlass, GlassBackdropGroup;
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' show AdaptiveGlass;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:lens_mate/core/api.dart';
@@ -268,7 +267,15 @@ void main() {
         matching: find.byType(AdaptiveGlass),
       ),
       findsOneWidget,
-      reason: '2026-12-12:定位条与输入栏同一份真实磨砂面（有背景模糊）',
+      reason: '定位条仍是 AdaptiveGlass 玻璃壳（tint + rim 保留）',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(railGlassKey).first,
+        matching: find.byType(BackdropFilter),
+      ),
+      findsNothing,
+      reason: '1.4.0: 36px 小圆钮 liveBlur=false，不得再建 BackdropFilter',
     );
 
     final column = find.byWidgetPredicate(
@@ -279,10 +286,10 @@ void main() {
     expect(
       find.descendant(
         of: column,
-        matching: find.byType(GlassBackdropGroup),
+        matching: find.byType(BackdropFilter),
       ),
-      findsOneWidget,
-      reason: '三钮互不重叠 → 共享一个 backdrop 组（一次全屏读取）',
+      findsNothing,
+      reason: '1.4.0: 三钮均无 backdrop 读取（原 GlassBackdropGroup 一并去掉）',
     );
 
     // 上一轮：玻璃按钮仍可点（命中不被玻璃层吞掉）。
@@ -332,7 +339,15 @@ void main() {
         matching: find.byType(AdaptiveGlass),
       ),
       findsOneWidget,
-      reason: '2026-12-12:回底按钮与输入栏同一份真实磨砂面（有背景模糊）',
+      reason: '回底按钮保留 AdaptiveGlass 玻璃壳（tint + rim）',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(scrollBottomGlassKey),
+        matching: find.byType(BackdropFilter),
+      ),
+      findsNothing,
+      reason: '1.4.0: 回底小按钮 liveBlur=false，不再建 BackdropFilter',
     );
 
     await tester.tap(find.byIcon(Icons.arrow_downward));

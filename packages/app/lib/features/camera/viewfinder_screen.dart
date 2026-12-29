@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -13,12 +14,15 @@ import 'package:vibration/vibration.dart';
 
 import '../../core/api.dart';
 import '../../core/camera_socket.dart';
+import '../../core/quality_options.dart';
+import '../../core/gallery_pick.dart';
 import '../work/work_store.dart';
 import '../../core/jpeg.dart';
 import '../../core/preview_encoder.dart';
 import '../../core/routes.dart';
 import '../../core/global_link.dart';
 import '../../core/upload_queue.dart';
+import '../../core/video_quality.dart';
 import '../../ui/background_art.dart';
 import '../../ui/theme_tokens.dart';
 // A组断点契约（只读引用）：isWideLayout(width, height) — 宽>高 或 width>=600。
@@ -62,6 +66,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   CameraController? _camera;
   bool _cameraReady = false;
   String? _cameraError;
+  /// 非 null 表示当前 controller 按录像目标档位打开（_initCamera 用）；
+  /// 录像结束/失败后回到 null（恢复默认 high 摄影档）。
+  ResolutionPreset? _cameraPresetOverride;
+  /// 最近一次提交的 controller 实际请求的 ResolutionPreset。
+  ResolutionPreset _activePreset = ResolutionPreset.high;
   bool _streaming = false;
   /// True while the host has parked this phone's preview (another device owns it).
   bool _hostPaused = false;
@@ -99,11 +108,26 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   bool _lensSwitching = false;
   bool _sending = false;
   bool _cropBeforeSend = false;
+  // ── 视频录制状态机（1.3.7：长按快门 1.5s 开始 / 点击快门停止）──────────
+  bool _recording = false;
+  bool _recordingBusy = false; // 录像启停 / 恢复相机进行中（快门显示 busy）
+  bool _holdingShutter = false; // 按住快门中（显示「继续按住 1.5 秒」提示）
+  DateTime? _recordingStartedAt;
+  Timer? _recordingTicker;
+  Duration _recordingElapsed = Duration.zero;
+  String _recordingQuality = LensStore.videoQuality720; // 本次录制档位（写历史用）
+  bool _streamBeforeRecording = false; // 录像前的推流意图（录完恢复）
+  bool _releaseWhenRecordingEnds = false; // 录制中挂起相机：停录完再释放
   // ── host capture settings ("电脑端收到图片后…" sheet) ──────────────────────
   // Last value mirrored from the host: the sheet opens on this snapshot while
   // a fresh GET runs, and WS broadcasts keep it current after phone/PC edits.
   HostCaptureSettings? _hostCapture;
   int _lastSendAt = 0;
+  // ── 右上角收纳工具条（拍摄设置快捷入口）───────────────────────────────
+  // 闪光灯 + 前后置 + 上传画质三个圆钮默认收进一个触发钮；点开后向左
+  // 水平展开。再点触发钮 / 点画面 / 按快门 / 离开页面 / 5 秒无操作收起。
+  bool _toolDockOpen = false;
+  Timer? _toolDockTimer;
 
   CameraSocket? _socket;
   /// 后台活动关闭时退后台会主动关闭 socket（契约 #4）；记下来以便 resumed
@@ -152,6 +176,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// rebuilds; the socket would keep redialing the OLD receiver forever.
   /// didUpdateWidget diffs against this snapshot to catch that switch.
   PairedServer? _boundServer;
+  /// 建 socket 时的「仅 P2P 直连」取值：设置页切换后 didUpdateWidget 据此重绑。
+  bool _boundP2pOnly = true;
+  /// 当前链路因「仅 P2P 直连」被电脑端以 4009 断开（经中继转发）。
+  bool _relayBlocked = false;
 
   @override
   void didUpdateWidget(ViewfinderScreen oldWidget) {
@@ -159,7 +187,15 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     final s = _server;
     final b = _boundServer;
     if (s == null || b == null) return;
-    if (s.host == b.host && s.port == b.port && s.deviceId == b.deviceId && s.token == b.token) return;
+    if (s.host == b.host &&
+        s.port == b.port &&
+        s.deviceId == b.deviceId &&
+        s.token == b.token &&
+        s.scheme == b.scheme &&
+        s.transport == b.transport &&
+        _boundP2pOnly == globalP2pOnly) {
+      return;
+    }
     // same rebind sequence as _autoSelectAvailable / the re-pair button
     _socket?.close();
     _socket = null;
@@ -216,7 +252,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // Back on an already-open camera (e.g. a remote shutter woke it while
         // we were on another tab): restart the preview stream the suspend
         // turned off — nothing else re-arms it on this path.
-        if (!_streaming && !_hostPaused && !_userStopped) {
+        if (!_streaming && !_hostPaused && !_userStopped && _server?.isRemote != true) {
           unawaited(_startStream());
         }
         return;
@@ -530,11 +566,15 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // frame on this device family (measured: cam=0 forever), so we stay
         // on yuv420 and assemble ourselves — chroma order is settled from the
         // logged plane census, not guesses.
+        // 1.3.7 录像：默认摄影档 high；录像时由 _cameraPresetOverride 切到
+        // 视频画质档，码率随当前视频画质设置（360P 1.5 / 720P 4 / 1080P 8 Mbps）。
+        final preset = _cameraPresetOverride ?? ResolutionPreset.high;
         final controller = CameraController(
           preferred,
-          ResolutionPreset.high,
+          preset,
           enableAudio: false,
           imageFormatGroup: ImageFormatGroup.yuv420,
+          videoBitrate: videoBitrateFor(widget.store.videoQuality),
         );
         // Bounded open + error-event check. The Camera2 plugin reports a
         // failed open (camera in use / disconnected / configure failed) as an
@@ -575,6 +615,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         setState(() {
           _camera = controller;
           _cameraReady = true;
+          _activePreset = preset;
           _cameraError = null;
           _jpegStreamMode = jpeg;
           _cameraOpenAttempts = 0; // a successful open heals the backoff
@@ -625,7 +666,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // explicit remote-shutter open is allowed to wake the camera, but the
         // preview stream only resumes when the user is actually looking at it
         // (_onHomeTabChanged restarts it on tab return).
-        if (!_streaming && !_hostPaused && !_userStopped && _viewfinderVisible) {
+        if (!_streaming &&
+            !_hostPaused &&
+            !_userStopped &&
+            _viewfinderVisible &&
+            _server?.isRemote != true) {
           _toggleStream();
         }
       } catch (e) {
@@ -738,6 +783,22 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _cameraGen++;
     final cam = _camera;
     _camera = null;
+    // 防御：录制中释放相机（非 _stopRecording 收尾的路径，如 dispose/挂起竞态）
+    // ——先停掉 MediaRecorder 再 dispose，避免未收尾的录制器随相机释放抛异常；
+    // 该文件丢弃（草稿目录残留由 cache_gc 清理）。
+    if (_recording) {
+      _recording = false;
+      _recordingBusy = false;
+      _holdingShutter = false;
+      _recordingStartedAt = null;
+      _recordingElapsed = Duration.zero;
+      _releaseWhenRecordingEnds = false;
+      _recordingTicker?.cancel();
+      _recordingTicker = null;
+      try {
+        await cam?.stopVideoRecording().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
     if (mounted) {
       setState(() {
         _cameraReady = false;
@@ -782,6 +843,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   ///  * clear [_userStopped] / [_hostPaused] — those are user/host intent and
   ///    survive a tab switch untouched.
   void _suspendCamera() {
+    _closeToolDock();
     _cameraSuspendEpoch++; // cancels a reopen queued for the next microtask
     _cameraOpenRetry?.cancel();
     _cameraOpenRetry = null;
@@ -790,6 +852,27 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // Frames stop being encoded/pushed immediately (_onCameraImage bails on
     // !_streaming), whatever happens to the controller below.
     if (_streaming && mounted) setState(() => _streaming = false);
+    // 录像中挂起（切 tab / 盖路由 / 退后台）：不能直接把相机 dispose 掉——
+    // 先停录（停录→入队→恢复相机），停录收尾时 _finishRecordingState 发现
+    // _releaseWhenRecordingEnds 且已不可见再释放相机；12s 兜底防停录挂死。
+    if (_recording) {
+      _holdingShutter = false;
+      _releaseWhenRecordingEnds = true;
+      _releaseFallback?.cancel();
+      _releaseFallback = Timer(const Duration(seconds: 12), () {
+        _releaseFallback = null;
+        if (!_releaseWhenRecordingEnds) return;
+        _releaseWhenRecordingEnds = false;
+        _recording = false;
+        _recordingBusy = false;
+        _holdingShutter = false;
+        _recordingTicker?.cancel();
+        _recordingTicker = null;
+        unawaited(_releaseCamera());
+      });
+      unawaited(_stopRecording());
+      return;
+    }
     if (_capturingPhoto) {
       // A shot is in flight: disposing now would fail takePicture. Defer to
       // _shoot's finally (bounded by _releaseFallback in case it never lands).
@@ -825,7 +908,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     if (_viewfinderVisible) {
       // Back on the viewfinder before the shot finished: the suspend no
       // longer applies. Restore the stream this suspend turned off.
-      if (!_streaming && cameraReadyCheck && !_hostPaused && !_userStopped) {
+      if (!_streaming && cameraReadyCheck && !_hostPaused && !_userStopped && _server?.isRemote != true) {
         unawaited(_startStream());
       }
       return;
@@ -902,6 +985,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// Every 10s: shut the camera down after N idle minutes (no capture).
   Future<void> _idleCheck() async {
     if (!mounted || _autoClosed || !cameraReadyCheck) return;
+    if (_recording) return; // 录制中不触发空闲自动关机
     final min = widget.store.cameraIdleTimeoutMin;
     if (min <= 0) return; // 不自动关闭
     if (DateTime.now().difference(_lastCamActivity).inMinutes < min) return;
@@ -982,11 +1066,20 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _authProbeDone = false;
     _authFailed = false;
     _socketClosedForBackground = false;
+    final p2pQuery = globalP2pOnly ? '&p2pOnly=1' : '';
     final socket = CameraSocket(
-      'ws://${s.host}:${s.port}/ws/camera?deviceId=${s.deviceId}&token=${s.token}',
+      '${s.wsBase}/ws/camera?deviceId=${s.deviceId}&token=${s.token}$p2pQuery',
       appVersion: _appVersion,
     );
     _socket = socket;
+    _boundP2pOnly = globalP2pOnly;
+    _relayBlocked = socket.relayBlocked.value;
+    socket.relayBlocked.addListener(() {
+      if (!identical(socket, _socket)) return;
+      if (mounted && _relayBlocked != socket.relayBlocked.value) {
+        setState(() => _relayBlocked = socket.relayBlocked.value);
+      }
+    });
     // cancel the PREVIOUS socket's states subscription before taking the new
     // one (same leak pattern the _cmdSub cancel below covers)
     _stateSub?.cancel();
@@ -1103,6 +1196,8 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// a hit rebind EVERYTHING onto the new port — store record, camera socket,
   /// work link, upload queue — then tell the user what happened.
   Future<void> _rescanPortFallback(PairedServer s) async {
+    // 远程连接（https/remote）不做 8791~8800 局域网端口回扫
+    if (s.isRemote || s.scheme != 'http') return;
     if (_portScanDone) return;
     _portScanDone = true;
     final hit = await _api.rescanPort(s);
@@ -1121,32 +1216,53 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   /// Auto-select an available paired receiver when autoSelect is on and the
-  /// current one dropped (network switch, receiver restarted, …).
+  /// current one dropped (network switch, receiver restarted, …). The
+  /// candidate probe lives in LensStore (shared with the work page).
+  ///
+  /// 1.3.7 修复：切网（WiFi→流量）后 EasyTier 重新握手/打洞要几秒到数十秒，
+  /// 单次探测会全部落空且不再重试 → 改为窗口内重试（LensStore 并行探测），
+  /// 并明确提示「正在寻找」/ 成功 / 失败。
   bool _autoSelecting = false;
   Future<void> _autoSelectAvailable() async {
     if (_autoSelecting) return; // socket retries fire this repeatedly
+    if (!widget.store.autoSelect) return;
+    final current = widget.store.server;
+    if (current == null || widget.store.servers().length < 2) return;
     _autoSelecting = true;
+    var notifiedSearching = false;
     try {
-      final current = widget.store.server;
-      final servers = widget.store.servers();
-      if (current == null || servers.length < 2) return;
-      for (final s in servers) {
-        if (s.id == current.id) continue;
-        if (!mounted) return;
-        if (await _api.reachable(s)) {
-          if (!mounted) return;
-          await widget.store.setActive(s.id);
-          _socket?.close();
-          _socket = null;
-          _connectSocket(); // rebind to the new receiver
-          if (mounted) setState(() {});
-          // 「工作(Beta)」长连接跟着换靶——这里的 setState 只重建取景页，
-          // WorkScreen 的 didUpdateWidget 看不到；attach 幂等，配置变了才重建
-          WorkStore.instance.attach(widget.store);
-          _toast('已切换到可用连接: ${s.name}');
-          return;
+      final hit = await widget.store.pickReachableReceiverRetrying(
+        _api.reachable,
+        isCancelled: () =>
+            !mounted ||
+            !widget.store.autoSelect ||
+            widget.store.server?.id != current.id ||
+            _link == LensLinkState.connected,
+        onRetryWait: () {
+          if (notifiedSearching || !mounted) return;
+          notifiedSearching = true;
+          _toast('当前电脑不可达,正在自动寻找可用连接…');
+        },
+      );
+      if (!mounted) return;
+      if (hit == null) {
+        if (widget.store.autoSelect &&
+            widget.store.server?.id == current.id &&
+            _link != LensLinkState.connected) {
+          _toast('自动选择连接: 未找到可用的已配对电脑');
         }
+        return;
       }
+      await widget.store.setActive(hit.id);
+      if (!mounted) return;
+      _socket?.close();
+      _socket = null;
+      _connectSocket(); // rebind to the new receiver
+      setState(() {});
+      // 「工作(Beta)」长连接跟着换靶——这里的 setState 只重建取景页，
+      // WorkScreen 的 didUpdateWidget 看不到；attach 幂等，配置变了才重建
+      WorkStore.instance.attach(widget.store);
+      _toast('已切换到可用连接: ${hit.name}${hit.typeLabel != null ? ' · ${hit.typeLabel}' : ''}');
     } finally {
       _autoSelecting = false;
     }
@@ -1155,6 +1271,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   Future<void> _refreshPreviewParams(PairedServer s) async {
     try {
       final st = await _api.status(s);
+      // 1.3.7: host 回报这条连接经虚拟网卡进来（EasyTier 等）→ 回填记录标志，
+      // 手动输入/历史遗留的 10.x 记录也会显示地球图标 +「远程(虚拟网)」。
+      if (st['viaVirtual'] == true && !s.virtualNet) {
+        await widget.store.markServerVirtual(s.id);
+        if (mounted) setState(() {});
+      }
       final pv = st['preview'] as Map<String, dynamic>?;
       if (pv == null || !mounted) return;
       final mw = (pv['maxWidth'] as num?)?.toInt() ?? 854;
@@ -1191,6 +1313,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // reminder below is for a shot that will actually happen.
     if (_sending) {
       _socket?.reportCapture(cmd.captureId, 'declined', 'busy');
+      return;
+    }
+    // 录像中不接远程快门（MediaRecorder 占用相机，拍照会互相破坏）
+    if (_recording || _recordingBusy) {
+      _socket?.reportCapture(cmd.captureId, 'declined', _recording ? 'recording' : 'busy');
       return;
     }
     // The phone must speak up whenever someone else drives its camera — the
@@ -1250,6 +1377,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// tap: clear the idle flag AND restart the stream.
   Future<void> _onHostCameraControl(String type, String? reqId) async {
     if (type == 'camera_idle') {
+      if (_recording) {
+        // 录制中不关闭相机（MediaRecorder 正在使用），如实回报仍在线
+        _socket?.reportCameraState(reqId, 'live');
+        return;
+      }
       if (_sending) {
         // mid-shot: disposing the controller now would kill the in-flight
         // photo — acknowledge and park; the shoot's finally runs this for real
@@ -1471,6 +1603,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   Future<void> _toggleStream() async {
+    if (_recording) return; // 录制中不切换推流
     if (_streaming) {
       _userStopped = true; // explicit user intent: preview stays OFF
       await _stopStream();
@@ -1480,6 +1613,12 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   Future<void> _startStream() async {
+    if (_recording) return; // 录制中不允许开推流（开录会占掉 image stream surface）
+    if (_server?.isRemote == true) {
+      // 远程连接带宽有限：默认禁用实时预览推流（显式点击才提示，被动路径已过滤）
+      _toast('远程连接不支持实时预览推流');
+      return;
+    }
     if (_hostPaused) {
       // another device owns the PC preview; the way out is claiming it
       _toast('其他设备正在使用电脑端预览,点「设为主机」可切回本机');
@@ -1537,7 +1676,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       if (mounted) setState(() => _hostPaused = false);
       // reconnect handshakes re-send resume — never override an explicit
       // user stop; only "设为主机" (which cleared the flag) resumes seamlessly
-      if (cameraReadyCheck && !_userStopped) await _startStream();
+      if (cameraReadyCheck && !_userStopped && _server?.isRemote != true) await _startStream();
     }
   }
 
@@ -1604,6 +1743,8 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   Future<void> _shoot({String? captureId, String? note}) async {
+    if (_recording) return; // 防御：录制中不拍照
+    _closeToolDock(); // 按快门即收起工具条,快门动画与构图不被浮钮遮挡
     final camera = _camera;
     // NOTE: no link check here — a flaky/offline network is exactly when the
     // queue matters; the shot lands on disk and uploads when we reconnect.
@@ -1755,6 +1896,256 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     return 'shot_${t.year}${two(t.month)}${two(t.day)}_${two(t.hour)}${two(t.minute)}${two(t.second)}.jpg';
   }
 
+  // ── 视频录制（1.3.7：长按快门 1.5s 开始 / 录制中点击快门停止）──────────
+
+  String _videoName() {
+    final t = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return 'vid_${t.year}${two(t.month)}${two(t.day)}_${two(t.hour)}${two(t.minute)}${two(t.second)}.mp4';
+  }
+
+  /// 录像时长 `mm:ss`（顶栏 REC / 快门上方提示 / 入队 toast 共用）。
+  String _fmtElapsed(Duration d) {
+    final s = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final m = s ~/ 60;
+    final sec = s % 60;
+    return '${m.toString().padLeft(2, '0')}:${sec.toString().padLeft(2, '0')}';
+  }
+
+  /// 长按快门 1.5 秒触发：按 `LensStore.videoQuality` 对应分辨率/码率录像。
+  /// 档位与当前 controller 不同则按目标 preset 重建相机；开录前必须停推流
+  /// （camera_android 开录会移除 imageStream surface）；录完由
+  /// [_restoreAfterRecording] 恢复默认 high 摄影档 + 录像前的推流意图。
+  Future<void> _startRecording() async {
+    if (_recording || _recordingBusy || _sending) return;
+    _closeToolDock();
+    if (!cameraReadyCheck) {
+      _toast(_autoClosed ? '已唤醒摄像头,再次长按开始录像' : '正在打开摄像头…');
+      if (!await _reviveFromAutoClose()) return;
+      return; // 本次只唤醒相机,下一次长按才开始录像
+    }
+    if (!mounted) return;
+    _recordingBusy = true;
+    setState(() => _holdingShutter = false);
+    _touchCamera();
+    final quality = widget.store.videoQuality;
+    final target = videoResolutionPreset(quality);
+    if (target != _activePreset) {
+      _cameraPresetOverride = target;
+      await _initCamera();
+      if (!mounted) return;
+      if (!cameraReadyCheck || _activePreset != target) {
+        _cameraPresetOverride = null;
+        _toast('切换录像分辨率失败');
+        _finishRecordingState();
+        if (cameraReadyCheck) await _initCamera();
+        return;
+      }
+    }
+    if (!mounted) return;
+    if (!_viewfinderVisible) {
+      // 切分辨率期间离开了取景页：不开始录像，复位并释放相机
+      _cameraPresetOverride = null;
+      _finishRecordingState();
+      _suspendCamera();
+      return;
+    }
+    _streamBeforeRecording = _streaming && !_hostPaused && !_userStopped;
+    await _stopStream();
+    if (!mounted) return;
+    if (!_viewfinderVisible) {
+      await _restoreAfterRecording();
+      _finishRecordingState();
+      _suspendCamera();
+      return;
+    }
+    final cam = _camera;
+    if (cam == null || !cam.value.isInitialized) {
+      await _restoreAfterRecording();
+      _finishRecordingState();
+      _toast('相机未就绪,无法开始录像');
+      return;
+    }
+    try {
+      await cam.startVideoRecording().timeout(const Duration(seconds: 6));
+    } catch (e) {
+      debugPrint('[lens-mate] startVideoRecording failed: $e');
+      _toast('录像启动失败');
+      await _restoreAfterRecording();
+      _finishRecordingState();
+      return;
+    }
+    if (!mounted) {
+      try {
+        final f = await cam.stopVideoRecording().timeout(const Duration(seconds: 3));
+        try {
+          await File(f.path).delete();
+        } catch (_) {}
+      } catch (_) {}
+      return;
+    }
+    if (!_viewfinderVisible) {
+      // 启动录像期间离开取景页：立即停录并丢弃临时文件，释放相机
+      try {
+        final f = await cam.stopVideoRecording().timeout(const Duration(seconds: 3));
+        try {
+          await File(f.path).delete();
+        } catch (_) {}
+      } catch (_) {}
+      _cameraPresetOverride = null;
+      _finishRecordingState();
+      unawaited(_releaseCamera());
+      return;
+    }
+    setState(() {
+      _recording = true;
+      _recordingBusy = false;
+      _holdingShutter = false;
+      _recordingStartedAt = DateTime.now();
+      _recordingElapsed = Duration.zero;
+      _recordingQuality = quality;
+    });
+    _recordingTicker?.cancel();
+    _recordingTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!_recording) return;
+      final started = _recordingStartedAt;
+      if (started == null) return;
+      final el = DateTime.now().difference(started);
+      if (mounted) setState(() => _recordingElapsed = el);
+      _touchCamera();
+      if (el.inSeconds >= maxVideoRecordSeconds) unawaited(_stopRecording());
+    });
+    _toast('开始录像');
+  }
+
+  Future<void> _stopRecording() async {
+    if (!_recording || _recordingBusy) return;
+    _recordingBusy = true;
+    if (mounted) setState(() {});
+    _recordingTicker?.cancel();
+    _recordingTicker = null;
+    final cam = _camera;
+    final started = _recordingStartedAt;
+    final quality = _recordingQuality;
+    final elapsed = started == null ? Duration.zero : DateTime.now().difference(started);
+    XFile? file;
+    try {
+      if (cam != null && cam.value.isInitialized) {
+        file = await cam.stopVideoRecording().timeout(const Duration(seconds: 10));
+      }
+    } catch (e) {
+      debugPrint('[lens-mate] stopVideoRecording failed: $e');
+    }
+    if (mounted) {
+      setState(() {
+        _recording = false;
+        _recordingStartedAt = null;
+        _recordingElapsed = Duration.zero;
+        _holdingShutter = false;
+      });
+    } else {
+      _recording = false;
+    }
+    await _restoreAfterRecording();
+    if (file == null) {
+      _toast('录像失败');
+      _finishRecordingState();
+      return;
+    }
+    try {
+      final f = File(file.path);
+      final len = await f.length();
+      if (elapsed.inMilliseconds < 500 || len < 4096) {
+        try {
+          await f.delete();
+        } catch (_) {}
+        _toast('录制时间太短,已丢弃');
+        _finishRecordingState();
+        return;
+      }
+      final limit = widget.store.maxVideoUploadBytes;
+      if (len > limit) {
+        try {
+          await f.delete();
+        } catch (_) {}
+        _toast('录像超过电脑端大小上限(${(limit / (1024 * 1024)).round()}MB)');
+        _finishRecordingState();
+        return;
+      }
+      await UploadQueue.instance.enqueueFile(
+        sourcePath: file.path,
+        name: _videoName(),
+        kind: 'video',
+        mediaType: 'video/mp4',
+        durationMs: elapsed.inMilliseconds,
+        quality: quality,
+      );
+      _toast('已加入上传队列(录像 ${_fmtElapsed(elapsed)})');
+    } catch (e) {
+      debugPrint('[lens-mate] video save/enqueue failed: $e');
+      _toast('录像保存失败');
+      try {
+        await File(file.path).delete();
+      } catch (_) {}
+    }
+    _finishRecordingState();
+  }
+
+  /// 录像收尾时的"真正可见"判定：取景页在前台且 App 处于 resumed。
+  /// 退后台（inactive/paused/hidden）时 _viewfinderVisible 仍可能为 true
+  /// （tab 没切、没有盖路由），不能据此在后台重建相机或跳过释放。
+  bool get _recordingVisible =>
+      _viewfinderVisible &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  /// 录像结束/失败后恢复默认摄影档（high）并按录像前的推流意图恢复推流。
+  Future<void> _restoreAfterRecording() async {
+    final wantStream = _streamBeforeRecording;
+    _streamBeforeRecording = false;
+    if (_cameraPresetOverride != null) {
+      _cameraPresetOverride = null;
+      if (mounted && _recordingVisible) {
+        await _initCamera();
+      }
+    }
+    if (wantStream &&
+        mounted &&
+        _recordingVisible &&
+        cameraReadyCheck &&
+        !_hostPaused &&
+        !_userStopped &&
+        !_recording &&
+        _server?.isRemote != true &&
+        !_streaming) {
+      await _startStream();
+    }
+  }
+
+  void _finishRecordingState() {
+    _recordingTicker?.cancel();
+    _recordingTicker = null;
+    if (mounted) {
+      setState(() {
+        _recordingBusy = false;
+        _recording = false;
+        _holdingShutter = false;
+        _recordingStartedAt = null;
+        _recordingElapsed = Duration.zero;
+      });
+    } else {
+      _recordingBusy = false;
+      _recording = false;
+    }
+    if (_releaseWhenRecordingEnds) {
+      _releaseWhenRecordingEnds = false;
+      _releaseFallback?.cancel();
+      _releaseFallback = null;
+      if (!_recordingVisible) {
+        unawaited(_releaseCamera());
+      }
+    }
+  }
+
   /// Pick one or more images from the gallery and queue them for upload.
   ///
   /// - Crop mode ON: a single continuous session — each image is cropped,
@@ -1765,6 +2156,10 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// Queueing (not sending) keeps the UI responsive and gives every picture
   /// the queue's retry/backoff behaviour for free.
   Future<void> _pickFromGallery() async {
+    if (_recording) {
+      _toast('录制中请先停止录像');
+      return;
+    }
     // Gallery picks bypass the armed handoff — the work chat only consumes
     // the SHUTTER's JPEG. An armed callback left alive here keeps the banner
     // up ("本次拍摄将发送到工作对话") while the photos take the gallery path,
@@ -1782,7 +2177,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
       final batchBytes = <Uint8List>[];
       final batchNames = <String>[];
       for (final f in files) {
-        var bytes = await f.readAsBytes();
+        var bytes = await readPickedBytes(f);
         if (bytes.length > maxBytes) bytes = await compute(_fit, _FitArgs(bytes, maxBytes, 4096));
         batchBytes.add(bytes);
         batchNames.add(_galleryName(f.name));
@@ -1813,7 +2208,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     // Crop OFF: queue the whole batch; the worker uploads serially in order.
     for (final f in files) {
       if (!mounted) return;
-      var bytes = await f.readAsBytes();
+      var bytes = await readPickedBytes(f);
       bytes = await _applyUploadQuality(bytes);
       await UploadQueue.instance.enqueue(bytes: bytes, name: _asJpegNameIfNeeded(_galleryName(f.name), bytes));
     }
@@ -1947,6 +2342,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _fpsTimer?.cancel();
     _idleTimer?.cancel();
     _focusHideTimer?.cancel();
+    _toolDockTimer?.cancel();
     // a toast mid-flight would otherwise linger on the next screen forever
     _toastEntry?.remove();
     _toastEntry = null;
@@ -1955,9 +2351,30 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _zoom.dispose();
     _cameraOpenRetry?.cancel();
     _releaseFallback?.cancel();
+    _recordingTicker?.cancel();
+    _recordingTicker = null;
     final cam = _camera;
     _camera = null;
-    if (cam != null) _abandonController(cam);
+    if (cam != null) {
+      if (_recording) {
+        // 录制中被销毁：先尽力停掉 MediaRecorder 并删掉临时文件，再丢弃
+        // controller（避免未收尾的录制器随相机 dispose 抛异常）。
+        _recording = false;
+        _recordingBusy = false;
+        _holdingShutter = false;
+        unawaited(() async {
+          try {
+            final f = await cam.stopVideoRecording().timeout(const Duration(seconds: 2));
+            try {
+              File(f.path).deleteSync();
+            } catch (_) {}
+          } catch (_) {}
+          _abandonController(cam);
+        }());
+      } else {
+        _abandonController(cam);
+      }
+    }
     // NOTE: _api is the shared long-lived client — closing it here would
     // kill the upload queue's in-flight requests. Never dispose it.
     super.dispose();
@@ -2128,6 +2545,53 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
                 overflow: TextOverflow.ellipsis,
               ),
             ),
+            // 1.3.7: 取景页顶栏也标出连接类型（远程(虚拟网) / 远程(未加密) / 远程）
+            if (s != null && s.typeLabel != null) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0x333B7CB5),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  s.typeLabel!,
+                  style: const TextStyle(fontSize: 10, color: Color(0xFF8FC1F0)),
+                ),
+              ),
+            ],
+            if (_recording) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0x33FF5252),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFFFF5252),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'REC ${_fmtElapsed(_recordingElapsed)}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFFFF5252),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(width: 10),
             // persistent push-state icon: streaming vs paused-by-host
             Icon(
@@ -2143,7 +2607,9 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                _hostPaused
+                _relayBlocked
+                    ? '经中继转发,已按「仅 P2P 直连」断开'
+                    : _hostPaused
                     ? '本设备仍可上传图片'
                     : _streaming
                         ? '预览中 ${_currentFps}fps'
@@ -2192,6 +2658,34 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
 
   Widget _disconnectedEmpty() {
     final connecting = _link == LensLinkState.connecting;
+    // 「仅 P2P 直连」：电脑端检测到经 EasyTier 中继转发而断开（close 4009）。
+    // 不是网络故障——自动重连循环仍在跑，打洞直连一恢复就接回。
+    if (_relayBlocked && !connecting) {
+      return Stack(
+        children: [
+          const BackgroundArt(widthFactor: 0.45),
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.link_off, color: Colors.orangeAccent, size: 42),
+                  const SizedBox(height: 12),
+                  const Text('未直连：经中继已断开', style: TextStyle(color: Colors.white, fontSize: 16)),
+                  const SizedBox(height: 10),
+                  const Text(
+                    '电脑端检测到当前连接经中继转发,已按「仅 P2P 直连」设置断开。\n等待打洞直连恢复后会自动重连;也可到 设置 → 连接与配对 关闭该限制。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white54, fontSize: 12, height: 1.6),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     // token rejected (receiver device table reset) → the only way out is
     // re-pairing; generic network advice would send the user in circles
     if (_authFailed && !connecting) {
@@ -2396,6 +2890,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   Future<void> _cycleFlash() async {
+    if (_recording) return; // 录制中不改闪光灯模式
     final next = switch (_flash) {
       FlashMode.off => FlashMode.auto,
       FlashMode.auto => FlashMode.torch,
@@ -2430,6 +2925,11 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   /// desired state; zoom range and flash are re-read by [_initCamera]).
   /// Returns whether the direction is now live; answers [reqId] when given.
   Future<bool> _switchLens(CameraLensDirection dir, {String? reqId}) async {
+    if (_recording) {
+      _toast('录制中无法切换镜头');
+      _socket?.reportLens(reqId, ok: false, reason: '录制中');
+      return false;
+    }
     await _ensureDirections();
     if (!_availableDirections.contains(dir)) {
       final name = dir == CameraLensDirection.front ? '前置' : '后置';
@@ -2562,6 +3062,184 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
     _camera?.setZoomLevel(z).catchError((_) {});
   }
 
+  // ── 收纳工具条（拍摄设置快捷入口）──────────────────────────────────────
+  // 右上角原来竖排的「闪光灯 / 前后置」与新增的「上传画质」收进一个触发
+  // 钮：点一下向左水平展开一排（触发钮留在最右），再点触发钮 / 点画面 /
+  // 按快门 / 离开页面 / 5 秒无操作收起。「电脑端收到图片后…」保持原样，
+  // 不进收纳。
+
+  /// 右上角按钮列（wide / 窄屏共用）：队列角标 → 收纳工具条 → 电脑端设置
+  /// → 变焦条。
+  Widget _topRightColumn() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _queueBadgeContent(),
+        const SizedBox(height: 8),
+        _toolDockRow(),
+        const SizedBox(height: 8),
+        _hostSettingsButton(),
+        _zoomPill(),
+      ],
+    );
+  }
+
+  /// 收纳行：收起时只有触发钮；展开时向左生长 [画质][闪光灯][翻转]。
+  /// AnimatedSize 负责宽度过渡（右对齐，按钮列整体贴右缘不动）。
+  Widget _toolDockRow() {
+    final hasLens = _availableDirections.length >= 2;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.centerRight,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_toolDockOpen) ...[
+            _qualityButton(),
+            const SizedBox(width: 8),
+            _flashButton(),
+            if (hasLens) ...[
+              const SizedBox(width: 8),
+              _lensButton(),
+            ],
+            const SizedBox(width: 8),
+          ],
+          _cameraCircleButton(
+            icon: _toolDockOpen ? Icons.close : Icons.tune,
+            active: _toolDockOpen,
+            onTap: _toggleToolDock,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 上传画质快捷钮：钮面显示当前档位单字（原/高/中/低/极）；点开底部
+  /// 弹层与设置页同一份档位表，选中立即写 store——下一次快门就用新档。
+  Widget _qualityButton() {
+    final entry = uploadQualityEntry(widget.store.uploadQuality);
+    return _cameraCircleButton(
+      icon: Icons.photo_size_select_large,
+      onTap: _pickUploadQualityFromDock,
+      child: Text(
+        entry.$2.substring(0, 1),
+        style: const TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
+          color: Colors.white,
+        ),
+      ),
+    );
+  }
+
+  void _toggleToolDock() {
+    if (_recording) return; // 录制中不收展工具条
+    _toolDockTimer?.cancel();
+    final next = !_toolDockOpen;
+    setState(() => _toolDockOpen = next);
+    if (next) {
+      _toolDockTimer = Timer(const Duration(seconds: 5), () {
+        _toolDockTimer = null;
+        if (mounted && _toolDockOpen) setState(() => _toolDockOpen = false);
+      });
+    }
+  }
+
+  void _closeToolDock() {
+    _toolDockTimer?.cancel();
+    _toolDockTimer = null;
+    if (_toolDockOpen && mounted) setState(() => _toolDockOpen = false);
+  }
+
+  /// 取景页的「上传画质」快捷选择——与设置页同一份档位/说明（深色底适配
+  /// 相机页）。选中即落盘；拍照链路每次 _shoot 都重读 store，无需重开相机。
+  Future<void> _pickUploadQualityFromDock() async {
+    if (_recording) return;
+    _toolDockTimer?.cancel();
+    _toolDockTimer = null;
+    _touchCamera();
+    final current = widget.store.uploadQuality;
+    final c = PLColors.of(context);
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Container(
+          decoration: BoxDecoration(
+            color: c.containerBg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(22)),
+            border: Border(top: BorderSide(color: c.divider)),
+          ),
+          padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: c.textDisabled,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '上传画质',
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                '控制拍照上传到电脑的图片尺寸；与 设置 → 拍摄与上传 同一档位',
+                style: TextStyle(fontSize: 12, color: c.textTertiary),
+              ),
+              const SizedBox(height: 6),
+              for (final e in uploadQualityOptions)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    current == e.$1
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    color: current == e.$1 ? c.accent : c.textDisabled,
+                  ),
+                  title: Text(
+                    e.$2,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w500,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  subtitle: Text(
+                    e.$3,
+                    style: TextStyle(fontSize: 12, color: c.textTertiary),
+                  ),
+                  onTap: () => Navigator.pop(ctx, e.$1),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    _closeToolDock(); // 选完（或取消）回画面时工具条已收起
+    if (picked == null || picked == current) return;
+    await widget.store.setUploadQuality(picked);
+    if (!mounted) return;
+    setState(() {}); // 钮面单字立即更新
+    _toast('上传画质：${uploadQualityEntry(picked).$2}');
+  }
+
   /// Top-right flash toggle: off → auto → torch. Torch lights up amber.
   Widget _flashButton() {
     return _cameraCircleButton(
@@ -2580,6 +3258,7 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
   }
 
   Future<void> _openHostCaptureSheet() async {
+    if (_recording) return;
     final server = _server;
     if (server == null) return;
     _touchCamera();
@@ -2695,8 +3374,18 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
         // hide timer only owns the tap-focus indicator, not this badge — it
         // disappears when the lock is released (refocus tap clears _focusLocked)
         if (_focusLocked) _focusLockBanner(),
-        // top-right column: queue badge → flash toggle → lens switch → zoom
-        // pill, stacked in ONE Positioned so they never overlap each other.
+        // 展开工具条时，画面先有一层"点外部收起"的透明层（在按钮列下方，
+        // 不挡按钮）；展开态第一下点画面是收起而非对焦，符合弹出层惯例。
+        if (_toolDockOpen)
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _closeToolDock,
+            ),
+          ),
+        // top-right column: queue badge → tool dock(画质/闪光灯/翻转) →
+        // host settings → zoom pill, stacked in ONE Positioned so they never
+        // overlap each other.
         // R2-03: 横宽分支改为右缘垂直居中（StackFit.expand 下 Align 占满全
         // 层），避免贴顶撞状态元素；窄屏保持贴顶原样。
         if (wide)
@@ -2704,44 +3393,14 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
             alignment: Alignment.centerRight,
             child: Padding(
               padding: const EdgeInsets.only(right: 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _queueBadgeContent(),
-                  const SizedBox(height: 8),
-                  _flashButton(),
-                  const SizedBox(height: 8),
-                  if (_availableDirections.length >= 2) ...[
-                    _lensButton(),
-                    const SizedBox(height: 8),
-                  ],
-                  _hostSettingsButton(),
-                  _zoomPill(),
-                ],
-              ),
+              child: _topRightColumn(),
             ),
           )
         else
           Positioned(
             top: 12,
             right: 12,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _queueBadgeContent(),
-                const SizedBox(height: 8),
-                _flashButton(),
-                const SizedBox(height: 8),
-                if (_availableDirections.length >= 2) ...[
-                  _lensButton(),
-                  const SizedBox(height: 8),
-                ],
-                _hostSettingsButton(),
-                _zoomPill(),
-              ],
-            ),
+            child: _topRightColumn(),
           ),
       ],
     );
@@ -2801,65 +3460,133 @@ class _ViewfinderScreenState extends State<ViewfinderScreen>
           colors: [Colors.transparent, Colors.black87],
         ),
       ),
-      child: Row(
-        mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      child: Stack(
+        clipBehavior: Clip.none,
         children: [
-          _chromeButton(
-            compact: compact,
-            rotate: rotate,
-            icon: Icons.photo_library_outlined,
-            label: '相册',
-            onTap: _pickFromGallery,
-          ),
-          if (gap != null) gap,
-          _chromeButton(
-            compact: compact,
-            rotate: rotate,
-            icon: _cropBeforeSend ? Icons.crop : Icons.crop_free,
-            label: _cropBeforeSend ? '编辑开启' : '编辑关闭',
-            // 开启态用相机橙提醒(与闪光灯/对焦锁同一色语),关闭态保持原样
-            active: _cropBeforeSend,
-            onTap: () => setState(() => _cropBeforeSend = !_cropBeforeSend),
-          ),
-          if (gap != null) gap,
-          GestureDetector(
-            onTap: !_sending ? _shutterTap : null,
-            child: Container(
-              width: shutter,
-              height: shutter,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white, width: compact ? 3 : 4),
+          Row(
+            mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              _chromeButton(
+                compact: compact,
+                rotate: rotate,
+                icon: Icons.photo_library_outlined,
+                label: '相册',
+                onTap: _pickFromGallery,
               ),
-              child: Padding(
-                padding: EdgeInsets.all(compact ? 4 : 6),
-                child: _sending
-                    ? const CircularProgressIndicator(color: Colors.white)
-                    : Container(
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: Colors.white,
-                        ),
-                      ),
+              if (gap != null) gap,
+              _chromeButton(
+                compact: compact,
+                rotate: rotate,
+                icon: _cropBeforeSend ? Icons.crop : Icons.crop_free,
+                label: _cropBeforeSend ? '编辑开启' : '编辑关闭',
+                // 开启态用相机橙提醒(与闪光灯/对焦锁同一色语),关闭态保持原样
+                active: _cropBeforeSend,
+                onTap: () => setState(() => _cropBeforeSend = !_cropBeforeSend),
+              ),
+              if (gap != null) gap,
+              _ShutterButton(
+                recording: _recording,
+                busy: _sending || _recordingBusy,
+                size: shutter,
+                compact: compact,
+                onTap: () {
+                  if (_recording) {
+                    _stopRecording();
+                  } else {
+                    _shutterTap();
+                  }
+                },
+                onLongPress: _startRecording,
+                onHoldStart: () {
+                  if (mounted && !_holdingShutter) {
+                    setState(() => _holdingShutter = true);
+                  }
+                },
+                onHoldCancel: () {
+                  if (mounted && _holdingShutter) {
+                    setState(() => _holdingShutter = false);
+                  }
+                },
+              ),
+              if (gap != null) gap,
+              _chromeButton(
+                compact: compact,
+                rotate: rotate,
+                icon: _streaming ? Icons.videocam : Icons.videocam_off_outlined,
+                label: _streaming ? '停止预览' : '启动预览',
+                onTap: _previewTap,
+              ),
+              if (gap != null) gap,
+              _chromeButton(
+                compact: compact,
+                rotate: rotate,
+                icon: Icons.cast_connected,
+                label: '设为主机',
+                onTap: _socket != null ? _makeMainTap : null,
+              ),
+            ],
+          ),
+          // 提示 pill 叠在快门 Row 上方（clipBehavior: none，不占布局高度）：
+          // 按住/录制状态切换时快门栏不上下跳动，手指下的快门圆位置稳定。
+          if (_recording || _holdingShutter)
+            Positioned(
+              top: -36,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: _recording ? _recordingPill() : _holdHintPill(),
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  /// 按住快门中（长按进度推进期间）的提示 pill：教用户继续按满 1.5 秒。
+  Widget _holdHintPill() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xCC000000),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0x66FF5252)),
+      ),
+      child: const Text(
+        '继续按住 1.5 秒开始录像…',
+        style: TextStyle(fontSize: 11, color: Colors.white, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
+  /// 录制中快门上方提示：红色倒计时 + 操作指引。
+  Widget _recordingPill() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xCC000000),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0x66FF5252)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: const BoxDecoration(
+              color: Color(0xFFFF5252),
+              shape: BoxShape.circle,
+            ),
           ),
-          if (gap != null) gap,
-          _chromeButton(
-            compact: compact,
-            rotate: rotate,
-            icon: _streaming ? Icons.videocam : Icons.videocam_off_outlined,
-            label: _streaming ? '停止预览' : '启动预览',
-            onTap: _previewTap,
-          ),
-          if (gap != null) gap,
-          _chromeButton(
-            compact: compact,
-            rotate: rotate,
-            icon: Icons.cast_connected,
-            label: '设为主机',
-            onTap: _socket != null ? _makeMainTap : null,
+          const SizedBox(width: 6),
+          Text(
+            '正在录制 ${_fmtElapsed(_recordingElapsed)} · 点击快门停止',
+            style: const TextStyle(
+              fontSize: 11,
+              color: Color(0xFFFF5252),
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ],
       ),
@@ -3483,6 +4210,210 @@ class _HostDirPickerState extends State<_HostDirPicker> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 快门按钮（1.3.7 录像）：轻点拍照，按住 ≥1.5 秒开始录像，录制中轻点停止。
+///
+/// 用 Listener 自管指针状态，不走手势竞技场——LongPressGestureRecognizer
+/// 的 500ms 长按阈值与 tap 竞争会把 <1.5s 的按压误判成拍照，无法表达
+/// 「按满 1.5 秒才开录；<1.5s 松手：<400ms 视为轻点拍照、400ms~1.5s 不触发」。
+/// 按住进度（_hold 0→1，1.5s）画在外圈上；onHoldStart/onHoldCancel 联动
+/// chromeBar 顶部的「继续按住」提示 pill。
+class _ShutterButton extends StatefulWidget {
+  final bool recording;
+  final bool busy;
+  final double size;
+  final bool compact;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final VoidCallback? onHoldStart;
+  final VoidCallback? onHoldCancel;
+
+  const _ShutterButton({
+    required this.recording,
+    required this.busy,
+    required this.size,
+    required this.compact,
+    required this.onTap,
+    required this.onLongPress,
+    this.onHoldStart,
+    this.onHoldCancel,
+  });
+
+  @override
+  State<_ShutterButton> createState() => _ShutterButtonState();
+}
+
+class _ShutterButtonState extends State<_ShutterButton> with SingleTickerProviderStateMixin {
+  static const int _holdMs = 1500;
+  static const int _tapMaxMs = 400;
+  static const Color _recordColor = Color(0xFFFF5252);
+
+  late final AnimationController _hold = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: _holdMs),
+  );
+
+  Timer? _timer;
+  bool _fired = false; // 本次按压已触发长按（开始录像）
+  bool _downRecording = false; // 按下时处于录制态 → 抬起即停止录像
+  bool _holdNotified = false; // 已通知父级 onHoldStart（需配对 onHoldCancel）
+  int? _pointer;
+  DateTime? _downAt;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _hold.dispose();
+    super.dispose();
+  }
+
+  void _notifyHoldCancel() {
+    if (!_holdNotified) return;
+    _holdNotified = false;
+    widget.onHoldCancel?.call();
+  }
+
+  void _resetHold() {
+    _timer?.cancel();
+    _timer = null;
+    _fired = false;
+    _hold.stop();
+    _hold.value = 0;
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    if (widget.busy) return; // busy：全部忽略
+    if (_pointer != null) return; // 已跟踪一根手指
+    _pointer = e.pointer;
+    _downAt = DateTime.now();
+    _fired = false;
+    if (widget.recording) {
+      // 录制态：按下什么也不做，抬起触发 onTap（停止录像）
+      _downRecording = true;
+      _hold.stop();
+      _hold.value = 0;
+      return;
+    }
+    _downRecording = false;
+    _hold.forward(from: 0);
+    _timer?.cancel();
+    _timer = Timer(const Duration(milliseconds: _holdMs), _onHoldFired);
+    _holdNotified = true;
+    widget.onHoldStart?.call();
+  }
+
+  void _onHoldFired() {
+    if (!mounted || _fired) return;
+    _fired = true;
+    _timer = null;
+    HapticFeedback.mediumImpact();
+    widget.onLongPress();
+  }
+
+  void _onPointerUp(PointerUpEvent e) {
+    if (_pointer != e.pointer) return;
+    final wasFired = _fired;
+    final downRecording = _downRecording;
+    final downAt = _downAt;
+    final busy = widget.busy;
+    _pointer = null;
+    _downRecording = false;
+    _downAt = null;
+    _resetHold();
+    _notifyHoldCancel();
+    if (busy) return; // 启停录制进行中：忽略抬起（启动录像的那根手指不得立刻停录）
+    if (downRecording) {
+      if (!wasFired && widget.recording) widget.onTap();
+      return;
+    }
+    if (wasFired) return; // 长按已触发录像：只复位，不再当作拍照
+    final heldMs = downAt == null ? 0 : DateTime.now().difference(downAt).inMilliseconds;
+    if (heldMs < _tapMaxMs) widget.onTap();
+  }
+
+  void _onPointerCancel(PointerCancelEvent e) {
+    if (_pointer != e.pointer) return;
+    _pointer = null;
+    _downRecording = false;
+    _downAt = null;
+    _resetHold();
+    _notifyHoldCancel();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final recording = widget.recording;
+    final busy = widget.busy;
+    final size = widget.size;
+    final ringColor = recording && !busy ? _recordColor : Colors.white;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: _onPointerDown,
+      onPointerUp: _onPointerUp,
+      onPointerCancel: _onPointerCancel,
+      child: Semantics(
+        button: true,
+        label: recording ? '停止录像' : '拍照,长按录像',
+        child: SizedBox(
+          width: size,
+          height: size,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: size,
+                height: size,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: ringColor, width: widget.compact ? 3 : 4),
+                ),
+                child: Padding(
+                  padding: EdgeInsets.all(widget.compact ? 4 : 6),
+                  child: busy
+                      ? const CircularProgressIndicator(color: Colors.white)
+                      : recording
+                          ? Center(
+                              child: Container(
+                                width: 26,
+                                height: 26,
+                                decoration: BoxDecoration(
+                                  color: _recordColor,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                              ),
+                            )
+                          : Container(
+                              decoration: const BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: Colors.white,
+                              ),
+                            ),
+                ),
+              ),
+              AnimatedBuilder(
+                animation: _hold,
+                builder: (_, __) {
+                  final v = _hold.value;
+                  if (v <= 0 || v >= 1 || recording || busy) return const SizedBox.shrink();
+                  return SizedBox(
+                    width: size,
+                    height: size,
+                    child: CircularProgressIndicator(
+                      value: v,
+                      strokeWidth: 3,
+                      color: _recordColor,
+                      backgroundColor: const Color(0x33FF5252),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );

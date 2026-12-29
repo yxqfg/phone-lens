@@ -1,13 +1,13 @@
 # PhoneLens —— 手机拍照直连 DeepSeek Harness
 
-> 手机拍照 / 实时取景，一键送达本机 **dsh** 会话，成为模型可直接消费的图片输入；模型也能反过来调用手机相机（默认逐次审批）。
+> 手机拍照 / 录像 / 实时取景，一键送达本机 **dsh** 会话，成为模型可直接消费的图片输入；模型也能反过来调用手机相机（默认逐次审批）。
 
 ![](assets/screenshots/hero-overlay.png)
 
 - **主机插件**（`packages/phone-lens`）：dsh 双面插件——host 半边是 Node HTTP + WebSocket 接收服务，client 半边在 Web UI 右下角挂悬浮取景小窗
-- **手机 App**（`packages/app`）：Flutter / Android，扫码配对、实时取景、拍照上传
+- **手机 App**（`packages/app`）：Flutter / Android，扫码配对、实时取景、拍照与录像上传
 
-链路为局域网 HTTP/WebSocket，扫码一次性配对；USB 网络共享复用同一协议。支持 dsh Web 与 dsh 0.2.0 桌面端。
+链路为局域网 HTTP/WebSocket，扫码一次性配对；USB 网络共享复用同一协议。支持 dsh Web 与 dsh 0.4.0 桌面端（同时兼容 0.2.x / 0.3.x）。
 
 ---
 
@@ -35,7 +35,12 @@
 ![](assets/screenshots/delivery-modes.png)
 
 - **上传队列**：拍照与上传解耦，断网时照片进后台队列不丢片，网络恢复自动续传；队列页可查看进度、逐张取消、失败重试
-- **上传画质三档**：高 / 中 / 低
+- **上传画质五档**：原图 / 高 / 中(默认) / 低 / 极低
+- **视频录制**：取景页长按快门 1.5 秒开始录像（进度环 + 提示），再点快门停止，最长 60 秒；视频画质 360P / 720P / 1080P 可选；录像只保存到电脑端保存目录，历史记录页支持用其他应用打开 / 保存相册
+- **远程连接（实验，默认关闭）**：支持扫码(v2)或手动输入 `https://域名:443:配对码` / `[IPv6地址]:端口:配对码` 连接远程 host（需电脑端配置反向代理 / 隧道或虚拟局域网）；与局域网连接严格隔离、互不影响；远程模式不推流预览
+- **IPv6 公网直连**：电脑端有全局 IPv6 时自动发现并生成远程 v2 配对码（配置 `remote.enabled: true` + `remote.host: '::'` 即可，自动码走 http 仅建议实验/可信网络；公网长期使用建议域名 + TLS 反代并填 `remote.publicHost`）
+- **虚拟网 / 远程配对码（EasyTier）**：电脑端接入 EasyTier 等虚拟网时，终端与 Web 面板额外显示一张「虚拟网 / 远程配对码」；手机接入同一虚拟网并开启「远程连接(实验)」后直接扫码即可（无需手输 IP + 8 位码），走远程策略不推流预览
+- **仅 P2P 直连（默认开启）**：`设置 → 连接与配对 → 仅 P2P 直连（避免中转流量）`；电脑端通过 EasyTier（`easytier-cli`）检测到手机是 P2P 直连还是经中继转发——经中继时自动断开并提示，打洞直连恢复后自动重连；局域网/域名直连不受影响
 - **照片加工**：裁剪、90° 旋转、画笔标注、马赛克
 
 ![](assets/screenshots/crop-pen-mosaic.png)
@@ -47,7 +52,7 @@
 
 - **心跳保活**：双端互唤醒心跳，自动识别半开连接并重连
 - **空闲自动关相机**：默认 5 分钟，可调 1 / 5 / 30 / 永不；再点快门首击唤醒、二击拍摄
-- **发送历史三档**（仅上传 / 留档 / 不留痕迹）+ 可选自动清理
+- **发送历史三档**（仅上传 / 图片与视频留档 / 不留痕迹）+ 可选自动清理
 - **App 内检查更新**（Gitee / GitHub 双源），有新版时设置页亮角标
 
 ![](assets/screenshots/settings-hub.png)
@@ -166,10 +171,13 @@ flutter run           # 或 flutter build apk --release
 
 ## 🛡️ 安全要点
 
-- 回环（127.0.0.1）免鉴权；非回环必须设备 token（配对签发，只存 SHA-256）
-- 配对码一次性 + TTL，签发即焚；`/ws/view`、`/view.html`、`/qr*` 仅回环
-- 上传白名单 JPEG/PNG，双验 Content-Type + magic bytes，≤10MB（可配）
-- 模型相机工具默认逐次审批；安全披露方式见 [SECURITY.md](SECURITY.md)
+- **安全要点**
+  - 回环（127.0.0.1）免鉴权；非回环必须设备 token（配对签发，只存 SHA-256）
+  - 配对码一次性 + TTL，签发即焚；`/ws/view`、`/view.html`、`/qr*` 仅回环
+  - 上传白名单 JPEG/PNG，双验 Content-Type + magic bytes，≤10MB（可配）；视频走独立的 `POST /upload-video`（MP4 校验、独立大小上限默认 100MB、只写保存目录）
+  - 远程接入面 `remote.enabled` 默认关闭：独立监听端口（默认 8792，只绑 127.0.0.1 供反代/隧道）、域名 Host 白名单、**不享有 loopback 特权**、不暴露 `/qr*` 等本机路由
+  - 「仅 P2P 直连」守卫（`p2pGuard`，默认开启但只对带 `X-LM-P2P-Only: 1` / `p2pOnly=1` 标记的新版 App 生效）：host 调 `easytier-cli -o json peer` 读 `cost`（`p2p`/`Local` 放行，`relay(N)`/`ring` 拒绝，HTTP 503 `P2P_RELAY_BLOCKED` / WS close 4009）；旧客户端零影响
+  - 模型相机工具默认逐次审批；安全披露方式见 [SECURITY.md](SECURITY.md)
 
 ## 📄 许可
 
@@ -177,4 +185,4 @@ flutter run           # 或 flutter build apk --release
 
 ## 🏷️ 版本
 
-当前 `v1.1.0`，详见 [CHANGELOG.md](CHANGELOG.md)。
+当前 `v1.4.0`，详见 [CHANGELOG.md](CHANGELOG.md)。

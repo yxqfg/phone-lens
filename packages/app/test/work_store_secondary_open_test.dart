@@ -1,14 +1,14 @@
-// 需求 A4 问题 2(store 层):次级输出**不再折叠**。
-// 用户拍板:只有思考链和工具调用流才折叠;次级输出直接列在主折叠里面
-// (只能被最大的主折叠折叠隐藏),默认内置窗口滑动查看。
+// 需求 A4 问题 2 + 1.3.8 修正:过程块与次级输出是两个类型,但**都可折叠**
+// (默认收起、各有展开态)。次级输出是输出的一部分:展开后由 UI 按
+// Markdown/LaTeX 渲染,思考链保持纯文本;折叠态不构建内容。
 //
 // 断言口径:
-// · 数据结构上「过程块(可折叠)」与「次级输出(不可折叠)」是两个类型;
+// · 数据结构上「过程块」与「次级输出」是两个类型;
 // · 次级输出仍按 data.step 分段,顺序与过程块交替不变
 //   (过程块Ⅰ → 次级输出Ⅰ → 过程块Ⅱ → 次级输出Ⅱ … → 主输出);
-// · 次级输出保留自身流式能力(不因不再折叠而回退);
-// · 次级输出没有展开态:读写块展开态一律 no-op;
-// · 主折叠收起只复位过程块的折叠态(次级输出随主折叠整体隐藏);
+// · 次级输出保留自身流式能力;
+// · 次级输出有展开态:setBlockExpanded / isBlockExpanded 对 s* 可写可读;
+// · 主折叠收起复位所有块(含次级输出)的折叠态;
 // · 内容完整、顺序正确(渲染侧的滑动窗口高度由 UI 决定,数据层只保证这三点)。
 import 'package:flutter_test/flutter_test.dart';
 
@@ -118,18 +118,28 @@ void main() {
     expect((g.segments[1] as WorkSecondaryOutput).synthetic, isFalse);
   });
 
-  test('② 次级输出没有展开态:读写一律 no-op', () {
+  test('② 两个类型都有展开态:过程块与次级输出 s* 都可写可读', () {
     work.sendSinkForTest = (_) {};
     work.subscribe('S');
-    work.setBlockExpanded('t1', 's1', true);
     expect(
       work.isBlockExpanded('t1', 's1'),
       isFalse,
-      reason: '次级输出不可折叠 → 写入被忽略,读出恒 false',
+      reason: '次级输出默认收起',
     );
-    // 过程块照旧可折叠(只有思考链与工具流才折叠)
+    work.setBlockExpanded('t1', 's1', true);
+    expect(
+      work.isBlockExpanded('t1', 's1'),
+      isTrue,
+      reason: '次级输出可折叠 → setBlockExpanded 写入展开态',
+    );
+    work.setBlockExpanded('t1', 's1', false);
+    expect(work.isBlockExpanded('t1', 's1'), isFalse);
+    // 过程块照旧可折叠
     work.setBlockExpanded('t1', 'p1', true);
     expect(work.isBlockExpanded('t1', 'p1'), isTrue);
+    // 未知 id 仍忽略
+    work.setBlockExpanded('t1', 'x1', true);
+    expect(work.isBlockExpanded('t1', 'x1'), isFalse);
   });
 
   test('③ 交替顺序:过程块Ⅰ → 次级输出Ⅰ → 过程块Ⅱ → 次级输出Ⅱ', () {
@@ -207,7 +217,7 @@ void main() {
     expect(s.synthetic, isTrue, reason: 'durable 正文未到');
   });
 
-  test('⑤ 主折叠收起只复位过程块;次级输出随主折叠整体隐藏', () {
+  test('⑤ 主折叠收起复位所有块(过程块 + 次级输出);内容数据仍在', () {
     work.sendSinkForTest = (_) {};
     work.subscribe('S');
     ingest(1, 'turn/start', {'turn': 1});
@@ -216,16 +226,23 @@ void main() {
 
     work.setTurnExpanded('t1', true);
     work.setBlockExpanded('t1', 'p1', true);
+    work.setBlockExpanded('t1', 's1', true);
     expect(work.isBlockExpanded('t1', 'p1'), isTrue);
+    expect(work.isBlockExpanded('t1', 's1'), isTrue);
 
-    // 主折叠收起 → 过程块折叠态复位
+    // 主折叠收起 → 两块折叠态都复位
     work.setTurnExpanded('t1', false);
     expect(
       work.isBlockExpanded('t1', 'p1'),
       isFalse,
-      reason: '主折叠收起 → 所有次级折叠(过程块)自动复位为收起',
+      reason: '主折叠收起 → 过程块自动复位为收起',
     );
-    // 次级输出内容不因主折叠收起而丢失(只是被主折叠隐藏)
+    expect(
+      work.isBlockExpanded('t1', 's1'),
+      isFalse,
+      reason: '主折叠收起 → 次级输出块展开态同样复位为收起',
+    );
+    // 次级输出内容不因主折叠收起而丢失(只是随主折叠整体隐藏)
     final s = groupOf('t1').segments.whereType<WorkSecondaryOutput>().single;
     expect(s.rows.single.text, '步骤一叙述', reason: '数据层内容仍在');
   });

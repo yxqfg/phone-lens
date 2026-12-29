@@ -13,6 +13,7 @@ import { WebSocketServer } from "ws";
 import QRCode from "qrcode";
 import { fileURLToPath } from "node:url";
 import { isIP } from "node:net";
+import { execFile } from "node:child_process";
 import { env } from "node:process";
 
 //#region src/config.ts
@@ -40,6 +41,8 @@ function normalizeConfig(raw) {
 	const pairing = r.pairing ?? {};
 	const preview = r.preview ?? {};
 	const target = r.target ?? {};
+	const remote = r.remote ?? {};
+	const p2pGuard = r.p2pGuard ?? {};
 	const app = r.app ?? {};
 	const GITHUB_APK = "https://github.com/yxqfg/phone-lens/releases/latest/download/app-release.apk";
 	const giteeUrl = typeof app.giteeUrl === "string" && app.giteeUrl ? app.giteeUrl : GITEE_APK_DEFAULT;
@@ -51,11 +54,15 @@ function normalizeConfig(raw) {
 		},
 		limits: {
 			maxUploadBytes: positiveInt(limits.maxUploadBytes, 10 * 1024 * 1024),
+			maxVideoUploadBytes: positiveInt(limits.maxVideoUploadBytes, 100 * 1024 * 1024),
 			allowedTypes: allowed && allowed.length > 0 ? allowed : ["image/jpeg", "image/png"],
 			previewFrameMaxBytes: positiveInt(limits.previewFrameMaxBytes, 512 * 1024),
 			maxStoredUploads: positiveInt(limits.maxStoredUploads, 200)
 		},
-		pairing: { codeTtlMs: positiveInt(pairing.codeTtlMs, 15 * 60 * 1e3) },
+		pairing: {
+			codeTtlMs: positiveInt(pairing.codeTtlMs, 15 * 60 * 1e3),
+			extraHosts: Array.isArray(pairing.extraHosts) ? pairing.extraHosts.filter((h) => typeof h === "string").map((h) => h.trim()).filter((h) => h.length > 0) : []
+		},
 		preview: {
 			maxWidth: positiveInt(preview.maxWidth, 854),
 			maxHeight: positiveInt(preview.maxHeight, 480),
@@ -66,6 +73,22 @@ function normalizeConfig(raw) {
 			mode: target.mode === "pinned" ? "pinned" : "latest",
 			pinnedSessionId: typeof target.pinnedSessionId === "string" && target.pinnedSessionId ? target.pinnedSessionId : null
 		},
+		remote: {
+			enabled: remote.enabled === true,
+			host: typeof remote.host === "string" && remote.host ? remote.host : "127.0.0.1",
+			port: positiveInt(remote.port, 8792),
+			publicHost: typeof remote.publicHost === "string" ? remote.publicHost.trim() : "",
+			publicPort: nonNegativeInt(remote.publicPort, 0),
+			scheme: remote.scheme === "http" ? "http" : "https",
+			hostAllowlist: Array.isArray(remote.hostAllowlist) ? remote.hostAllowlist.filter((h) => typeof h === "string").map((h) => h.trim().toLowerCase()).filter((h) => h.length > 0) : [],
+			trustProxy: remote.trustProxy === true
+		},
+		p2pGuard: {
+			enabled: p2pGuard.enabled !== false,
+			cliPath: typeof p2pGuard.cliPath === "string" && p2pGuard.cliPath.trim() ? p2pGuard.cliPath.trim() : "easytier-cli",
+			rpcPortal: typeof p2pGuard.rpcPortal === "string" && p2pGuard.rpcPortal.trim() ? p2pGuard.rpcPortal.trim() : "127.0.0.1:15888",
+			intervalMs: typeof p2pGuard.intervalMs === "number" && Number.isFinite(p2pGuard.intervalMs) ? Math.max(500, Math.floor(p2pGuard.intervalMs)) : 3e3
+		},
 		app: {
 			giteeUrl,
 			githubUrl: typeof app.githubUrl === "string" && app.githubUrl ? app.githubUrl : GITHUB_APK,
@@ -75,6 +98,9 @@ function normalizeConfig(raw) {
 }
 function positiveInt(value, fallback) {
 	return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+function nonNegativeInt(value, fallback) {
+	return Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 function clampInt(value, min, max, fallback) {
 	if (!Number.isInteger(value)) return fallback;
@@ -395,6 +421,7 @@ const ERROR_CODES = {
 	LOOPBACK_ONLY: "LOOPBACK_ONLY",
 	BAD_HOST: "BAD_HOST",
 	BAD_REQUEST: "BAD_REQUEST",
+	P2P_RELAY_BLOCKED: "P2P_RELAY_BLOCKED",
 	INTERNAL: "INTERNAL"
 };
 
@@ -544,6 +571,18 @@ function magicMatches(mediaType, head) {
 	if (mediaType === "image/jpeg") return head.length >= 3 && head[0] === 255 && head[1] === 216 && head[2] === 255;
 	if (mediaType === "image/png") return head.length >= 4 && head[0] === 137 && head[1] === 80 && head[2] === 78 && head[3] === 71;
 	return false;
+}
+/**
+
+* MP4 container sniff (1.3.7, POST /upload-video): an ISOBMFF file starts with
+
+* a box whose 4-byte big-endian size is followed by the `ftyp` box type.
+
+* Enforced on top of the declared Content-Type, never instead of it.
+
+*/
+function isMp4(buf) {
+	return buf.length >= 12 && buf.toString("latin1", 4, 8) === "ftyp";
 }
 /**
 
@@ -702,6 +741,129 @@ function lanAddresses() {
 }
 /**
 
+* 本机全局 IPv6(Global Unicast 2000::/3,排除 link-local fe80::/10、
+
+* ULA fc00::/7、回环、IPv4 映射 ::ffff:)。用于 1.3.7 远程 IPv6 自动直连码。
+
+*/
+function globalIpv6Addresses() {
+	const seen = new Set();
+	for (const addrs of Object.values(os.networkInterfaces())) for (const addr of addrs ?? []) {
+		if (addr.family !== "IPv6" || addr.internal) continue;
+		const ip = (addr.address.split("%")[0] ?? "").toLowerCase();
+		if (!ip) continue;
+		const first = parseInt(ip.split(":")[0] ?? "", 16);
+		if (!Number.isFinite(first) || first < 8192 || first > 16383) continue;
+		seen.add(ip);
+	}
+	return [...seen];
+}
+/** 1.3.7: virtual-network interface name pattern (EasyTier / TUN / TAP / WireGuard …).
+
+* Windows EasyTier 的 wintun 网卡叫 `et_1` / `et_2`（不叫 EasyTier，Node 的
+
+* os.networkInterfaces() 只给友好名）→ 用 `^et_\d+$` 兜住这个平台差异。 */
+const VIRTUAL_IFACE_RE = /easy|tier|tun|tap|utun|wg|wireguard|^et_\d+$/i;
+/**
+
+* 从网卡表里挑虚拟网/组网地址:接口名匹配 /easy|tier|tun|tap|utun|wg|wireguard|^et_\d+$/i
+
+* 的非内部 IPv4,再加 extraHosts(去重保序)。
+
+*/
+function pickVirtualAddresses(ifaces = os.networkInterfaces(), extraHosts = []) {
+	const out = [];
+	const seen = new Set();
+	for (const [iface, addrs] of Object.entries(ifaces)) {
+		if (!VIRTUAL_IFACE_RE.test(iface)) continue;
+		for (const addr of addrs ?? []) {
+			if (addr.family !== "IPv4" || addr.internal) continue;
+			if (seen.has(addr.address)) continue;
+			seen.add(addr.address);
+			out.push(addr.address);
+		}
+	}
+	for (const raw of extraHosts) {
+		const host = typeof raw === "string" ? raw.trim() : "";
+		if (!host || seen.has(host)) continue;
+		seen.add(host);
+		out.push(host);
+	}
+	return out;
+}
+/**
+
+* 1.3.7: 判断一条连接的本端地址（req.socket.localAddress）是否落在虚拟网卡
+
+* IPv4 上 —— 即这条请求是经 EasyTier 等虚拟网进来的。/status 用它给出
+
+* `viaVirtual`，App 据此给已有/手动输入的虚拟网记录补上「远程(虚拟网)」标志。
+
+*/
+function isVirtualAddress(local, virtualAddrs = pickVirtualAddresses()) {
+	let s = String(local ?? "").trim().toLowerCase();
+	if (s.startsWith("[")) {
+		const end = s.indexOf("]");
+		s = end > 0 ? s.slice(1, end) : s.slice(1);
+	}
+	const zone = s.indexOf("%");
+	if (zone >= 0) s = s.slice(0, zone);
+	if (s.startsWith("::ffff:")) s = s.slice(7);
+	if (!s) return false;
+	return virtualAddrs.some((a) => String(a).trim().toLowerCase() === s);
+}
+/** 1.3.7: virtual-network pairing payload (protocol v2, always plain http).
+
+* `lan=1` marks it as a virtual-LAN record on the App side: scanning needs
+
+* no remote-access toggle and stores transport=lan (preview streaming stays
+
+* allowed — the virtual network is a direct peer link, not a slow relay). */
+function virtualPairingPayload(code, host, port) {
+	return `lensmate://pair?v=2&scheme=http&host=${encodeURIComponent(host)}&port=${port}&code=${code}&lan=1`;
+}
+/**
+
+* 1.3.7 remote pairing payload (protocol v2): points at the public
+
+* scheme/host/port of the remote-access surface.
+
+*
+
+* Rules:
+
+* - remote disabled → null.
+
+* - explicit publicHost (trimmed, outer [] stripped): IP literal → port is
+
+*   publicPort || remote.port; domain → port is publicPort || scheme default
+
+*   (https 443 / http 80). Scheme = remote.scheme.
+
+* - no publicHost → auto IPv6 direct: first global IPv6 address with scheme
+
+*   forced to "http" (an IP literal has no certificate) and port
+
+*   publicPort || remote.port; no global IPv6 → null.
+
+*/
+function remotePairingPayload(code, config, ipv6Addrs = globalIpv6Addresses()) {
+	const r = config.remote;
+	if (!r || !r.enabled) return null;
+	let publicHost = (r.publicHost ?? "").trim();
+	publicHost = publicHost.replace(/^\[/, "").replace(/\]$/, "").trim();
+	if (publicHost) {
+		const scheme = r.scheme === "http" ? "http" : "https";
+		const port$1 = r.publicPort > 0 ? r.publicPort : isIP(publicHost) !== 0 ? r.port : scheme === "https" ? 443 : 80;
+		return `lensmate://pair?v=2&scheme=${scheme}&host=${encodeURIComponent(publicHost)}&port=${port$1}&code=${code}`;
+	}
+	const auto = (ipv6Addrs ?? []).map((a) => String(a ?? "").trim().replace(/^\[/, "").replace(/\]$/, "")).find((a) => a.length > 0);
+	if (!auto) return null;
+	const port = r.publicPort > 0 ? r.publicPort : r.port;
+	return `lensmate://pair?v=2&scheme=http&host=${encodeURIComponent(auto)}&port=${port}&code=${code}`;
+}
+/**
+
 * Pure pairing payload builder. `host` follows the exact historical rule:
 
 * explicit override, else the highest-ranked LAN address, else loopback.
@@ -730,15 +892,314 @@ async function buildPairingQr(code, expiresAt, config, originOverride) {
 		type: "terminal",
 		small: true
 	})]);
+	const remotePayload = remotePairingPayload(code, config);
+	let remotePngDataUrl = null;
+	let remoteAscii = null;
+	if (remotePayload) [remotePngDataUrl, remoteAscii] = await Promise.all([QRCode.toDataURL(remotePayload, {
+		errorCorrectionLevel: "M",
+		margin: 2,
+		width: 320
+	}), QRCode.toString(remotePayload, {
+		type: "terminal",
+		small: true
+	})]);
+	const virtualHost = pickVirtualAddresses(void 0, config.pairing.extraHosts)[0] ?? null;
+	const virtualPayload = virtualHost ? virtualPairingPayload(code, virtualHost, port) : null;
+	let virtualPngDataUrl = null;
+	let virtualAscii = null;
+	if (virtualPayload) [virtualPngDataUrl, virtualAscii] = await Promise.all([QRCode.toDataURL(virtualPayload, {
+		errorCorrectionLevel: "M",
+		margin: 2,
+		width: 320
+	}), QRCode.toString(virtualPayload, {
+		type: "terminal",
+		small: true
+	})]);
 	return {
 		code,
 		expiresAt,
 		payload,
 		urls,
 		pngDataUrl,
-		ascii
+		ascii,
+		remotePayload,
+		remotePngDataUrl,
+		remoteAscii,
+		virtualPayload,
+		virtualPngDataUrl,
+		virtualAscii,
+		virtualHost
 	};
 }
+
+//#endregion
+//#region src/server/p2p-guard.ts
+/** A successful snapshot older than this is no longer trusted. */
+const SNAPSHOT_STALE_MS = 3e4;
+/** Poll delay after a failed refresh (avoids hammering a missing CLI). */
+const FAILURE_BACKOFF_MS = 15e3;
+/** CLI exec timeout (bounded so a wedged process cannot stall shutdown). */
+const CLI_TIMEOUT_MS = 2500;
+/**
+* Normalize a peer/source IP: trim, strip outer [], strip a %zone suffix and
+* unwrap an IPv4-mapped IPv6 prefix (::ffff:a.b.c.d → a.b.c.d).
+*/
+function normalizeSourceIp(raw) {
+	let s = String(raw ?? "").trim();
+	if (s.startsWith("[")) {
+		const end = s.indexOf("]");
+		s = end > 0 ? s.slice(1, end) : s.slice(1);
+	}
+	const zone = s.indexOf("%");
+	if (zone >= 0) s = s.slice(0, zone);
+	if (/^::ffff:/i.test(s)) s = s.slice(7);
+	return s.trim().toLowerCase();
+}
+/**
+* Parse `easytier-cli -p <rpcPortal> -o json peer` output into ip → cost.
+* Supports both the single-instance JSON array ([{ipv4,cost,...}]) and the
+* multi-instance shape ([{instance_id,instance_name,result:[...]}]).
+* Falls back to fixed-width / whitespace table parsing when the output is not
+* JSON. Returns null when nothing usable could be parsed.
+*/
+function parsePeerCosts(raw) {
+	const text = String(raw ?? "").trim();
+	if (!text) return null;
+	let parsed;
+	let jsonOk = true;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		jsonOk = false;
+	}
+	if (jsonOk) return parseJsonPeers(parsed);
+	return parseTablePeers(text);
+}
+function parseJsonPeers(parsed) {
+	const peers = [];
+	const collect = (item, allowInstance) => {
+		if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+		const obj = item;
+		if (allowInstance && Array.isArray(obj.result)) {
+			for (const sub of obj.result) collect(sub, false);
+			return true;
+		}
+		if (typeof obj.ipv4 === "string") {
+			peers.push(obj);
+			return true;
+		}
+		return false;
+	};
+	if (Array.isArray(parsed)) {
+		if (parsed.length === 0) return new Map();
+		let recognized = false;
+		for (const item of parsed) recognized = collect(item, true) || recognized;
+		if (!recognized) return null;
+	} else if (parsed && typeof parsed === "object") {
+		const obj = parsed;
+		if (!collect(obj, true)) return null;
+	} else return null;
+	const map = new Map();
+	for (const peer of peers) {
+		const ip = normalizeSourceIp(String(peer.ipv4 ?? ""));
+		if (!ip) continue;
+		const cost = peer.cost === void 0 || peer.cost === null ? "" : String(peer.cost);
+		map.set(ip, cost);
+	}
+	return map;
+}
+/**
+* Best-effort fallback for the human table output of `easytier-cli peer`:
+* locate a header row containing both `ipv4` and `cost`, then slice each
+* subsequent row by the header column offsets. Returns null when no row could
+* be parsed.
+*/
+function parseTablePeers(text) {
+	const lines = text.split(/\r?\n/);
+	const map = new Map();
+	let headerCols = null;
+	for (const line of lines) {
+		const tokens = [];
+		const re = /\S+/g;
+		let m;
+		while ((m = re.exec(line)) !== null) tokens.push({
+			value: m[0],
+			start: m.index,
+			end: m.index + m[0].length
+		});
+		if (!headerCols) {
+			const ipIdx = tokens.findIndex((t) => t.value.toLowerCase() === "ipv4");
+			const costIdx = tokens.findIndex((t) => t.value.toLowerCase() === "cost");
+			if (ipIdx >= 0 && costIdx >= 0) {
+				const span = (idx) => ({
+					start: tokens[idx].start,
+					end: idx + 1 < tokens.length ? tokens[idx + 1].start : Number.POSITIVE_INFINITY
+				});
+				headerCols = {
+					ip: span(ipIdx),
+					cost: span(costIdx)
+				};
+			}
+			continue;
+		}
+		if (line.trim() === "") continue;
+		const ipSlice = line.slice(headerCols.ip.start, Number.isFinite(headerCols.ip.end) ? headerCols.ip.end : void 0).trim();
+		const costSlice = line.slice(headerCols.cost.start, Number.isFinite(headerCols.cost.end) ? headerCols.cost.end : void 0).trim();
+		if (!ipSlice || isIP(normalizeSourceIp(ipSlice)) === 0) continue;
+		if (!costSlice) continue;
+		map.set(normalizeSourceIp(ipSlice), costSlice);
+	}
+	return map.size > 0 ? map : null;
+}
+function isDirectCost(cost) {
+	const c = cost.trim().toLowerCase();
+	return c === "p2p" || c === "local";
+}
+function relayIpsOf(peers) {
+	const out = [];
+	for (const [ip, cost] of peers) if (!isDirectCost(cost)) out.push(ip);
+	return out.sort();
+}
+function defaultRunCli(cfg) {
+	const invoke = (file) => new Promise((resolve$1, reject) => {
+		execFile(file, [
+			"-p",
+			cfg.rpcPortal,
+			"-o",
+			"json",
+			"peer"
+		], {
+			timeout: CLI_TIMEOUT_MS,
+			windowsHide: true,
+			maxBuffer: 2 * 1024 * 1024,
+			encoding: "utf8"
+		}, (err, stdout) => {
+			if (err) reject(err);
+			else resolve$1(String(stdout ?? ""));
+		});
+	});
+	return async () => {
+		try {
+			return await invoke(cfg.cliPath);
+		} catch (err) {
+			const code = err?.code;
+			if (code === "ENOENT" && process.platform === "win32") return await invoke(`${cfg.cliPath}.exe`);
+			throw err;
+		}
+	};
+}
+var P2pGuard = class {
+	/** Called after every successful refresh (http.ts sweeps live p2pOnly sockets). */
+	onTick;
+	cfg;
+	log;
+	runCli;
+	peers = null;
+	lastSuccessAt = 0;
+	lastCheckedAt = 0;
+	error;
+	timer = null;
+	stopped = false;
+	started = false;
+	inFlight = false;
+	/** Last logged state, so steady-state polling stays silent. */
+	lastOk = null;
+	lastRelayKey = null;
+	constructor(cfg, log, deps) {
+		this.cfg = cfg;
+		this.log = log;
+		this.runCli = deps?.runCli ?? defaultRunCli(cfg);
+	}
+	/** Immediately refresh once (bounded), then start polling. Never throws. */
+	async start() {
+		if (!this.cfg.enabled || this.started) return;
+		this.started = true;
+		await this.refreshOnce();
+		if (this.stopped) return;
+		this.schedule(this.lastOk === true ? this.cfg.intervalMs : FAILURE_BACKOFF_MS);
+	}
+	stop() {
+		this.stopped = true;
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = null;
+		}
+	}
+	evaluate(sourceIp) {
+		if (!this.cfg.enabled) return "allow";
+		if (!this.available()) return "unknown";
+		const ip = normalizeSourceIp(sourceIp);
+		if (!ip) return "allow";
+		const cost = this.peers?.get(ip);
+		if (cost === void 0) return "allow";
+		return isDirectCost(cost) ? "allow" : "relay";
+	}
+	status() {
+		const available = this.available();
+		const status = {
+			enabled: this.cfg.enabled,
+			available,
+			checkedAt: this.lastCheckedAt,
+			relayIps: available && this.peers ? relayIpsOf(this.peers) : []
+		};
+		if (this.error) status.error = this.error;
+		return status;
+	}
+	available(now = Date.now()) {
+		return this.cfg.enabled && this.peers !== null && this.lastSuccessAt > 0 && now - this.lastSuccessAt <= SNAPSHOT_STALE_MS;
+	}
+	schedule(delayMs) {
+		if (this.stopped) return;
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = setTimeout(() => {
+			this.timer = null;
+			this.tick();
+		}, delayMs);
+		this.timer.unref?.();
+	}
+	async tick() {
+		if (this.stopped) return;
+		await this.refreshOnce();
+		if (this.stopped) return;
+		this.schedule(this.lastOk === true ? this.cfg.intervalMs : FAILURE_BACKOFF_MS);
+	}
+	async refreshOnce() {
+		if (this.stopped || this.inFlight) return;
+		this.inFlight = true;
+		try {
+			const raw = await this.runCli();
+			const map = parsePeerCosts(raw);
+			if (!map) throw new Error("无法解析 easytier-cli peer 输出");
+			const now = Date.now();
+			this.peers = map;
+			this.lastSuccessAt = now;
+			this.lastCheckedAt = now;
+			this.error = void 0;
+			if (this.lastOk !== true) this.log("info", `p2p guard: easytier peer 表已获取(${map.size} 个节点)`);
+			this.lastOk = true;
+			const relayKey = relayIpsOf(map).join(",");
+			if (this.lastRelayKey !== relayKey) {
+				const relays = relayIpsOf(map);
+				if (relays.length > 0) this.log("warn", `p2p guard: 检测到经中转的节点: ${relays.join(", ")}`);
+				else if (this.lastRelayKey !== null) this.log("info", "p2p guard: 所有节点均已直连(p2p)");
+				this.lastRelayKey = relayKey;
+			}
+			try {
+				this.onTick?.();
+			} catch {}
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			const now = Date.now();
+			this.lastCheckedAt = now;
+			this.error = message;
+			if (this.peers && now - this.lastSuccessAt > SNAPSHOT_STALE_MS) this.peers = null;
+			if (this.lastOk !== false) this.log("warn", `p2p guard: 刷新 easytier peer 表失败: ${message}`);
+			this.lastOk = false;
+		} finally {
+			this.inFlight = false;
+		}
+	}
+};
 
 //#endregion
 //#region src/server/static-view.ts
@@ -774,6 +1235,9 @@ const VIEW_HTML = `<!doctype html>
   aside { width: 240px; border-left: 1px solid #232c36; padding: 12px; overflow: auto; }
   aside h2 { font-size: 12px; margin: 0 0 8px; color: #9fb0c3; text-transform: uppercase; letter-spacing: .08em; }
   #qrimg { width: 100%; image-rendering: pixelated; background: #fff; padding: 8px; border-radius: 8px; }
+  .qr-tabs { display: flex; gap: 4px; margin: 0 0 8px; }
+  .qr-tab { flex: 1; padding: 5px 4px; font-size: 12px; border-radius: 8px; background: #1f2937; border: 1px solid #2f3b48; color: #9fb0c3; cursor: pointer; }
+  .qr-tab.active { background: #2a5d8f; border-color: #3b7cb5; color: #fff; font-weight: 600; }
   .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
   .row code { background: #1d242d; padding: 2px 8px; border-radius: 6px; letter-spacing: .12em; font-size: 15px; }
   .row a { color: #3b7cb5; text-decoration: none; }
@@ -798,9 +1262,15 @@ const VIEW_HTML = `<!doctype html>
   <div id="stage"><canvas width="854" height="480"></canvas><div id="hint">等待手机连接…</div></div>
   <aside>
     <h2>配对</h2>
+    <div id="qrtabs" class="qr-tabs" style="display:none">
+      <button id="qr-tab-lan" class="qr-tab active">局域网</button>
+      <button id="qr-tab-vpn" class="qr-tab">虚拟网</button>
+      <button id="qr-tab-remote" class="qr-tab">远程</button>
+    </div>
     <img id="qrimg" alt="配对二维码">
     <div class="row"><code id="paircode"></code><button id="refresh">刷新</button></div>
     <div class="row" id="urls"></div>
+    <div class="row"><span id="qhint" style="color:#7d8da0;font-size:11px"></span></div>
     <div class="row"><a href="https://github.com/yxqfg/phone-lens/releases/latest/download/app-release.apk" target="_blank" rel="noopener">📱 手机还没装 App？点此下载（Android APK）</a></div>
     <h2 style="margin-top:14px">快门</h2>
     <div class="row">
@@ -843,23 +1313,82 @@ function log(msg, cls) {
 // and a 30s drift/sleep safety net. These timers only ever READ /qr.json —
 // no write endpoint is ever called automatically (AGENTS.md #22).
 let qrExpireTimer = null;
+let qrData = null;
+let qrTab = 'lan';
+const QR_TABS = ['lan', 'vpn', 'remote'];
+function qrTabAvailable(j, t) {
+  if (!j) return false;
+  if (t === 'lan') return !!j.pngDataUrl;
+  if (t === 'vpn') return !!j.virtualPngDataUrl;
+  if (t === 'remote') return !!j.remotePngDataUrl;
+  return false;
+}
+// 1.3.7: 只占一块二维码位；多个码（局域网/虚拟网/远程）用顶部切换条切换，
+// 切换条只在可用码 >1 时显示、高度紧凑（不挤占取景/侧栏空间）。
+function renderQr() {
+  const j = qrData;
+  if (!j) return;
+  const avail = QR_TABS.filter((t) => qrTabAvailable(j, t));
+  if (!avail.includes(qrTab)) qrTab = avail[0] || 'lan';
+  $('qrtabs').style.display = avail.length > 1 ? 'flex' : 'none';
+  for (const t of QR_TABS) {
+    const b = $('qr-tab-' + t);
+    if (!b) continue;
+    b.style.display = avail.includes(t) ? '' : 'none';
+    b.className = 'qr-tab' + (qrTab === t ? ' active' : '');
+  }
+  $('paircode').textContent = j.code || '';
+  let src = '', hint = '', urls = [];
+  if (qrTab === 'vpn') {
+    src = j.virtualPngDataUrl || '';
+    let vhost = j.virtualHost || '';
+    if (!vhost && j.virtualPayload) {
+      try { vhost = new URLSearchParams(String(j.virtualPayload).split('?')[1] || '').get('host') || ''; } catch (e) {}
+    }
+    hint = '虚拟网地址: ' + (vhost || '见二维码') + '（手机接入同一虚拟网(EasyTier 等)后扫码即可，按局域网处理）';
+    if (vhost) urls = ['http://' + vhost + ':' + (location.port || '8791')];
+  } else if (qrTab === 'remote') {
+    src = j.remotePngDataUrl || '';
+    let rurl = '';
+    if (j.remotePayload) {
+      try {
+        const p = new URLSearchParams(String(j.remotePayload).split('?')[1] || '');
+        const rhost = p.get('host') || '';
+        const rscheme = p.get('scheme') || 'https';
+        const rport = p.get('port') || '';
+        if (rhost) rurl = rscheme + '://' + (rhost.indexOf(':') >= 0 ? '[' + rhost + ']' : rhost) + ':' + rport;
+      } catch (e) {}
+    }
+    hint = '远程地址: ' + (rurl || '见二维码') + '（需在 App 开启「远程连接(实验)」后扫码）';
+  } else {
+    src = j.pngDataUrl || '';
+    urls = j.urls || [];
+  }
+  $('qrimg').src = src;
+  $('qhint').textContent = hint;
+  $('qhint').parentElement.style.display = hint ? 'flex' : 'none';
+  // R8-04: build the link rows via textContent — the innerHTML join let a
+  // crafted url string inject markup into this page
+  const urlsBox = $('urls');
+  urlsBox.textContent = '';
+  for (const u of urls) {
+    const s = document.createElement('span');
+    s.style.color = '#7d8da0';
+    s.textContent = String(u);
+    urlsBox.appendChild(s);
+    urlsBox.appendChild(document.createElement('br'));
+  }
+}
+for (const t of QR_TABS) {
+  const b = $('qr-tab-' + t);
+  if (b) b.addEventListener('click', () => { qrTab = t; renderQr(); });
+}
 async function refreshQr() {
   try {
     const r = await fetch('/qr.json');
     const j = await r.json();
-    $('qrimg').src = j.pngDataUrl;
-    $('paircode').textContent = j.code;
-    // R8-04: build the link rows via textContent — the innerHTML join let a
-    // crafted url string inject markup into this page
-    const urlsBox = $('urls');
-    urlsBox.textContent = '';
-    for (const u of (j.urls || [])) {
-      const s = document.createElement('span');
-      s.style.color = '#7d8da0';
-      s.textContent = String(u);
-      urlsBox.appendChild(s);
-      urlsBox.appendChild(document.createElement('br'));
-    }
+    qrData = j;
+    renderQr();
     // R8-03: rotate before the code dies — one-time codes burn after their
     // TTL, so a page left open used to show a dead QR forever
     if (typeof j.expiresAt === 'number' && j.expiresAt > 0) {
@@ -1070,6 +1599,33 @@ function isAllowedHost(req) {
 }
 /**
 
+* Same DNS-rebinding shield as isAllowedHost, plus an explicit domain
+
+* allowlist (1.3.7 remote surface). The base rule is unchanged: IP literals
+
+* and localhost still pass. Otherwise the Host header's hostname (port /
+
+* brackets stripped, lowercased) must be present in `extraHosts` (each entry
+
+* trimmed + lowercased). The LAN surface passes an empty list, so its
+
+* behaviour is exactly isAllowedHost.
+
+*/
+function isAllowedHostWith(req, extraHosts) {
+	if (isAllowedHost(req)) return true;
+	const host = req.headers.host;
+	if (typeof host !== "string" || host === "") return false;
+	const hostname = (host.startsWith("[") ? host.slice(1, host.indexOf("]")) : host.split(":")[0] ?? "").toLowerCase();
+	if (!hostname) return false;
+	for (const extra of extraHosts) {
+		const normalized = extra.trim().toLowerCase();
+		if (normalized && normalized === hostname) return true;
+	}
+	return false;
+}
+/**
+
 * Origin gate for the loopback token-free endpoints (R5-01: the DNS-rebinding
 
 * Host shield above cannot see a hostile page that dials 127.0.0.1 directly —
@@ -1139,6 +1695,29 @@ function corsFor(req) {
 /** Extract a stable client key for rate limiting. */
 function clientKey(req) {
 	return req.socket.remoteAddress ?? "unknown";
+}
+/**
+
+* Rate-limit key for requests arriving through a trusted reverse proxy /
+
+* tunnel (1.3.7, remote surface only, gated by `remote.trustProxy`):
+
+* CF-Connecting-IP first, then the first X-Forwarded-For segment, else the
+
+* socket peer address. Only call this when the proxy is actually trusted —
+
+* clients can forge both headers otherwise.
+
+*/
+function clientKeyWithProxy(req) {
+	const cf = req.headers["cf-connecting-ip"];
+	const cfValue = (Array.isArray(cf) ? cf[0] : cf)?.trim();
+	if (cfValue) return cfValue;
+	const xff = req.headers["x-forwarded-for"];
+	const xffValue = Array.isArray(xff) ? xff[0] : xff;
+	const first = xffValue?.split(",")[0]?.trim();
+	if (first) return first;
+	return clientKey(req);
 }
 /** Read the device auth headers, if present. */
 function deviceAuth(req) {
@@ -1274,10 +1853,23 @@ async function startLensServer(deps) {
 	const { config, pairing, devices, hub, targets, log } = deps;
 	const pairLimiter = new RateLimiter(6e4, 10);
 	const uploadReplays = new Map();
-	const server = createServer((req, res) => {
+	const guard = new P2pGuard(config.p2pGuard, log);
+	await guard.start();
+	const p2pSockets = new Set();
+	guard.onTick = () => {
+		for (const s of [...p2pSockets]) if (guard.evaluate(s.ip) === "relay") {
+			p2pSockets.delete(s);
+			try {
+				s.ws.close(4009, "relay-blocked");
+			} catch {}
+		}
+	};
+	const requestHandler = (remote) => (req, res) => {
 		handle(deps, req, res, {
 			pairLimiter,
-			uploadReplays
+			uploadReplays,
+			remote,
+			guard
 		}).catch((error) => {
 			log("error", `request failed: ${String(error)}`);
 			if (!res.headersSent) sendJson(res, 500, { error: {
@@ -1286,7 +1878,8 @@ async function startLensServer(deps) {
 			} });
 			else res.destroy();
 		});
-	});
+	};
+	const server = createServer(requestHandler(false));
 	const wss = new WebSocketServer({
 		noServer: true,
 		maxPayload: config.limits.previewFrameMaxBytes * 4
@@ -1295,13 +1888,28 @@ async function startLensServer(deps) {
 		noServer: true,
 		maxPayload: 16 * 1024 * 1024
 	});
-	server.on("upgrade", (req, socket, head) => {
+	const upgradeTo = (req, socket, head, remote) => {
 		const url = new URL(req.url ?? "/", "http://phone-lens.local");
 		const done = (status, message) => {
 			socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`);
 			socket.destroy();
 		};
-		if (!isAllowedHost(req)) return done(403, "Forbidden");
+		const remoteAllow = remote ? [config.remote.publicHost, ...config.remote.hostAllowlist].filter(Boolean) : [];
+		if (!isAllowedHostWith(req, remoteAllow)) return done(403, "Forbidden");
+		const wantsP2pOnly = url.searchParams.get("p2pOnly") === "1";
+		const remoteIp = req.socket.remoteAddress ?? "";
+		const relayBlocked = wantsP2pOnly && guard.evaluate(remoteIp) === "relay";
+		const trackP2p = (ws) => {
+			if (!wantsP2pOnly) return;
+			const entry = {
+				ws,
+				ip: remoteIp
+			};
+			p2pSockets.add(entry);
+			ws.on("close", () => {
+				p2pSockets.delete(entry);
+			});
+		};
 		if (url.pathname === "/ws/camera") {
 			const q = url.searchParams;
 			const deviceId = q.get("deviceId") ?? "";
@@ -1309,12 +1917,19 @@ async function startLensServer(deps) {
 			const record = devices.authenticate(deviceId, token);
 			if (!record) return done(401, "Unauthorized");
 			wss.handleUpgrade(req, socket, head, (ws) => {
+				if (relayBlocked) {
+					try {
+						ws.close(4009, "relay-blocked");
+					} catch {}
+					return;
+				}
 				hub.attachCamera(record.deviceId, ws, record.name);
+				trackP2p(ws);
 			});
 			return;
 		}
 		if (url.pathname === "/ws/view") {
-			if (!isLoopback(req) || !isLoopbackOrigin(req)) return done(403, "Forbidden");
+			if (remote || !isLoopback(req) || !isLoopbackOrigin(req)) return done(403, "Forbidden");
 			wss.handleUpgrade(req, socket, head, (ws) => hub.attachView(ws, {
 				onRefreshPairing: () => pairing.refresh(),
 				onRenameDevice: (deviceId, name) => {
@@ -1330,17 +1945,26 @@ async function startLensServer(deps) {
 			const deviceId = q.get("deviceId") ?? "";
 			const token = q.get("token") ?? "";
 			const record = devices.authenticate(deviceId, token);
-			if (!record && !isLoopback(req)) return done(401, "Unauthorized");
+			const loopBack = !remote && isLoopback(req);
+			if (!record && !loopBack) return done(401, "Unauthorized");
 			workWss.handleUpgrade(req, socket, head, (ws) => {
+				if (relayBlocked) {
+					try {
+						ws.close(4009, "relay-blocked");
+					} catch {}
+					return;
+				}
 				deps.workBridge.attachClient(ws, record ? {
 					deviceId: record.deviceId,
 					name: record.name
 				} : void 0);
+				trackP2p(ws);
 			});
 			return;
 		}
 		done(404, "Not Found");
-	});
+	};
+	server.on("upgrade", (req, socket, head) => upgradeTo(req, socket, head, false));
 	const heartbeat = setInterval(() => {
 		hub.pingAll();
 		deps.workBridge.pingAll();
@@ -1393,6 +2017,31 @@ async function startLensServer(deps) {
 		log("warn", `port ${preferredPort} busy, fell back to ${boundPort}`);
 	}
 	log("info", `phone-lens listening on ${config.server.host}:${config.server.port} (paired devices: ${devices.count()})`);
+	let remoteServer = null;
+	let remotePort = null;
+	if (config.remote.enabled) {
+		const rs = createServer(requestHandler(true));
+		rs.on("upgrade", (req, socket, head) => upgradeTo(req, socket, head, true));
+		try {
+			await new Promise((resolve$1, reject) => {
+				const onError = (e) => reject(e);
+				rs.once("error", onError);
+				rs.listen(config.remote.port, config.remote.host, () => {
+					rs.removeListener("error", onError);
+					rs.on("error", (e) => log("warn", `remote http server error: ${String(e)}`));
+					resolve$1();
+				});
+			});
+			remoteServer = rs;
+			remotePort = config.remote.port;
+			log("info", `phone-lens remote surface listening on ${config.remote.host}:${config.remote.port}`);
+		} catch (error) {
+			log("warn", `remote surface disabled — failed to listen on ${config.remote.host}:${config.remote.port}: ${String(error)}`);
+			try {
+				rs.close();
+			} catch {}
+		}
+	}
 	let stopNetworkWatcher = null;
 	try {
 		stopNetworkWatcher = startNetworkWatcher({
@@ -1424,8 +2073,11 @@ async function startLensServer(deps) {
 	});
 	return {
 		port: config.server.port,
+		remotePort,
 		dispose: async () => {
 			clearInterval(heartbeat);
+			guard.stop();
+			guard.onTick = void 0;
 			try {
 				stopNetworkWatcher?.();
 			} catch {}
@@ -1436,21 +2088,18 @@ async function startLensServer(deps) {
 			for (const client of workWss.clients) client.terminate();
 			for (const client of wss.clients) client.terminate();
 			await new Promise((resolve$1) => server.close(() => resolve$1()));
+			const rs = remoteServer;
+			if (rs) await new Promise((resolve$1) => rs.close(() => resolve$1()));
 		}
 	};
 }
 /** Composer-staged photos older than this get swept (best effort). */
 const PENDING_TTL_MS = 24 * 60 * 6e4;
 /**
-
 * Cache an idempotent 200 receipt for a phone retry. The 400 cap must be a
-
 * HARD cap: within the 10min TTL a retry storm can keep the map full of
-
 * fresh entries, so once expired ones are gone we still evict oldest-first
-
 * (Map iteration order = insertion order).
-
 */
 function rememberReplay(ctx, deviceId, uploadId, body) {
 	if (!uploadId) return;
@@ -1481,10 +2130,12 @@ async function handle(deps, req, res, ctx) {
 	const url = new URL(req.url ?? "/", "http://phone-lens.local");
 	const path = url.pathname.replace(/\/+$/, "") || "/";
 	const method = req.method ?? "GET";
-	const allowedHost = isAllowedHost(req);
-	const loop = allowedHost && isLoopback(req);
+	const remoteAllow = ctx.remote ? [config.remote.publicHost, ...config.remote.hostAllowlist].filter(Boolean) : [];
+	const allowedHost = isAllowedHostWith(req, remoteAllow);
+	const loop = allowedHost && !ctx.remote && isLoopback(req);
 	const cors = corsFor(req);
 	if (!allowedHost) return sendError(res, 403, ERROR_CODES.BAD_HOST, "unrecognized Host header");
+	if (req.headers["x-lm-p2p-only"] === "1" && ctx.guard.evaluate(req.socket.remoteAddress ?? "") === "relay") return sendError(res, 503, ERROR_CODES.P2P_RELAY_BLOCKED, "当前连接经中继转发（非 P2P 直连），已按设置断开");
 	if (method === "OPTIONS") {
 		res.writeHead(204, cors);
 		res.end();
@@ -1518,7 +2169,12 @@ async function handle(deps, req, res, ctx) {
 			expiresAt: qr.expiresAt,
 			payload: qr.payload,
 			urls: qr.urls,
-			pngDataUrl: qr.pngDataUrl
+			pngDataUrl: qr.pngDataUrl,
+			remotePayload: qr.remotePayload,
+			remotePngDataUrl: qr.remotePngDataUrl,
+			virtualPayload: qr.virtualPayload,
+			virtualPngDataUrl: qr.virtualPngDataUrl,
+			virtualHost: qr.virtualHost
 		}, {
 			...cors,
 			"cache-control": "no-store"
@@ -1565,7 +2221,8 @@ async function handle(deps, req, res, ctx) {
 		const name = (str(device.name) ?? "unnamed device").slice(0, 60);
 		const verdict = pairing.verify(code);
 		if (!verdict.ok) {
-			if (!ctx.pairLimiter.allow(clientKey(req))) return sendError(res, 429, ERROR_CODES.RATE_LIMITED, "too many pairing attempts");
+			const limiterKey = ctx.remote && config.remote.trustProxy ? clientKeyWithProxy(req) : clientKey(req);
+			if (!ctx.pairLimiter.allow(limiterKey)) return sendError(res, 429, ERROR_CODES.RATE_LIMITED, "too many pairing attempts");
 			return sendError(res, 401, verdict.reason === "expired" ? ERROR_CODES.PAIR_CODE_EXPIRED : ERROR_CODES.PAIR_CODE_INVALID, `pairing code ${verdict.reason}`);
 		}
 		const token = mintDeviceToken();
@@ -1590,6 +2247,59 @@ async function handle(deps, req, res, ctx) {
 	}
 	const auth = loop ? { ok: true } : deviceAuth(req) && devices.authenticate(deviceAuth(req).deviceId, deviceAuth(req).token) ? { ok: true } : { ok: false };
 	if (!auth.ok) return sendError(res, 401, ERROR_CODES.AUTH_REQUIRED, "pair this device first");
+	if (method === "POST" && path === "/upload-video") {
+		const q = queryOf(req);
+		const rawUploadId = q.get("uploadId") ?? "";
+		const uploadId = /^[\w-]{8,64}$/.test(rawUploadId) ? rawUploadId : null;
+		const replayDeviceId = loop ? "@loopback" : deviceAuth(req)?.deviceId ?? "";
+		const replayKey = uploadId ? `${replayDeviceId}:${uploadId}` : null;
+		if (replayKey) {
+			const hit = ctx.uploadReplays.get(replayKey);
+			if (hit && hit.expires > Date.now()) {
+				log("info", `idempotent replay for video upload ${uploadId.slice(0, 8)}`);
+				return sendJson(res, 200, hit.body);
+			}
+			ctx.uploadReplays.delete(replayKey);
+		}
+		const mediaType = (req.headers["content-type"] ?? "").split(";")[0].trim();
+		if (mediaType !== "video/mp4") return sendError(res, 415, ERROR_CODES.TYPE_NOT_ALLOWED, "allowed: video/mp4");
+		const declared = Number(req.headers["content-length"] ?? "0");
+		if (declared > config.limits.maxVideoUploadBytes) return sendError(res, 413, ERROR_CODES.TOO_LARGE, `> ${config.limits.maxVideoUploadBytes} bytes`);
+		const { buf, truncated } = await readRawBody(req, config.limits.maxVideoUploadBytes);
+		if (truncated) return sendError(res, 413, ERROR_CODES.TOO_LARGE, `> ${config.limits.maxVideoUploadBytes} bytes`);
+		if (!isMp4(buf)) return sendError(res, 415, ERROR_CODES.BAD_MAGIC, "bytes are not an MP4 container");
+		const rawName = (q.get("name") ?? `video_${new Date().toISOString().replace(/[:.]/g, "-")}.mp4`).slice(0, 120);
+		const name = ensureMp4Name(sanitizeFileName(rawName));
+		const dir = deps.appSettings.effectiveSaveDir();
+		let fileName;
+		let savedPath;
+		try {
+			const written = writeUniqueFile(dir, name, buf);
+			fileName = written.fileName;
+			savedPath = written.path;
+		} catch (error) {
+			log("warn", `video save failed: ${String(error)}`);
+			return sendError(res, 500, ERROR_CODES.STORE_FAILED, String(error));
+		}
+		log("info", `video saved: ${savedPath} (${buf.byteLength}B)`);
+		hub.broadcastToViews({
+			type: "upload_saved",
+			name: fileName,
+			dir
+		});
+		const body = {
+			ok: true,
+			bytes: buf.byteLength,
+			width: 0,
+			height: 0,
+			storage: "file",
+			deliverReason: "saved-to-folder",
+			name: fileName,
+			dir
+		};
+		rememberReplay(ctx, replayDeviceId, uploadId, body);
+		return sendJson(res, 200, body);
+	}
 	if (method === "POST" && path === "/upload") {
 		const q = queryOf(req);
 		const rawUploadId = q.get("uploadId") ?? "";
@@ -1668,26 +2378,9 @@ async function handle(deps, req, res, ctx) {
 		if (wantFolder) {
 			const dir = deps.appSettings.effectiveSaveDir();
 			try {
-				mkdirSync(dir, { recursive: true });
-				let fileName = nextAvailableName(dir, name);
-				for (let attempt = 0;; attempt++) {
-					const target = resolveUnder(dir, fileName);
-					if (!target) throw new Error("resolved path escapes the save directory");
-					try {
-						const fd = openSync(target, "wx");
-						try {
-							writeSync(fd, buf);
-						} finally {
-							closeSync(fd);
-						}
-						break;
-					} catch (e) {
-						if (attempt >= 4 || e?.code !== "EEXIST") throw e;
-						fileName = nextAvailableName(dir, fileName);
-					}
-				}
+				const written = writeUniqueFile(dir, name, buf);
 				savedDir = dir;
-				log("info", `folder-mode saved: ${join(dir, fileName)}`);
+				log("info", `folder-mode saved: ${written.path}`);
 			} catch (error) {
 				log("warn", `folder save failed (${String(error)}) — falling back to composer staging`);
 			}
@@ -1772,7 +2465,9 @@ async function handle(deps, req, res, ctx) {
 			target: {
 				mode: targets.mode(),
 				sessionId: targets.resolve()?.sessionId ?? null
-			}
+			},
+			p2pGuard: ctx.guard.status(),
+			viaVirtual: isVirtualAddress(req.socket.localAddress)
 		}, cors);
 	}
 	if (method === "GET" && path === "/targets") return sendJson(res, 200, {
@@ -1866,17 +2561,11 @@ function listRoots() {
 	return roots;
 }
 /**
-
 * Directory listing for the save-folder picker (loopback-only route).
-
 * Directories only — no file names, no contents; a path the process cannot
-
 * read yields an empty listing plus an error line so the picker shows WHY,
-
 * never a hard failure the dialog can't recover from. An empty request path
-
 * starts at the user's home (where the default save dir already lives).
-
 */
 async function listDirs(wanted) {
 	const home = homedir();
@@ -1905,15 +2594,10 @@ async function listDirs(wanted) {
 	};
 }
 /** Strip path separators / reserved characters so a phone-supplied upload
-
 *  name can never escape the target directory or hide as a dotfile. Windows
-
 *  extras (R5-06): reserved device names ("CON", "COM1"… — including with an
-
 *  extension: "CON.txt" IS the console device) get an underscore prefix, and
-
 *  trailing dots are peeled off (Windows silently drops them, which would
-
 *  desync the existsSync probe in nextAvailableName from the real write). */
 function sanitizeFileName(input) {
 	let base = basename(input).replace(/[<>:"|?*\u0000-\u001F]/g, "_").replace(/^[\s.]+/, "").trim();
@@ -1932,18 +2616,54 @@ function nextAvailableName(dir, name) {
 		if (!existsSync(join(dir, candidate))) return candidate;
 	}
 }
+/**
+* Write `buf` into `dir` under a collision-free name (shared by the folder
+* save of /upload and the folder-only save of /upload-video). Creates the
+* directory if needed and never overwrites an existing file: `wx` fails if
+* the file appeared between the existsSync probe and this write (two devices
+* racing the same second-resolution name) — retry with the next candidate.
+* Returns the file name actually written + its resolved absolute path.
+*/
+function writeUniqueFile(dir, name, buf) {
+	mkdirSync(dir, { recursive: true });
+	let fileName = nextAvailableName(dir, name);
+	for (let attempt = 0;; attempt++) {
+		const target = resolveUnder(dir, fileName);
+		if (!target) throw new Error("resolved path escapes the save directory");
+		try {
+			const fd = openSync(target, "wx");
+			try {
+				writeSync(fd, buf);
+			} finally {
+				closeSync(fd);
+			}
+			return {
+				fileName,
+				path: target
+			};
+		} catch (e) {
+			if (attempt >= 4 || e?.code !== "EEXIST") throw e;
+			fileName = nextAvailableName(dir, fileName);
+		}
+	}
+}
+/** Force a sanitized upload name to end with `.mp4` (1.3.7 video upload):
+*  keep it when it already does, otherwise swap the extension, or append it
+*  when the name carries no extension at all. */
+function ensureMp4Name(name) {
+	if (/\.mp4$/i.test(name)) return name;
+	const dot = name.lastIndexOf(".");
+	if (dot > 0) return `${name.slice(0, dot)}.mp4`;
+	return `${name}.mp4`;
+}
 /** Pending-staging filename for an attachment id. Ids may be URN-ish
-
 *  ("file:<digest>" without the dsh attachment service) and Windows forbids
-
 *  ":" in filenames — flatten to a portable name, write and read alike. */
 function pendingFileName(attachmentId) {
 	return `${attachmentId.replace(/[^A-Za-z0-9._-]/g, "_")}.jpg`;
 }
 /** Content type for a staged/uploaded image buffer, decided by the bytes:
-
 *  high-quality uploads pass original PNG (or WebP) through untouched, so a
-
 *  `.jpg` filename may lie about the payload. */
 function imageContentType(buf) {
 	if (buf.length >= 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71) return "image/png";
@@ -1953,9 +2673,7 @@ function imageContentType(buf) {
 	return "application/octet-stream";
 }
 /** Resolve `name` under `baseDir` and refuse anything that escapes it
-
 *  (defense in depth on top of sanitizeFileName — e.g. a crafted name that
-
 *  survives sanitization but still resolves outside the base). */
 function resolveUnder(baseDir, name) {
 	const base = resolve(baseDir);
@@ -2013,11 +2731,8 @@ function readRawBody(req, maxBytes) {
 	});
 }
 /** Delete the oldest files beyond `max` in a directory (mtime order). A
-
 *  missing directory is a no-op: the production attachments mode never
-
 *  creates uploads/, and warning about it on EVERY /upload just floods
-
 *  boot.log. */
 async function pruneUploads(dir, max) {
 	if (max <= 0) return;
@@ -3442,6 +4157,61 @@ var CommandAttemptCache = class {
 };
 
 //#endregion
+//#region src/work/workspace-rows.ts
+/** Physical directory of one workspace row, or undefined when unrecognizable. */
+function workspaceRowDirectory(row, envs) {
+	if (typeof row?.path === "string" && row.path) return row.path;
+	if (row?.defaultEnvironmentId !== void 0 && row.defaultEnvironmentId !== null && envs) {
+		try {
+			if (typeof envs.mainDirectory === "function") {
+				const p = envs.mainDirectory(row.defaultEnvironmentId);
+				if (typeof p === "string" && p) return p;
+			}
+		} catch {}
+		try {
+			if (typeof envs.get === "function") {
+				const p = envs.get(row.defaultEnvironmentId)?.resources?.[0]?.path;
+				if (typeof p === "string" && p) return p;
+			}
+		} catch {}
+	}
+	return void 0;
+}
+/**
+* Convert raw registry rows (either generation) into wire rows + a
+* sessionId → workspaceId membership map (0.4.0+ only; older rows omit
+* `sessionIds`, leaving the map empty so the phone falls back to cwd).
+*/
+function workspaceRowsFromList(rows, envs) {
+	const out = [];
+	const bySession = new Map();
+	let skipped = 0;
+	for (const r of rows) {
+		const wid = String(r?.id ?? "").trim();
+		const path = workspaceRowDirectory(r, envs);
+		if (!wid || typeof path !== "string" || !path) {
+			skipped++;
+			continue;
+		}
+		const title = typeof r?.title === "string" && r.title.trim() ? r.title.trim() : void 0;
+		out.push({
+			workspaceId: wid,
+			path,
+			...title !== void 0 ? { title } : {}
+		});
+		if (Array.isArray(r?.sessionIds)) for (const sid of r.sessionIds) {
+			const s = String(sid ?? "").trim();
+			if (s) bySession.set(s, wid);
+		}
+	}
+	return {
+		rows: out,
+		bySession,
+		skipped
+	};
+}
+
+//#endregion
 //#region src/work/bridge.ts
 /**
 
@@ -3516,6 +4286,16 @@ function sanitizeToolArguments(name, args) {
 
 *   its arguments, on a COPY — never mutating the raw journal rows.
 
+* - trim model-stream replay payloads the phone never reads: `data.stream`
+
+*   on `assistant/message` / `assistant/attempt` (dsh 0.4.0 journals the
+
+*   complete streamed chunk list there — ~45% of the session bytes in a real
+
+*   0.4.0-rc.1 session) and `message.source.replayState` (provider replay
+
+*   bookkeeping), again on a COPY.
+
 */
 function prepareOutgoingEvents(events) {
 	if (!Array.isArray(events)) return [];
@@ -3543,6 +4323,31 @@ function prepareOutgoingEvents(events) {
 						...sanitized !== ev?.data?.arguments ? { arguments: sanitized } : {},
 						...hasPtc ? { ptcCount: n } : {}
 					}
+				});
+				continue;
+			}
+		}
+		const d = ev?.data;
+		if (d && typeof d === "object") {
+			const hasStream = (ev?.type === "assistant/message" || ev?.type === "assistant/attempt") && "stream" in d;
+			const src = d?.message?.source;
+			const hasReplay = src && typeof src === "object" && "replayState" in src;
+			if (hasStream || hasReplay) {
+				const { stream: _stream,...restData } = d;
+				let nextData = restData;
+				if (hasReplay) {
+					const { replayState: _replayState,...restSrc } = src;
+					nextData = {
+						...restData,
+						message: {
+							...d.message,
+							source: restSrc
+						}
+					};
+				}
+				out.push({
+					...ev,
+					data: nextData
 				});
 				continue;
 			}
@@ -3910,17 +4715,17 @@ var WorkBridge = class WorkBridge {
 	pendingInteractions = new Map();
 	/**
 	
-	* 需求4: cards whose 5-minute phone hold ALREADY lapsed, parked here by the
+	* 需求4: cards parked here after their answer window FULLY closed (the
 	
-	* timeout callback instead of being discarded. A phone that subscribes
+	* 5-minute hold + 30-minute grace are over, or in legacy hosts the 5-minute
 	
-	* after the desktop raised the request still gets the card's CONTENT —
+	* hold). A phone that subscribes afterwards still gets the card's CONTENT —
 	
 	* replayed as the same approval_request frame stamped answerable:false
 	
 	* (read-only; answerInteraction refuses the id). Entries die at expiresAt
 	
-	* (EXPIRED_RETENTION_MS after the lapse, pruned by pollPendingInput) or
+	* (EXPIRED_RETENTION_MS after parking, pruned by pollPendingInput) or
 	
 	* earlier when finish()/teardown clears them.
 	
@@ -4435,17 +5240,27 @@ var WorkBridge = class WorkBridge {
 	}
 	/**
 	
-	* The phone-leg answer surface: hold until `answerInteraction` resolves it,
+	* 1.3.8: the phone-side answer window is no longer a hard lock. After this
 	
-	* the desktop leg (raced via next()) settles first, or 5 minutes pass —
+	* hold passes the card is marked timedOut (App shows a warning + confirm)
 	
-	* a phone must never be the reason a turn hangs forever.
+	* but REMAINS answerable during the grace window (EXPIRED_RETENTION_MS)
+	
+	* until the desktop leg settles or the final cutoff fires — a phone-only
+	
+	* user must not be forced to abort the whole turn.
 	
 	*/
 	static INTERACTION_TIMEOUT_MS = 3e5;
-	/** 需求4: how long a lapsed card stays replayable (answerable:false) in
+	/**
 	
-	*  expiredInteractions after its 5-minute phone hold expired. */
+	* 需求4 + 1.3.8: the grace window after the 5-min hold (still answerable),
+	
+	* then the read-only replay retention once the final cutoff parks the card
+	
+	* in expiredInteractions (answerable:false).
+	
+	*/
 	static EXPIRED_RETENTION_MS = 30 * 6e4;
 	/** Snapshot baseline split threshold (recheck-4 §3.2): slices on EVENT
 	
@@ -4491,10 +5306,19 @@ var WorkBridge = class WorkBridge {
 		try {
 			desktop = Promise.resolve(next());
 		} catch (error) {
-			desktop = Promise.resolve("unavailable");
+			desktop = Promise.reject(error);
 		}
-		desktop = desktop.catch(() => "unavailable");
-		const raced = new Promise((resolve$1) => {
+		const desktopOutcome = desktop.then((value) => ({
+			ok: true,
+			value
+		}), (error) => kind === "approval" ? {
+			ok: true,
+			value: "unavailable"
+		} : {
+			ok: false,
+			error
+		});
+		const raced = new Promise((resolve$1, reject) => {
 			let settled = false;
 			this.log("info", `race ${kind} enter sid=${sessionId.slice(0, 12)} id=${id}`);
 			const finish = (outcome, extra) => {
@@ -4502,16 +5326,36 @@ var WorkBridge = class WorkBridge {
 				settled = true;
 				this.log("info", `race ${kind} settled via ${extra} outcome=${typeof outcome === "string" ? outcome : "answers"}`);
 				clearTimeout(timer);
+				clearTimeout(finalTimer);
 				this.pendingInteractions.delete(id);
 				this.expiredInteractions.delete(id);
+				const resolvedOutcome = typeof outcome === "string" ? outcome : "answered";
 				this.forward(sessionId, {
 					type: "approval_resolved",
 					sessionId,
 					id,
 					...typeof outcome === "string" ? { outcome } : outcome && typeof outcome === "object" ? { outcome: "answered" } : {}
 				});
+				this.broadcastInteractionResolved(sessionId, id, resolvedOutcome);
 				if (extra === "phone") this.settleDesktopRemoteLeg(kind, req, outcome);
 				resolve$1(outcome);
+			};
+			const fail = (error) => {
+				if (settled) return;
+				settled = true;
+				this.log("warn", `race ${kind} rejected via desktop: ${String(error).slice(0, 120)}`);
+				clearTimeout(timer);
+				clearTimeout(finalTimer);
+				this.pendingInteractions.delete(id);
+				this.expiredInteractions.delete(id);
+				this.forward(sessionId, {
+					type: "approval_resolved",
+					sessionId,
+					id,
+					outcome: "cancelled"
+				});
+				this.broadcastInteractionResolved(sessionId, id, "cancelled");
+				reject(error);
 			};
 			const entry = {
 				sessionId,
@@ -4523,6 +5367,15 @@ var WorkBridge = class WorkBridge {
 			};
 			const timer = setTimeout(() => {
 				entry.timedOut = true;
+				entry.timedAt = Date.now();
+				this.log("info", `race ${kind} timed out (still answerable) sid=${sessionId.slice(0, 12)} id=${id}`);
+				this.pushApprovalState(sessionId);
+			}, WorkBridge.INTERACTION_TIMEOUT_MS);
+			if (typeof timer.unref === "function") timer.unref();
+			const finalTimer = setTimeout(() => {
+				if (settled) return;
+				entry.timedOut = true;
+				entry.timedAt = entry.timedAt ?? Date.now();
 				this.pendingInteractions.delete(id);
 				this.expiredInteractions.set(id, {
 					sessionId,
@@ -4530,10 +5383,12 @@ var WorkBridge = class WorkBridge {
 					expiresAt: Date.now() + WorkBridge.EXPIRED_RETENTION_MS
 				});
 				this.pushApprovalState(sessionId);
+				this.broadcastInteractionResolved(sessionId, id, "expired");
 				entry.phoneSettle(null);
-			}, WorkBridge.INTERACTION_TIMEOUT_MS);
-			if (typeof timer.unref === "function") timer.unref();
+			}, WorkBridge.INTERACTION_TIMEOUT_MS + WorkBridge.EXPIRED_RETENTION_MS);
+			if (typeof finalTimer.unref === "function") finalTimer.unref();
 			entry.timer = timer;
+			entry.finalTimer = finalTimer;
 			this.pendingInteractions.set(id, entry);
 			const phoneP = new Promise((resolvePhone) => {
 				entry.phoneSettle = (value) => resolvePhone({
@@ -4541,16 +5396,24 @@ var WorkBridge = class WorkBridge {
 					from: "phone"
 				});
 			});
-			const desktopP = desktop.then((value) => ({
-				value,
+			const desktopP = desktopOutcome.then((outcome) => ({
+				outcome,
 				from: "desktop"
 			}));
 			Promise.race([phoneP, desktopP]).then(async (first) => {
-				if (first.from === "phone") if (first.value == null) finish(await desktop, "desktop");
-				else finish(first.value, "phone");
-				else finish(first.value, "desktop");
+				if (first.from === "phone") if (first.value == null) {
+					const outcome = await desktopOutcome;
+					if (outcome.ok) finish(outcome.value, "desktop");
+					else fail(outcome.error);
+				} else finish(first.value, "phone");
+				else {
+					const outcome = first.outcome;
+					if (outcome.ok) finish(outcome.value, "desktop");
+					else fail(outcome.error);
+				}
 			});
 			this.forward(sessionId, frame);
+			this.broadcastInteractionAlert(sessionId, id, frame, entry.createdAt);
 		});
 		if (kind === "approval") try {
 			const cardToolName = frame.toolName;
@@ -4710,7 +5573,6 @@ var WorkBridge = class WorkBridge {
 	answerInteraction(client, msg) {
 		const entry = this.pendingInteractions.get(msg.id);
 		if (!entry || entry.sessionId !== msg.sessionId) return this.ack(client, msg.reqId, false, "该请求已结束（可能在电脑端已处理）");
-		if (entry.timedOut === true) return this.ack(client, msg.reqId, false, "该请求已超时关闭，请在电脑端处理");
 		if (msg.type === "approval_answer") {
 			if (entry.kind !== "approval") return this.ack(client, msg.reqId, false, "请求类型不匹配");
 			if (msg.outcome !== "allowed-once" && msg.outcome !== "rejected") return this.ack(client, msg.reqId, false, "无效的审批结果");
@@ -4748,8 +5610,11 @@ var WorkBridge = class WorkBridge {
 	*/
 	replayPendingInteractions(client) {
 		for (const entry of this.pendingInteractions.values()) {
-			if (entry.timedOut === true) continue;
-			if (entry.sessionId === client.sessionId) this.sendTo(client, entry.frame);
+			if (entry.sessionId !== client.sessionId) continue;
+			this.sendTo(client, entry.timedOut === true ? {
+				...entry.frame,
+				timedOut: true
+			} : entry.frame);
 		}
 		for (const expired of this.expiredInteractions.values()) {
 			if (expired.sessionId !== client.sessionId) continue;
@@ -4767,7 +5632,10 @@ var WorkBridge = class WorkBridge {
 		this.disposers = [];
 		this.wired = false;
 		this.pendingApprovals.clear();
-		for (const entry of this.pendingInteractions.values()) clearTimeout(entry.timer);
+		for (const entry of this.pendingInteractions.values()) {
+			clearTimeout(entry.timer);
+			if (entry.finalTimer) clearTimeout(entry.finalTimer);
+		}
 		this.pendingInteractions.clear();
 		this.expiredInteractions.clear();
 		this.cwdCache.clear();
@@ -5068,7 +5936,7 @@ var WorkBridge = class WorkBridge {
 	buildApprovalState(sessionId) {
 		const pending = [];
 		for (const [id, entry] of this.pendingInteractions) {
-			if (entry.sessionId !== sessionId || entry.timedOut === true) continue;
+			if (entry.sessionId !== sessionId) continue;
 			const fr = entry.frame.type === "approval_request" ? entry.frame : null;
 			if (!fr) continue;
 			pending.push({
@@ -5080,7 +5948,8 @@ var WorkBridge = class WorkBridge {
 				...fr.displayReason !== void 0 ? { displayReason: fr.displayReason } : {},
 				...Array.isArray(fr.questions) ? { questionCount: fr.questions.length } : {},
 				answerable: true,
-				expiresAt: entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS
+				...entry.timedOut === true ? { timedOut: true } : {},
+				expiresAt: entry.timedOut === true ? (entry.timedAt ?? entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS) + WorkBridge.EXPIRED_RETENTION_MS : entry.createdAt + WorkBridge.INTERACTION_TIMEOUT_MS
 			});
 		}
 		for (const [id, expired] of this.expiredInteractions) {
@@ -5135,6 +6004,50 @@ var WorkBridge = class WorkBridge {
 		} catch {}
 	}
 	broadcast(msg) {
+		const text = JSON.stringify(msg);
+		for (const c of this.clients) if (c.ws.readyState === c.ws.OPEN) try {
+			c.ws.send(text);
+		} catch {}
+	}
+	/**
+	
+	* 1.3.8: lightweight global alert for clients NOT subscribed to this session
+	
+	* (subscribers receive the full approval_request via forward()). Carries only
+	
+	* what a system notification needs — never question text or tool args.
+	
+	*/
+	broadcastInteractionAlert(sessionId, id, frame, createdAt) {
+		if (frame.type !== "approval_request") return;
+		const questionCount = Array.isArray(frame.questions) ? frame.questions.length : void 0;
+		const expiresAt = createdAt + WorkBridge.INTERACTION_TIMEOUT_MS;
+		const alert = {
+			type: "interaction_alert",
+			sessionId,
+			id,
+			kind: frame.kind,
+			...frame.toolName !== void 0 ? { toolName: frame.toolName } : {},
+			...questionCount !== void 0 ? { questionCount } : {},
+			createdAt,
+			expiresAt
+		};
+		const text = JSON.stringify(alert);
+		for (const c of this.clients) {
+			if (c.sessionId === sessionId) continue;
+			if (c.ws.readyState === c.ws.OPEN) try {
+				c.ws.send(text);
+			} catch {}
+		}
+	}
+	/** 1.3.8: global alert cleanup (settled / aborted / final cutoff). */
+	broadcastInteractionResolved(sessionId, id, outcome) {
+		const msg = {
+			type: "interaction_alert_resolved",
+			sessionId,
+			id,
+			...outcome !== void 0 ? { outcome } : {}
+		};
 		const text = JSON.stringify(msg);
 		for (const c of this.clients) if (c.ws.readyState === c.ws.OPEN) try {
 			c.ws.send(text);
@@ -5519,11 +6432,14 @@ var WorkBridge = class WorkBridge {
 				commandInputModes: true,
 				coldCommandResume: true,
 				commandIdempotency: true,
-				sessionSearch: false,
+				sessionSearch: true,
+				sessionSearchWithin: true,
 				subagents: true,
 				queue: true,
 				queueResume: true,
-				queueEditAttachments: true
+				queueEditAttachments: true,
+				interactionAlerts: true,
+				interactionGrace: true
 			}
 		});
 		this.replayPendingInteractions(client);
@@ -5583,6 +6499,9 @@ var WorkBridge = class WorkBridge {
 				return;
 			case "work_rename_workspace":
 				this.handleWorkRenameWorkspace(client, msg);
+				return;
+			case "work_rename_session":
+				this.handleWorkRenameSession(client, msg);
 				return;
 			case "history_page":
 				this.handleHistoryPage(client, msg);
@@ -5732,10 +6651,10 @@ var WorkBridge = class WorkBridge {
 		this.sendTo(client, this.buildApprovalState(msg.sessionId));
 		return this.ack(client, msg.reqId, true, void 0, { count: this.interactionCount(msg.sessionId) });
 	}
-	/** Live (non-lapsed) + lapsed interactive card count for one session (需求4). */
+	/** Live (incl. grace-window) + parked read-only interactive card count. */
 	interactionCount(sessionId) {
 		let n = 0;
-		for (const e of this.pendingInteractions.values()) if (e.sessionId === sessionId && e.timedOut !== true) n++;
+		for (const e of this.pendingInteractions.values()) if (e.sessionId === sessionId) n++;
 		for (const e of this.expiredInteractions.values()) if (e.sessionId === sessionId) n++;
 		return n;
 	}
@@ -6050,23 +6969,110 @@ var WorkBridge = class WorkBridge {
 				this.ack(client, msg.reqId, true);
 				return;
 			case "session_search": {
-				const q = String(msg.query ?? "").trim().toLowerCase();
-				const hits = [];
+				const rawQuery = String(msg.query ?? "").trim();
+				const q = rawQuery.toLowerCase();
+				if (typeof msg.sessionId === "string" && msg.sessionId) {
+					const sid = msg.sessionId;
+					const now = Date.now();
+					const pool = [
+						{
+							seq: 3,
+							time: now - 118e3,
+							field: "prompt",
+							text: "登录页在空表单提交时会崩溃,帮我修一下"
+						},
+						{
+							seq: 5,
+							time: now - 116e3,
+							field: "tool-call",
+							text: "{\"path\":\"lib/login.dart\"}"
+						},
+						{
+							seq: 6,
+							time: now - 115e3,
+							field: "tool-result",
+							text: "class LoginPage extends StatefulWidget {...}"
+						},
+						{
+							seq: 7,
+							time: now - 114e3,
+							field: "tool-call",
+							text: "{\"path\":\"lib/login.dart\",\"old\":\"form.validate()\",\"new\":\"form?.validate()\"}"
+						},
+						{
+							seq: 8,
+							time: now - 113e3,
+							field: "tool-result",
+							text: "old string not found"
+						},
+						{
+							seq: 10,
+							time: now - 9e4,
+							field: "response",
+							text: "已修复:空表单时 `form` 为 null 导致崩溃。我把 `form.validate()` 改成了空安全的 `form?.validate()`,并在提交前加了空值检查。现在空表单提交会显示提示而不是崩溃。"
+						}
+					];
+					const items = [];
+					if (q) for (const p of pool) {
+						const at = p.text.toLowerCase().indexOf(q);
+						if (at < 0) continue;
+						items.push({
+							sessionId: sid,
+							snippet: p.text,
+							field: p.field,
+							seq: p.seq,
+							time: p.time,
+							highlights: [{
+								start: at,
+								end: at + rawQuery.length
+							}]
+						});
+					}
+					this.sendTo(client, {
+						type: "session_search_result",
+						reqId: msg.reqId,
+						query: msg.query,
+						items,
+						hasMore: false,
+						available: true,
+						complete: true,
+						sessionId: sid,
+						within: true
+					});
+					return;
+				}
+				const seen = new Set(Array.isArray(msg.seen) ? msg.seen.filter((x) => typeof x === "string") : []);
+				const all = [];
 				if (q) for (const s of this.mockSessions) {
-					const snippet = `…这里是 ${s.title ?? s.sessionId} 的对话内容,命中「${msg.query}」的上下文片段…`;
-					if ((s.title ?? "").toLowerCase().includes(q) || q.length >= 2) hits.push({
+					if (seen.has(s.sessionId)) continue;
+					const title = s.title ?? s.sessionId;
+					const titleHit = title.toLowerCase().includes(q);
+					if (!titleHit && q.length < 1) continue;
+					const snippet = `…这里是 ${title} 的对话内容,命中「${rawQuery}」的上下文片段…`;
+					const hitAt = snippet.toLowerCase().indexOf(q);
+					all.push({
 						sessionId: s.sessionId,
-						title: s.title,
-						cwd: s.cwd,
-						snippet
+						...s.title ? { title: s.title } : {},
+						...s.cwd ? { cwd: s.cwd } : {},
+						snippet,
+						field: titleHit ? "title" : "response",
+						...hitAt >= 0 ? { highlights: [{
+							start: hitAt,
+							end: hitAt + rawQuery.length
+						}] } : {}
 					});
 				}
+				const limit = msg.expanded === true ? 100 : 20;
 				this.sendTo(client, {
 					type: "session_search_result",
 					reqId: msg.reqId,
 					query: msg.query,
-					items: hits.slice(0, 20),
-					hasMore: hits.length > 20
+					items: all.slice(0, limit),
+					hasMore: all.length > limit,
+					available: true,
+					complete: true,
+					...msg.expanded === true ? { expanded: true } : {},
+					...msg.continuation === true ? { continuation: true } : {}
 				});
 				return;
 			}
@@ -6181,6 +7187,33 @@ var WorkBridge = class WorkBridge {
 				});
 				this.ack(client, msg.reqId, true, void 0, {
 					workspaceId: msg.workspaceId,
+					title
+				});
+				return;
+			}
+			case "work_rename_session": {
+				const title = typeof msg.title === "string" ? msg.title.trim() : "";
+				if (!title) {
+					this.ack(client, msg.reqId, false, "会话名称不能为空");
+					return;
+				}
+				const target = this.mockSessions.find((r) => r.sessionId === msg.sessionId);
+				if (!target) {
+					this.ack(client, msg.reqId, false, "会话不存在");
+					return;
+				}
+				this.mockSessions = this.mockSessions.map((r) => r.sessionId === msg.sessionId ? {
+					...r,
+					title
+				} : r);
+				this.broadcast({
+					type: "session_list",
+					sessions: this.mockSessions,
+					workspaces: this.mockWorkspaces,
+					archivedSessionIds: []
+				});
+				this.ack(client, msg.reqId, true, void 0, {
+					sessionId: msg.sessionId,
 					title
 				});
 				return;
@@ -6967,23 +8000,43 @@ var WorkBridge = class WorkBridge {
 	}
 	/**
 	
-	* 1.2.5: dialogue-content search delegated to the host's own
+	* 1.2.5 / 1.3.8: dialogue-content search delegated to dsh's own session
 	
-	* sessionController.search — read-only, never activates a matching cold
+	* search — read-only, never activates a matching cold session.
 	
-	* session (the provider walks persisted logs). Results carry sessionId +
+	*
 	
-	* snippet only; title/cwd are joined from the session list so the phone can
+	* dsh 0.4.0 exposes `sessionController.searchStream(request, signal)` — a
 	
-	* render sessions it never opened. A newer search from the same client
+	* cold-safe stream over the built-in `ctx.sessionSearch` SQLite FTS index
 	
-	* aborts the previous one (two overlapping cold-log walks would burn the
+	* (titles, prompts, responses, thinking, tool calls; the same index the
 	
-	* host's provider-call budget for nothing).
+	* desktop sidebar searches). `matches` frames carry `{sessionId, title?,
+	
+	* field, snippet, highlights}` and the terminal `done` frame carries
+	
+	* `{hasMore, available, complete, progress?}`. We collect the bounded first
+	
+	* page (or expanded window) into one result frame and join `cwd` (and a
+	
+	* fallback title) from `sc.list()` — searchStream hits have no cwd.
+	
+	*
+	
+	* Legacy dsh (0.3.x) only has `search(request, signal)` returning
+	
+	* `{items:[{sessionId, snippet}], hasMore}`; keep that path as fallback so
+	
+	* old deployments don't regress. A newer search from the same client aborts
+	
+	* the previous one (two overlapping sweeps would burn host work for nothing).
+	
+	* A 10s watchdog turns a wedged provider into `error: "搜索超时"`.
 	
 	*/
 	async handleSessionSearch(client, msg) {
-		const query = String(msg.query ?? "").trim();
+		const query = String(msg.query ?? "").trim().replace(/\0/g, "").slice(0, 500);
 		if (!query) {
 			this.ack(client, msg.reqId, false, "搜索关键词不能为空");
 			return;
@@ -6996,11 +8049,154 @@ var WorkBridge = class WorkBridge {
 				items,
 				hasMore,
 				...extra?.unavailable ? { unavailable: true } : {},
-				...extra?.error ? { error: extra.error } : {}
+				...extra?.error ? { error: extra.error } : {},
+				...extra?.available === void 0 ? {} : { available: extra.available },
+				...extra?.complete === void 0 ? {} : { complete: extra.complete },
+				...extra?.indexState ? { indexState: extra.indexState } : {},
+				...extra?.expanded ? { expanded: true } : {},
+				...extra?.continuation ? { continuation: true } : {},
+				...extra?.sessionId ? { sessionId: extra.sessionId } : {},
+				...extra?.within ? { within: true } : {}
 			});
 		};
+		const withinSessionId = typeof msg.sessionId === "string" ? msg.sessionId.trim().slice(0, 200) : "";
+		if (withinSessionId) {
+			client.searchAbort?.abort();
+			const ac$1 = new AbortController();
+			client.searchAbort = ac$1;
+			const timer$1 = setTimeout(() => ac$1.abort(), 1e4);
+			const unref$1 = timer$1.unref;
+			if (typeof unref$1 === "function") unref$1.call(timer$1);
+			try {
+				const ctx = this.ctx;
+				const svc = typeof ctx.get === "function" ? ctx.get("sessionSearch") : void 0;
+				if (!svc || typeof svc.searchSession !== "function") {
+					sendResult([], false, {
+						unavailable: true,
+						sessionId: withinSessionId,
+						within: true
+					});
+					return;
+				}
+				let caps;
+				try {
+					caps = typeof svc.capabilities === "function" ? svc.capabilities() : void 0;
+				} catch {}
+				if (caps && caps.enabled === false) {
+					sendResult([], false, {
+						unavailable: true,
+						sessionId: withinSessionId,
+						within: true
+					});
+					return;
+				}
+				const maxLimit = Number.isSafeInteger(caps?.maxLimit) && caps.maxLimit > 0 ? Math.min(100, caps.maxLimit) : 100;
+				const res = await svc.searchSession({
+					sessionId: withinSessionId,
+					query,
+					fields: [
+						"prompt",
+						"response",
+						"thinking",
+						"tool-call",
+						"tool-result"
+					],
+					limit: maxLimit
+				}, { signal: ac$1.signal });
+				if (client.searchAbort !== ac$1) return;
+				if (ac$1.signal.aborted) {
+					sendResult([], false, {
+						error: "搜索超时",
+						sessionId: withinSessionId,
+						within: true
+					});
+					return;
+				}
+				const FIELD_RANK = {
+					prompt: 0,
+					thinking: 1,
+					response: 2,
+					"tool-call": 3,
+					"tool-result": 4
+				};
+				const CONTENT_FIELDS = new Set([
+					"prompt",
+					"thinking",
+					"response",
+					"tool-call",
+					"tool-result"
+				]);
+				const hits = [];
+				const seenKeys = new Set();
+				for (const raw of Array.isArray(res?.items) ? res.items : []) {
+					const field = typeof raw?.field === "string" && CONTENT_FIELDS.has(raw.field) ? raw.field : void 0;
+					const seq = Number(raw?.seq);
+					const time = Number(raw?.time);
+					if (!field || !Number.isSafeInteger(seq) || seq < 0) continue;
+					const key = `${seq}|${field}`;
+					if (seenKeys.has(key)) continue;
+					seenKeys.add(key);
+					const snippet = String(raw?.snippet ?? "");
+					const highlights = [];
+					if (Array.isArray(raw?.highlights)) {
+						for (const h of raw.highlights) {
+							const start = Number(h?.start);
+							const end = Number(h?.end);
+							if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= snippet.length) highlights.push({
+								start,
+								end
+							});
+						}
+						highlights.sort((a, b) => a.start - b.start || a.end - b.end);
+					}
+					hits.push({
+						sessionId: withinSessionId,
+						...typeof res?.cwd === "string" && res.cwd ? { cwd: res.cwd } : {},
+						snippet,
+						field,
+						seq,
+						...Number.isFinite(time) ? { time } : {},
+						...highlights.length ? { highlights } : {}
+					});
+				}
+				hits.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0) || (FIELD_RANK[a.field ?? ""] ?? 9) - (FIELD_RANK[b.field ?? ""] ?? 9));
+				sendResult(hits, res?.hasMore === true, {
+					available: true,
+					complete: res?.complete === true,
+					sessionId: withinSessionId,
+					within: true
+				});
+			} catch (error) {
+				if (client.searchAbort !== ac$1) return;
+				const text = String(error);
+				if (/session search is unavailable|session search is disabled|SESSION_SEARCH_DISABLED|does not mount/i.test(text)) sendResult([], false, {
+					unavailable: true,
+					sessionId: withinSessionId,
+					within: true
+				});
+				else if (ac$1.signal.aborted) sendResult([], false, {
+					error: "搜索超时",
+					sessionId: withinSessionId,
+					within: true
+				});
+				else {
+					this.log("warn", `work session within-search failed: ${text.slice(0, 200)}`);
+					sendResult([], false, {
+						error: text.slice(0, 160),
+						sessionId: withinSessionId,
+						within: true
+					});
+				}
+			} finally {
+				clearTimeout(timer$1);
+				if (client.searchAbort === ac$1) client.searchAbort = void 0;
+			}
+			return;
+		}
 		const sc = await this.awaitController();
-		if (!sc || typeof sc.search !== "function") {
+		const hasStream = !!sc && typeof sc.searchStream === "function";
+		const hasLegacy = !!sc && typeof sc.search === "function";
+		if (!sc || !hasStream && !hasLegacy) {
 			sendResult([], false, { unavailable: true });
 			return;
 		}
@@ -7011,10 +8207,48 @@ var WorkBridge = class WorkBridge {
 		const unref = timer.unref;
 		if (typeof unref === "function") unref.call(timer);
 		try {
-			const res = await sc.search({ query: query.slice(0, 500) }, ac.signal);
-			const rawItems = Array.isArray(res?.items) ? res.items : [];
+			let rawItems = [];
+			let hasMore = false;
+			let available;
+			let complete;
+			let indexState;
+			if (hasStream) {
+				const request = { query };
+				if (msg.expanded === true) request.expanded = true;
+				const seen = Array.isArray(msg.seen) ? msg.seen.filter((s) => typeof s === "string" && s.length > 0).slice(0, 100) : [];
+				if (seen.length > 0) request.seen = seen;
+				if (msg.continuation === true) request.continuation = true;
+				let done = null;
+				for await (const frame of sc.searchStream(request, ac.signal)) {
+					if (client.searchAbort !== ac) return;
+					if (frame?.type === "matches" && Array.isArray(frame.items)) rawItems.push(...frame.items);
+					else if (frame?.type === "done") {
+						done = frame;
+						break;
+					}
+					if (ac.signal.aborted) break;
+				}
+				if (client.searchAbort !== ac) return;
+				if (ac.signal.aborted) {
+					sendResult([], false, { error: "搜索超时" });
+					return;
+				}
+				if (done?.available === false) {
+					sendResult([], false, { unavailable: true });
+					return;
+				}
+				hasMore = done?.hasMore === true;
+				available = done?.available === true;
+				complete = done?.complete === true;
+				const state = done?.progress?.state;
+				if (state === "indexing" || state === "settled" || state === "failed") indexState = state;
+			} else {
+				const res = await sc.search({ query }, ac.signal);
+				rawItems = Array.isArray(res?.items) ? res.items : [];
+				hasMore = res?.hasMore === true;
+			}
 			const rows = new Map();
-			try {
+			if (typeof sc.list === "function") try {
 				const listed = await sc.list();
 				for (const it of this.extractItems(listed)) {
 					const sid = String(it?.sessionId ?? it?.id ?? "");
@@ -7028,24 +8262,56 @@ var WorkBridge = class WorkBridge {
 					});
 				}
 			} catch {}
+			if (client.searchAbort !== ac) return;
+			const FIELDS = new Set([
+				"title",
+				"prompt",
+				"response",
+				"thinking",
+				"tool-call",
+				"tool-result"
+			]);
 			const items = [];
 			for (const hit of rawItems) {
 				const sid = String(hit?.sessionId ?? "");
 				if (!sid) continue;
 				const row = rows.get(sid);
+				const hitTitle = typeof hit?.title === "string" && hit.title.trim() ? hit.title.trim() : void 0;
+				const title = hitTitle ?? row?.title;
+				const field = typeof hit?.field === "string" && FIELDS.has(hit.field) ? hit.field : void 0;
+				const snippet = String(hit?.snippet ?? "");
+				const highlights = [];
+				if (Array.isArray(hit?.highlights)) {
+					for (const h of hit.highlights) {
+						const start = Number(h?.start);
+						const end = Number(h?.end);
+						if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= snippet.length) highlights.push({
+							start,
+							end
+						});
+					}
+					highlights.sort((a, b) => a.start - b.start || a.end - b.end);
+				}
 				items.push({
 					sessionId: sid,
-					...row?.title ? { title: row.title } : {},
+					...title ? { title } : {},
 					...row?.cwd ? { cwd: row.cwd } : {},
-					snippet: String(hit?.snippet ?? "")
+					snippet,
+					...field ? { field } : {},
+					...highlights.length ? { highlights } : {}
 				});
 			}
-			if (client.searchAbort !== ac) return;
-			sendResult(items, res?.hasMore === true);
+			sendResult(items, hasMore, {
+				...available === void 0 ? {} : { available },
+				...complete === void 0 ? {} : { complete },
+				...indexState ? { indexState } : {},
+				...msg.expanded === true ? { expanded: true } : {},
+				...msg.continuation === true ? { continuation: true } : {}
+			});
 		} catch (error) {
 			if (client.searchAbort !== ac) return;
 			const text = String(error);
-			if (/session search is unavailable/i.test(text)) {
+			if (/session search is unavailable|session search is disabled|SESSION_SEARCH_DISABLED|does not mount/i.test(text)) {
 				sendResult([], false, { unavailable: true });
 				return;
 			}
@@ -7090,7 +8356,12 @@ var WorkBridge = class WorkBridge {
 				};
 			}).filter((s) => !!s).filter((s) => !archived?.has(s.sessionId));
 			await this.enrichSessionMeta(sessions);
-			const wsRows = await this.workspaceRows();
+			const wsInfo = await this.workspaceRows();
+			const wsRows = wsInfo?.rows ?? null;
+			if (wsInfo && wsInfo.bySession.size > 0) for (const s of sessions) {
+				const wid = wsInfo.bySession.get(s.sessionId);
+				if (wid) s.workspaceId = wid;
+			}
 			this.broadcast({
 				type: "session_list",
 				sessions,
@@ -7136,18 +8407,12 @@ var WorkBridge = class WorkBridge {
 			if (typeof svc.list !== "function") continue;
 			const rows = await svc.list(AbortSignal.timeout(5e3));
 			if (!Array.isArray(rows)) continue;
-			const out = [];
-			for (const r of rows) {
-				const wid = String(r?.id ?? "").trim();
-				if (!wid || typeof r?.path !== "string") continue;
-				const title = typeof r?.title === "string" && r.title.trim() ? r.title.trim() : void 0;
-				out.push({
-					workspaceId: wid,
-					path: r.path,
-					...title !== void 0 ? { title } : {}
-				});
-			}
-			return out;
+			const { rows: out, bySession, skipped } = workspaceRowsFromList(rows, svc?.environments);
+			if (rows.length > 0 && out.length === 0 && skipped > 0) this.logOnce("work: workspace rows carried no usable path (unrecognized workspace shape) — phone falls back to ungrouped");
+			return {
+				rows: out,
+				bySession
+			};
 		} catch {}
 		if (!this.workspaceRowsProbeLogged) {
 			this.workspaceRowsProbeLogged = true;
@@ -8108,7 +9373,11 @@ var WorkBridge = class WorkBridge {
 			if (typeof svc.list !== "function") continue;
 			const rows = await svc.list(AbortSignal.timeout(5e3));
 			if (!Array.isArray(rows)) continue;
-			for (const r of rows) if (r && typeof r.path === "string" && r.id !== void 0 && r.id !== null && norm(r.path) === target) return String(r.id);
+			for (const r of rows) {
+				if (!r || r.id === void 0 || r.id === null) continue;
+				const p = workspaceRowDirectory(r, svc?.environments);
+				if (p && norm(p) === target) return String(r.id);
+			}
 		} catch {}
 		this.logOnce("work calibration: no registered workspace matched create cwd (session falls back to bare cwd)");
 		return null;
@@ -8321,6 +9590,62 @@ var WorkBridge = class WorkBridge {
 		const detail = String(firstError ?? "unknown error");
 		this.log("warn", `work delete workspace failed: ${detail.slice(0, 200)}`);
 		return this.ack(client, msg.reqId, false, `删除工作区失败: ${detail.slice(0, 140)}`);
+	}
+	/**
+	
+	* 1.2.7: rename one SESSION from the phone (long-press a session row).
+	
+	* dsh owns validation: `sessionController.rename({sessionId, title})` first
+	
+	* resolves the agent (a cold session is revived), then normalizes the
+	
+	* title and appends a durable `session/title` event with source=user —
+	
+	* which also pins the title against automatic regeneration. A blank title
+	
+	* raises `session/title-invalid`; sessions have NO uniqueness rule (unlike
+	
+	* workspaces). Ack echoes the accepted title so the phone can calibrate its
+	
+	* optimistic row, and the change folds into the next session_list.
+	
+	* Fired only by an explicit user action (long-press + dialog), never
+	
+	* automatically (AGENTS.md #22).
+	
+	*/
+	async handleWorkRenameSession(client, msg) {
+		if (!this.enabled()) return this.ack(client, msg.reqId, false, "工作已关闭");
+		const sessionId = typeof msg.sessionId === "string" ? msg.sessionId.trim() : "";
+		if (!sessionId) return this.ack(client, msg.reqId, false, "缺少 sessionId");
+		const title = typeof msg.title === "string" ? msg.title.trim() : "";
+		if (!title) return this.ack(client, msg.reqId, false, "会话名称不能为空");
+		const sc = await this.awaitController();
+		if (!sc || typeof sc.rename !== "function") {
+			this.logOnce("work calibration: session rename unavailable");
+			return this.ack(client, msg.reqId, false, "宿主会话服务不支持重命名(请更新 dsh)");
+		}
+		try {
+			const result = await sc.rename({
+				sessionId,
+				title
+			}, AbortSignal.timeout(15e3));
+			const accepted = typeof result?.title === "string" && result.title.trim() ? result.title.trim() : title;
+			this.log("info", `work rename session → ${sessionId.slice(0, 16)} (${accepted.slice(0, 40)})`);
+			this.scheduleSessionListRefresh();
+			return this.ack(client, msg.reqId, true, void 0, {
+				sessionId,
+				title: accepted
+			});
+		} catch (error) {
+			const code = typeof error?.code === "string" ? error.code : "";
+			const detail = String(error?.message ?? error ?? "unknown error");
+			this.log("warn", `work rename session failed: ${detail.slice(0, 200)}`);
+			if (code === "session/title-invalid") return this.ack(client, msg.reqId, false, "会话名称不能为空");
+			const mapped = commandResolveFailureReason(error);
+			const reason = mapped.startsWith("会话恢复失败") ? `重命名会话失败${mapped.slice(6)}` : mapped;
+			return this.ack(client, msg.reqId, false, reason);
+		}
 	}
 	/**
 	
@@ -9559,6 +10884,26 @@ var PhoneLens = class extends Service {
 			const { code, expiresAt } = pairing.current();
 			const qr = await buildPairingQr(code, expiresAt, config);
 			process.stdout.write(`\n[phone-lens] 手机扫码配对(或浏览器打开 http://127.0.0.1:${h.port}/view.html):\n${qr.ascii}\n[phone-lens] 备用地址: ${qr.urls.join("  ")}\n\n`);
+			if (qr.remotePayload) {
+				const r = config.remote;
+				const q = new URLSearchParams(qr.remotePayload.split("?")[1] ?? "");
+				const scheme = q.get("scheme") ?? r.scheme;
+				const payloadHost = q.get("host") ?? r.publicHost;
+				const payloadPort = q.get("port") ?? String(r.publicPort);
+				const displayHost = payloadHost.includes(":") ? `[${payloadHost}]` : payloadHost;
+				const listen = h.remotePort !== null ? `本机监听 ${r.host}:${h.remotePort}` : "远程接入面未启动";
+				process.stdout.write(`[phone-lens] 远程扫码配对(${listen}):\n${qr.remoteAscii ?? ""}\n[phone-lens] 远程地址: ${scheme}://${displayHost}:${payloadPort}\n\n`);
+			}
+			if (config.remote.enabled && !config.remote.publicHost) {
+				if (qr.remotePayload) {
+					const q = new URLSearchParams(qr.remotePayload.split("?")[1] ?? "");
+					const v6 = q.get("host") ?? "";
+					const port = q.get("port") ?? "";
+					process.stdout.write(`[phone-lens] 远程直连(IPv6, 未加密 http): http://[${v6}]:${port} —— 仅建议实验/可信网络；公网长期使用请配域名+TLS 反代并填写 remote.publicHost；若手机连不上，请在光猫/路由器和 Windows 防火墙放行 ${port} 入站\n`);
+				} else process.stdout.write(`[phone-lens] 未找到全局 IPv6 地址，跳过远程直连码\n`);
+				if (config.remote.host === "127.0.0.1" && globalIpv6Addresses().length > 0) process.stdout.write(`[phone-lens] 检测到公网 IPv6，但远程面仅监听 127.0.0.1；如需 IPv6 直连请把 remote.host 设为 "::"\n`);
+			}
+			if (qr.virtualPayload) process.stdout.write(`[phone-lens] 虚拟网配对码(手机需接入同一虚拟网，如 EasyTier；手机 App 扫码即可，按局域网策略、可推流预览):\n${qr.virtualAscii ?? ""}\n[phone-lens] 虚拟网地址: http://${qr.virtualHost}:${config.server.port}\n\n`);
 		}).catch((error) => {
 			log("error", `receiver failed to start: ${String(error)}`);
 			hub.dispose();
